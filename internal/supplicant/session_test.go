@@ -669,6 +669,27 @@ func TestSessionSAQuery(t *testing.T) {
 	})
 }
 
+// After the firmware moved to another AP, the channel of the AP we chose
+// is not where the next attempt should look first (see conn.connect).
+func TestSessionNotesDriverRoamed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := startSession(t, t.Context())
+		st.handshake()
+		st.events <- event{cmd: unix.NL80211_CMD_ROAM, attrs: attrs{unix.NL80211_ATTR_MAC: otherAP}}
+		st.wantExit("the driver roamed", causeAP)
+		if !st.s.roamed {
+			t.Error("the session does not say that the driver roamed")
+		}
+
+		st = startSession(t, t.Context())
+		st.handshake()
+		st.leave()
+		if st.s.roamed {
+			t.Error("the session says that the driver roamed, after the AP disconnected us")
+		}
+	})
+}
+
 // With SAE in firmware, the firmware answers the AP's EAPOL frames.
 // Ours would be a second answer.
 // The handshake has a PMK here, unlike in a real session,

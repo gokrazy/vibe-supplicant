@@ -26,7 +26,7 @@ func (d *fakeRoamDriver) setCQM(threshold int32, hyst uint32) error {
 	return d.drv.call(fmt.Sprintf("cqm %d %d", threshold, hyst))
 }
 
-func (d *fakeRoamDriver) triggerScan(ssids [][]byte) error {
+func (d *fakeRoamDriver) triggerScan(ssids [][]byte, _ []uint32) error {
 	return d.drv.call(fmt.Sprintf("scan %q", ssids))
 }
 

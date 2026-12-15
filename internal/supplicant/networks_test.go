@@ -1,6 +1,8 @@
 package supplicant
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -86,10 +88,11 @@ func TestProbeSSIDs(t *testing.T) {
 	}
 }
 
-// The kernel takes the SSIDs as a list: attributes numbered from 1.
-func TestEncodeScanSSIDs(t *testing.T) {
+// The kernel takes the SSIDs and the channels as lists:
+// attributes numbered from 1.
+func TestEncodeScan(t *testing.T) {
 	ae := netlink.NewAttributeEncoder()
-	encodeScanSSIDs(ae, [][]byte{{}, []byte("work")})
+	encodeScan(ae, [][]byte{{}, []byte("work")}, []uint32{2437, 5180})
 	b, err := ae.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +107,25 @@ func TestEncodeScanSSIDs(t *testing.T) {
 	}
 	if diff := cmp.Diff(attrs{1: {}, 2: []byte("work")}, got); diff != "" {
 		t.Errorf("SSIDs mismatch (-want +got):\n%s", diff)
+	}
+	if got, err = parseAttrs(a[unix.NL80211_ATTR_SCAN_FREQUENCIES]); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(attrs{1: u32(2437), 2: u32(5180)}, got); diff != "" {
+		t.Errorf("channels mismatch (-want +got):\n%s", diff)
+	}
+
+	// All channels: no list of them.
+	ae = netlink.NewAttributeEncoder()
+	encodeScan(ae, [][]byte{{}}, nil)
+	if b, err = ae.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	if a, err = parseAttrs(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a[unix.NL80211_ATTR_SCAN_FREQUENCIES]; ok {
+		t.Error("a list of channels for a scan of all of them")
 	}
 }
 
@@ -218,6 +240,200 @@ func TestNetworkState(t *testing.T) {
 	}
 	if c.nets[0].saeOnly || !c.nets[1].saeOnly {
 		t.Errorf("after a restart: SAE only %v for home, %v for work, want false and true", c.nets[0].saeOnly, c.nets[1].saeOnly)
+	}
+}
+
+// After a connection that lasted,
+// the AP usually is still on its channel:
+// scanning that one alone takes a fraction of the time.
+func TestFindAP(t *testing.T) {
+	home := &network{ssid: []byte("home")}
+	work := &network{ssid: []byte("work")}
+	withPSK, withSAE := &negotiation{akm: akmPSK}, &negotiation{akm: akmSAE}
+	found := &candidate{bss: testBSS(otherAP, -40), nw: home, n: withSAE}
+	evilTwin := &candidate{bss: testBSS(otherAP, -20), nw: home, n: withPSK}
+	atWork := &candidate{bss: testBSS(otherAP, -30), nw: work, n: withSAE}
+	for _, tt := range []struct {
+		name      string
+		last      uint32
+		lastN     *negotiation
+		lastNet   *network // of the last connection (nil: home)
+		nets      []*network
+		onLast    error      // what the scan of the last channel returns
+		onLastAP  *candidate // and what it finds (nil: found)
+		wantScans [][]uint32
+		wantLog   []string
+		wantAP    *candidate // nil: found
+	}{
+		{
+			name:      "the first connection",
+			wantScans: [][]uint32{nil},
+			wantLog:   []string{`scanning for SSID "home"`},
+		},
+		{
+			name:      "the AP is still there",
+			last:      2437,
+			wantScans: [][]uint32{{2437}},
+			wantLog:   []string{`scanning for SSID "home" on 2437 MHz, the channel of the last connection`},
+		},
+		{
+			name:      "the AP moved",
+			last:      2437,
+			onLast:    errors.New("no AP with the SSID found"),
+			wantScans: [][]uint32{{2437}, nil},
+			wantLog: []string{
+				`scanning for SSID "home" on 2437 MHz, the channel of the last connection`,
+				`no AP with the SSID found; scanning all channels`,
+				`scanning for SSID "home"`,
+			},
+		},
+		{
+			// Jam the AP, send beacons with PSK alone on its channel:
+			// the network's AP with SAE is on another one.
+			name:      "only an AP with weaker security",
+			last:      2437,
+			lastN:     withSAE,
+			onLastAP:  evilTwin,
+			wantScans: [][]uint32{{2437}, nil},
+			wantLog: []string{
+				`scanning for SSID "home" on 2437 MHz, the channel of the last connection`,
+				`02:00:00:00:00:02: weaker security (PSK) than the last connection's (SAE); scanning all channels`,
+				`scanning for SSID "home"`,
+			},
+		},
+		{
+			name:      "the same security as before",
+			last:      2437,
+			lastN:     withPSK,
+			onLastAP:  evilTwin,
+			wantScans: [][]uint32{{2437}},
+			wantLog:   []string{`scanning for SSID "home" on 2437 MHz, the channel of the last connection`},
+			wantAP:    evilTwin,
+		},
+		{
+			// The network that comes first may have an AP on another channel.
+			name:      "only an AP of another network",
+			last:      2437,
+			nets:      []*network{home, work},
+			onLastAP:  atWork,
+			wantScans: [][]uint32{{2437}, nil},
+			wantLog: []string{
+				`scanning for SSIDs ["home" "work"] on 2437 MHz, the channel of the last connection`,
+				`02:00:00:00:00:02: another network (SSID "work") than the last connection's; scanning all channels`,
+				`scanning for SSIDs ["home" "work"]`,
+			},
+		},
+		{
+			// Also when it comes first: one rule, and the scan costs little.
+			name:      "only an AP of a network that comes first",
+			last:      2437,
+			lastNet:   work,
+			nets:      []*network{home, work},
+			wantScans: [][]uint32{{2437}, nil},
+			wantLog: []string{
+				`scanning for SSIDs ["home" "work"] on 2437 MHz, the channel of the last connection`,
+				`02:00:00:00:00:02: another network (SSID "home") than the last connection's; scanning all channels`,
+				`scanning for SSIDs ["home" "work"]`,
+			},
+		},
+		{
+			// The AP of the last connection is gone; another one of the
+			// network on its channel failed a minute ago.
+			name:      "only an AP that failed recently",
+			last:      2437,
+			onLastAP:  &candidate{bss: testBSS(otherAP, -50), nw: home, n: withSAE, avoided: true},
+			wantScans: [][]uint32{{2437}, nil},
+			wantLog: []string{
+				`scanning for SSID "home" on 2437 MHz, the channel of the last connection`,
+				`02:00:00:00:00:02: failed recently; scanning all channels`,
+				`scanning for SSID "home"`,
+			},
+		},
+		{
+			name:      "several networks",
+			nets:      []*network{home, work},
+			wantScans: [][]uint32{nil},
+			wantLog:   []string{`scanning for SSIDs ["home" "work"]`},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var log []string
+			c := &conn{
+				nets:        tt.nets,
+				network:     home,
+				lastFreqMHz: tt.last,
+				lastN:       tt.lastN,
+				logf:        func(format string, v ...any) { log = append(log, fmt.Sprintf(format, v...)) },
+			}
+			if c.nets == nil {
+				c.nets = []*network{home}
+			}
+			if tt.lastNet != nil {
+				c.network = tt.lastNet
+			}
+			var scans [][]uint32
+			ap, err := c.findAP(t.Context(), func(freqs []uint32) (*candidate, error) {
+				scans = append(scans, freqs)
+				switch {
+				case freqs != nil && tt.onLast != nil:
+					return nil, tt.onLast
+				case freqs != nil && tt.onLastAP != nil:
+					return tt.onLastAP, nil
+				}
+				return found, nil
+			})
+			want := found
+			if tt.wantAP != nil {
+				want = tt.wantAP
+			}
+			if err != nil || ap != want {
+				t.Errorf("findAP() = %v, %v, want %v", ap, err, want)
+			}
+			if diff := cmp.Diff(tt.wantScans, scans); diff != "" {
+				t.Errorf("scans mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantLog, log); diff != "" {
+				t.Errorf("log mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// A scan that Run's end cut short is not followed by another.
+func TestFindAPCanceled(t *testing.T) {
+	home := &network{ssid: []byte("home")}
+	c := &conn{nets: []*network{home}, network: home, lastFreqMHz: 2437, logf: t.Logf}
+	ctx, cancel := context.WithCancel(t.Context())
+	scans := 0
+	_, err := c.findAP(ctx, func([]uint32) (*candidate, error) {
+		scans++
+		cancel()
+		return nil, ctx.Err()
+	})
+	if !errors.Is(err, context.Canceled) || scans != 1 {
+		t.Errorf("findAP() = %v after %d scans, want %v after 1", err, scans, context.Canceled)
+	}
+}
+
+// Only where a connection that lasted ended is the AP likely to be still.
+func TestFinishedLastChannel(t *testing.T) {
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	for _, tt := range []struct {
+		name string
+		res  result
+		want uint32
+	}{
+		{"a connection that lasted", result{ap: ap, authorized: true, lasted: true, freqMHz: 2437}, 2437},
+		{"a failed attempt", result{ap: ap, freqMHz: 2437}, 0},
+		{"a connection that the driver moved to another AP", result{ap: ap, authorized: true, lasted: true}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &conn{network: &network{}, avoids: make(map[string]time.Time), lastFreqMHz: 5180, logf: t.Logf}
+			c.finished(tt.res)
+			if c.lastFreqMHz != tt.want {
+				t.Errorf("lastFreqMHz = %d, want %d", c.lastFreqMHz, tt.want)
+			}
+		})
 	}
 }
 

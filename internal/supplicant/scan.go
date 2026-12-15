@@ -17,13 +17,13 @@ import (
 // scanTimeout is arbitrary: a scan of all channels takes a few seconds.
 const scanTimeout = 15 * time.Second
 
-// scan has the kernel scan all channels,
+// scan has the kernel scan the channels freqs (nil: all),
 // with a probe request for each of ssids (see network.probeSSID),
 // and waits until it is done; scanResults then has the results.
 // It returns up to which age a result can be from this scan.
-func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, events <-chan event) (maxAge time.Duration, _ error) {
+func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, events <-chan event) (maxAge time.Duration, _ error) {
 	start := time.Now()
-	if err := nl.triggerScan(ssids); err != nil {
+	if err := nl.triggerScan(ssids, freqs); err != nil {
 		return 0, fmt.Errorf("starting scan: %w", err)
 	}
 	defer nl.scanEnded()
@@ -50,10 +50,10 @@ func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, events <-chan event
 // scanFor scans once for every batch of SSIDs to probe for (see scanBatches).
 // The kernel's results accumulate,
 // and what the first scan found is, by the end, as old as that scan.
-func (nl *nl80211) scanFor(ctx context.Context, batches [][][]byte, events <-chan event) (maxAge time.Duration, _ error) {
+func (nl *nl80211) scanFor(ctx context.Context, batches [][][]byte, freqs []uint32, events <-chan event) (maxAge time.Duration, _ error) {
 	var firstEnd time.Time
 	for i, ssids := range batches {
-		age, err := nl.scan(ctx, ssids, events)
+		age, err := nl.scan(ctx, ssids, freqs, events)
 		if err != nil {
 			return 0, err
 		}
@@ -77,23 +77,33 @@ func scanBatches(ssids [][]byte, max int) [][][]byte {
 	return slices.Collect(slices.Chunk(ssids, max))
 }
 
-// triggerScan starts a scan of all channels,
+// triggerScan starts a scan of the channels freqs (nil: all),
 // and joins the scan group for the events of its progress, until scanEnded.
-func (nl *nl80211) triggerScan(ssids [][]byte) error {
+func (nl *nl80211) triggerScan(ssids [][]byte, freqs []uint32) error {
 	if err := nl.joinGroup("scan"); err != nil {
 		return err
 	}
-	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) { encodeScanSSIDs(ae, ssids) })
+	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) { encodeScan(ae, ssids, freqs) })
 	if err != nil {
 		nl.leaveGroup("scan")
 	}
 	return err
 }
 
-func encodeScanSSIDs(ae *netlink.AttributeEncoder, ssids [][]byte) {
+// In the lists, the attribute type is the position, from 1.
+func encodeScan(ae *netlink.AttributeEncoder, ssids [][]byte, freqs []uint32) {
 	ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
 		for i, ssid := range ssids {
-			ae.Bytes(uint16(i+1), ssid) // a list: the type is the position
+			ae.Bytes(uint16(i+1), ssid)
+		}
+		return nil
+	})
+	if len(freqs) == 0 {
+		return
+	}
+	ae.Nested(unix.NL80211_ATTR_SCAN_FREQUENCIES, func(ae *netlink.AttributeEncoder) error {
+		for i, f := range freqs {
+			ae.Uint32(uint16(i+1), f)
 		}
 		return nil
 	})

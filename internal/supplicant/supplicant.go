@@ -300,6 +300,11 @@ type conn struct {
 	// one of nets. Its fields are the conn's, e.g. c.ssid.
 	*network
 	knownTime time.Time // the last one in the state file (see rememberTime)
+	// lastFreqMHz is the channel of the AP of a connection
+	// that lasted and just ended: the next attempt scans it first (see findAP).
+	// lastN is what we had negotiated with that AP.
+	lastFreqMHz uint32
+	lastN       *negotiation
 	// roamTo is the AP to connect to next, without a scan:
 	// the last connection ended to roam to it (see roam.go).
 	roamTo  *bss
@@ -460,7 +465,9 @@ type result struct {
 	// and whether we offered one this time.
 	pmksa      *pmksa
 	offeredPMK bool
-	roamTo     *bss // the connection ended to roam to this AP (see roam.go)
+	roamTo     *bss   // the connection ended to roam to this AP (see roam.go)
+	freqMHz    uint32 // the AP's channel (0: it is not where the connection ended)
+	n          *negotiation
 }
 
 // backoff decides how long Run waits before the next attempt:
@@ -515,6 +522,10 @@ func (c *conn) finished(res result) {
 	// what we learned about the AP before.
 	if !res.rekeys.gtkAt.IsZero() {
 		c.rekeys = res.rekeys
+	}
+	c.lastFreqMHz, c.lastN = 0, nil
+	if res.lasted {
+		c.lastFreqMHz, c.lastN = res.freqMHz, res.n
 	}
 	switch {
 	case res.pmksa != nil:
@@ -606,24 +617,17 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 
 	ap := c.roamTarget(c.capabilities(w, labor))
 	if ap == nil {
-		if len(c.nets) == 1 {
-			c.logf("scanning for SSID %q", c.ssid)
-		} else {
-			var ssids []string
-			for _, nw := range c.nets {
-				ssids = append(ssids, string(nw.ssid))
+		ap, err = c.findAP(ctx, func(freqs []uint32) (*candidate, error) {
+			maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), freqs, events)
+			if err != nil {
+				return nil, err
 			}
-			c.logf("scanning for SSIDs %q", ssids)
-		}
-		maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), events)
-		if err != nil {
-			return res, err
-		}
-		bsses, err := nl.scanResults()
-		if err != nil {
-			return res, err
-		}
-		ap, err = c.chooseNetwork(bsses, maxAge, func(nw *network) capabilities { return nw.capabilities(w, labor) })
+			bsses, err := nl.scanResults()
+			if err != nil {
+				return nil, err
+			}
+			return c.chooseNetwork(bsses, maxAge, func(nw *network) capabilities { return nw.capabilities(w, labor) })
+		})
 		if err != nil {
 			return res, err
 		}
@@ -712,8 +716,11 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
-	res.ap, res.sae = ap.bssid, ap.n.akm.sae
+	res.ap, res.sae, res.freqMHz, res.n = ap.bssid, ap.n.akm.sae, ap.freqMHz, ap.n
 	err = s.run(ctx, events)
+	if s.roamed {
+		res.freqMHz = 0
+	}
 	if rt, ok := errors.AsType[*roamTo](err); ok {
 		res.roamTo = rt.cand.bss
 	}
@@ -728,6 +735,58 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		}
 	}
 	return res, err
+}
+
+// findAP chooses an AP with scan,
+// which scans the channels freqs (nil: all) and chooses.
+//
+// After a connection that lasted,
+// it first scans only the channel of that connection's AP,
+// which takes a fraction of a second instead of a few seconds:
+// the AP usually is still there (it dropped us, or we lost a few beacons),
+// or it is back on the same channel.
+// The price: if another AP of the network, on another channel,
+// would be better by now, we find it only the next time, or by roaming.
+//
+// Only an AP of that connection's network ends the search.
+// An AP of another network on the channel says nothing
+// about the networks before it in Config.Networks:
+// their APs may be on other channels.
+//
+// An AP of the same network with weaker security than that connection's
+// (see weaker) is no reason to stop looking:
+// whoever jams our AP and sends beacons on its channel
+// would otherwise get us from SAE to PSK,
+// while an AP of the network with SAE is on another channel.
+func (c *conn) findAP(ctx context.Context, scan func(freqs []uint32) (*candidate, error)) (*candidate, error) {
+	what := fmt.Sprintf("SSID %q", c.nets[0].ssid)
+	if len(c.nets) > 1 {
+		var ssids []string
+		for _, nw := range c.nets {
+			ssids = append(ssids, string(nw.ssid))
+		}
+		what = fmt.Sprintf("SSIDs %q", ssids)
+	}
+	if freq := c.lastFreqMHz; freq != 0 {
+		c.logf("scanning for %s on %d MHz, the channel of the last connection", what, freq)
+		ap, err := scan([]uint32{freq})
+		switch {
+		case ctx.Err() != nil:
+			return ap, err
+		case err != nil:
+			c.logf("%v; scanning all channels", err)
+		case ap.nw != c.network:
+			c.logf("%v: another network (SSID %q) than the last connection's; scanning all channels", ap.bssid, ap.nw.ssid)
+		case c.lastN != nil && weaker(ap.n, c.lastN):
+			c.logf("%v: weaker security (%v) than the last connection's (%v); scanning all channels", ap.bssid, ap.n.akm.name, c.lastN.akm.name)
+		case ap.avoided:
+			c.logf("%v: failed recently; scanning all channels", ap.bssid)
+		default:
+			return ap, nil
+		}
+	}
+	c.logf("scanning for %s", what)
+	return scan(nil)
 }
 
 // probeSSID is the SSID to probe for when scanning for the network.

@@ -79,7 +79,8 @@ type session struct {
 	// state
 	authorizedAt time.Time // zero: not yet
 	// roam looks for a better AP once we are connected (nil: not; see roam.go).
-	roam *roaming
+	roam   *roaming
+	roamed bool // the driver roamed to another AP
 	// cached is the PMK that we offered the AP (nil: none; see pmksa.go).
 	cached *pmksa
 	eapAt  time.Time // when EAP last succeeded (zero: not in this session)
@@ -214,6 +215,7 @@ func (s *session) next(deadline time.Time) (event, error) {
 			// to another AP of the network on its own.
 			// That AP starts a new handshake,
 			// for which ours has the wrong address and elements.
+			s.roamed = true
 			return event{}, leave(reasonDeauthLeaving, fmt.Errorf("the driver roamed to %v: starting over", net.HardwareAddr(ev.attrs[unix.NL80211_ATTR_MAC])))
 		default:
 			return ev, nil

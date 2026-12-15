@@ -522,6 +522,15 @@ if [ "$OK" = 1 ] && [ "${KICK:-0}" != 0 ]; then
 	echo "reconnected after $((($(date +%s%N) - since) / 1000000)) ms (to within 500 ms)"
 	ping_both 3
 	CONNECTIONS=$((CONNECTIONS + 1))
+	if [ "$STATION" = vibesup ]; then
+		grep -q 'the channel of the last connection' "$LOGS/station.log" || fail "the station did not scan the last connection's channel first"
+		all=$(count 'scanning all channels' "$LOGS/station.log")
+		if [ "$KICK" = move ] && [ "$all" = 0 ]; then
+			fail "the station did not scan all channels for the AP that moved"
+		elif [ "$KICK" != move ] && [ "$all" != 0 ]; then
+			fail "the station did not find the AP on the last connection's channel"
+		fi
+	fi
 fi
 forget_silently() {
 	hostapd_cli deauthenticate "$(sta_addr)" tx=0

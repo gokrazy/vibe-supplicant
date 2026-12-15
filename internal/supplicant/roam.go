@@ -78,8 +78,8 @@ func roamMinGain(current int) int {
 // roamDriver is what roaming needs from the kernel, besides events.
 type roamDriver interface {
 	setCQM(thresholdDBm int32, hystDB uint32) error
-	triggerScan(ssids [][]byte) error // and receive scan events
-	scanEnded()                       // stop receiving them
+	triggerScan(ssids [][]byte, freqs []uint32) error // and receive scan events
+	scanEnded()                                       // stop receiving them
 	scanResults() ([]*bss, error)
 }
 
@@ -200,7 +200,7 @@ func (r *roaming) cqm(a attrs) {
 
 func (r *roaming) scan() {
 	start := time.Now()
-	if err := r.drv.triggerScan(r.probes); err != nil {
+	if err := r.drv.triggerScan(r.probes, nil); err != nil {
 		r.logf("roaming: starting a scan: %v", err)
 		r.afterScan()
 		return
