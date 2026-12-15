@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -398,5 +400,156 @@ func TestFinal(t *testing.T) {
 	}
 	if !bytes.Equal(peer.MSK(), srv.key) {
 		t.Errorf("MSK() = %x after forged packets, want the conversation's %x", peer.MSK(), srv.key)
+	}
+}
+
+// An EAP-Failure after we proposed our method says so,
+// also when a packet we ignored came in between.
+func TestFailureAfterNak(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	srv := newTestServer(t, pki, typePEAP)
+	peer := newTestPeer(t, pki.config("peap"))
+	if _, _, err := peer.Handle(srv.request(typeIdentity, nil)); err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := peer.Handle(srv.request(4, []byte{16})) // MD5-Challenge
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nak, err := parsePacket(resp); err != nil || nak.typ != typeNak || !bytes.Equal(nak.data, []byte{typePEAP}) {
+		t.Fatalf("response %x (%v), want a Nak proposing PEAP", resp, err)
+	}
+	// Ignored: a Nak from the AP.
+	if _, _, err := peer.Handle(packet{code: codeRequest, id: 0xab, typ: typeNak}.marshal()); err == nil {
+		t.Error("a Nak from the AP: no error")
+	}
+	if _, res, err := peer.Handle(srv.final(codeFailure)); err != nil || res != Failed || peer.Started() || !peer.Nakked() {
+		t.Errorf("failure after our Nak: %v, %v, Started() = %v, Nakked() = %v; want Failed, after a Nak, before any method", res, err, peer.Started(), peer.Nakked())
+	}
+}
+
+// forgedRequests are requests for PEAP that anyone can make up.
+func forgedRequests(id byte) map[string][]byte {
+	return map[string][]byte{
+		"NoFlags":     {codeRequest, id, 0, 5, typePEAP},
+		"Empty":       {codeRequest, id, 0, 6, typePEAP, 0},
+		"ShortLength": {codeRequest, id, 0, 8, typePEAP, flagLength, 0, 0},
+		"Start":       {codeRequest, id, 0, 6, typePEAP, flagStart},
+		"TooLong":     {codeRequest, id, 0, 10, typePEAP, flagLength, 0, 0x10, 0, 0},
+	}
+}
+
+// What anyone in radio range can send while the method runs is ignored,
+// and the conversation goes on.
+func TestForgedMidMethod(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	forged := forgedRequests(0xab)
+	forged["Identity"] = []byte{codeRequest, 0xab, 0, 5, typeIdentity}
+	forged["OtherMethod"] = []byte{codeRequest, 0xab, 0, 6, 4, 16}
+	for name, forged := range forged {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t, pki, typePEAP)
+			peer := newTestPeer(t, pki.config("peap"))
+			req := srv.request(typeIdentity, nil)
+			for round := 0; req[0] == codeRequest; round++ {
+				resp, _, err := peer.Handle(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if round == 2 {
+					resp, res, err := peer.Handle(forged)
+					if fe := (*FatalError)(nil); err == nil || errors.As(err, &fe) || res != Continue || resp != nil {
+						t.Fatalf("forged request: %x, %v, %v; want an error that is not fatal", resp, res, err)
+					}
+				}
+				if req, err = srv.next(resp); err != nil {
+					t.Fatalf("server: %v", err)
+				}
+			}
+			if _, res, err := peer.Handle(req); err != nil || res != Succeeded || !bytes.Equal(peer.MSK(), srv.key) {
+				t.Errorf("end of the conversation: %v, %v, MSK %x; want success with the server's key %x", res, err, peer.MSK(), srv.key)
+			}
+		})
+	}
+}
+
+// Once EAP succeeded, a request for the method
+// that does not follow an identity request belongs to no conversation.
+// Before the 4-way handshake, anyone in radio range can send one,
+// and after it, a host on the AP's wired network.
+func TestRequestAfterSuccess(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	// In a bubble: a method that took such a request
+	// would wait for its TLS side, which has ended, until a timeout.
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTestServer(t, pki, typePEAP)
+		peer := newTestPeer(t, pki.config("peap"))
+		for range 2 { // the second time: a reauthentication
+			if res, err := srv.converse(peer); err != nil || res != Succeeded {
+				t.Fatalf("conversation: %v, %v; want success", res, err)
+			}
+			forged := forgedRequests(srv.id + 1)
+			forged["Record"] = packet{code: codeRequest, id: srv.id + 1, typ: typePEAP, data: []byte{0, 0x17, 3, 3, 0, 4, 0xde, 0xad, 0xbe, 0xef}}.marshal()
+			for name, forged := range forged {
+				resp, res, err := peer.Handle(forged)
+				if fe := (*FatalError)(nil); err == nil || errors.As(err, &fe) || res != Continue || resp != nil {
+					t.Errorf("%s: %x, %v, %v; want an error that is not fatal", name, resp, res, err)
+				}
+			}
+			if !bytes.Equal(peer.MSK(), srv.key) {
+				t.Errorf("MSK() = %x after forged requests, want the conversation's %x", peer.MSK(), srv.key)
+			}
+		}
+	})
+}
+
+// A conversation that stops after the method started
+// (a reauthentication that stalls at a RADIUS proxy,
+// or one forged by a host on the AP's wired network)
+// must not block every later one:
+// after idleTimeout without a request, an identity request starts a new one.
+func TestStalledConversation(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTestServer(t, pki, typePEAP)
+		peer := newTestPeer(t, pki.config("peap"))
+		identity := func(id byte) []byte {
+			return packet{code: codeRequest, id: id, typ: typeIdentity}.marshal()
+		}
+		if _, _, err := peer.Handle(identity(200)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := peer.Handle(packet{code: codeRequest, id: 201, typ: typePEAP, data: []byte{flagStart}}.marshal()); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(idleTimeout - time.Second)
+		if _, _, err := peer.Handle(identity(202)); err == nil {
+			t.Error("identity request within the idle time: no error")
+		}
+		time.Sleep(time.Second)
+		if res, err := srv.converse(peer); err != nil || res != Succeeded {
+			t.Fatalf("conversation after the idle time: %v, %v; want success", res, err)
+		}
+	})
+}
+
+// A notification after the conversation ended starts none:
+// an EAP-Success or EAP-Failure after it is still no end of a conversation.
+func TestNotificationAfterSuccess(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	for _, code := range []byte{codeSuccess, codeFailure} {
+		srv := newTestServer(t, pki, typePEAP)
+		peer := newTestPeer(t, pki.config("peap"))
+		if res, err := srv.converse(peer); err != nil || res != Succeeded {
+			t.Fatalf("conversation: %v, %v; want success", res, err)
+		}
+		note := packet{code: codeRequest, id: srv.id + 1, typ: typeNotification, data: []byte("hello")}.marshal()
+		if _, _, err := peer.Handle(note); err != nil {
+			t.Fatalf("notification: %v", err)
+		}
+		if _, res, err := peer.Handle(packet{code: code, id: srv.id + 1}.marshal()); err == nil || res != Continue {
+			t.Errorf("packet with code %d after a notification after the conversation ended: %v, %v; want an error, Continue", code, res, err)
+		}
 	}
 }

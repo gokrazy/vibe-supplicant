@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // EAP codes and types (RFC 3748, IANA "EAP Method Types").
@@ -90,6 +91,20 @@ type FatalError struct{ Err error }
 func (e *FatalError) Error() string { return e.Err.Error() }
 func (e *FatalError) Unwrap() error { return e.Err }
 
+// packetError is about a packet that left the method's state as it was.
+// Other errors of a method are fatal: crypto/tls cannot go back.
+type packetError struct{ err error }
+
+func (e *packetError) Error() string { return e.err.Error() }
+func (e *packetError) Unwrap() error { return e.err }
+
+func malformed(format string, args ...any) error {
+	return &packetError{fmt.Errorf(format, args...)}
+}
+
+// RFC 4137's idleWhile, with wpa_supplicant's default.
+const idleTimeout = 60 * time.Second
+
 // Peer is our side of the EAP conversations of one association.
 type Peer struct {
 	// config
@@ -104,6 +119,7 @@ type Peer struct {
 	lastID   byte
 	lastHash [sha256.Size]byte
 	lastResp []byte
+	lastAt   time.Time
 
 	talking   bool // we answered a request, and no success or failure since
 	succeeded bool // the method is done, until the next identity request
@@ -132,10 +148,13 @@ func (p *Peer) Handle(b []byte) (resp []byte, _ Result, _ error) {
 	// RFC 3748, 4.1: a retransmitted request gets the same response again.
 	hash := sha256.Sum256(b[:headerLen+1+len(pkt.data)])
 	if p.lastResp != nil && pkt.id == p.lastID && hash == p.lastHash {
+		p.lastAt = time.Now()
 		return p.lastResp, Continue, nil
 	}
+	nakked := p.nakked
 	data, err := p.request(pkt)
 	if err != nil {
+		p.nakked = nakked // a packet we ignore changes nothing
 		return nil, Continue, err
 	}
 	typ := pkt.typ
@@ -144,7 +163,11 @@ func (p *Peer) Handle(b []byte) (resp []byte, _ Result, _ error) {
 	}
 	resp = packet{code: codeResponse, id: pkt.id, typ: typ, data: data}.marshal()
 	p.lastID, p.lastHash, p.lastResp = pkt.id, hash, resp
-	p.talking = true
+	// A notification starts no conversation that a success or failure could end.
+	if pkt.typ != typeNotification {
+		p.talking = true
+	}
+	p.lastAt = time.Now()
 	return resp, Continue, nil
 }
 
@@ -178,6 +201,14 @@ func (p *Peer) request(pkt packet) ([]byte, error) {
 	p.nakked = false
 	switch pkt.typ {
 	case typeIdentity:
+		if p.method != nil && !p.succeeded {
+			// Starting over would make the server's next request fail the method,
+			// so RFC 4137 (4.6) discards it, unless the conversation has stalled.
+			if time.Since(p.lastAt) < idleTimeout {
+				return nil, fmt.Errorf("EAP identity request while %s is running", p.cfg.name)
+			}
+			p.logf("EAP: %s had no request for %v: giving it up for a new conversation", p.cfg.name, idleTimeout)
+		}
 		p.Close()
 		p.succeeded = false
 		p.logf("EAP: identity requested, answering %q", p.cfg.outerIdentity)
@@ -188,7 +219,15 @@ func (p *Peer) request(pkt packet) ([]byte, error) {
 	case typeNak:
 		return nil, errors.New("EAP Nak from the AP")
 	}
+	if p.succeeded {
+		// A reauthentication starts with an identity request.
+		// A method error here would end a connection that has its keys.
+		return nil, fmt.Errorf("EAP request of type %d after %s succeeded, without an identity request", pkt.typ, p.cfg.name)
+	}
 	if pkt.typ != p.cfg.method.typ {
+		if p.method != nil {
+			return nil, fmt.Errorf("EAP request of type %d while %s is running", pkt.typ, p.cfg.name)
+		}
 		// Propose ours (RFC 3748, 5.3.1).
 		p.logf("EAP: the server proposes method %d, we want %s", pkt.typ, p.cfg.name)
 		p.nakked = true
@@ -199,6 +238,9 @@ func (p *Peer) request(pkt packet) ([]byte, error) {
 		p.logf("EAP: starting %s", p.cfg.name)
 	}
 	data, err := p.method.process(pkt.data)
+	if pe := (*packetError)(nil); errors.As(err, &pe) {
+		return nil, fmt.Errorf("%s: %w", p.cfg.name, err)
+	}
 	if err != nil {
 		return nil, &FatalError{fmt.Errorf("%s: %w", p.cfg.name, err)}
 	}

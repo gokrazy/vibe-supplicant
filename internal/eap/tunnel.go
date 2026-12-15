@@ -53,13 +53,13 @@ type framing struct {
 // or else our response: an ACK of the server's fragment, or our next fragment.
 func (f *framing) receive(data []byte) (msg []byte, complete bool, resp []byte, _ error) {
 	if len(data) < 1 {
-		return nil, false, nil, errors.New("TLS message without flags")
+		return nil, false, nil, malformed("TLS message without flags")
 	}
 	flags := data[0]
 	data = data[1:]
 	if flags&flagLength != 0 {
 		if len(data) < 4 {
-			return nil, false, nil, errors.New("TLS message too short for its length field")
+			return nil, false, nil, malformed("TLS message too short for its length field")
 		}
 		data = data[4:]
 	}
@@ -263,17 +263,17 @@ func (m *method) close() {
 
 func (m *method) process(data []byte) ([]byte, error) {
 	if len(data) < 1 {
-		return nil, errors.New("message without flags")
+		return nil, malformed("message without flags")
 	}
 	if data[0]&flagStart != 0 {
 		if m.tunnel != nil {
-			return nil, errors.New("the server started over")
+			return nil, malformed("the server started over")
 		}
 		m.tunnel = newTunnel()
 		return m.respond(m.tunnel.start(func(c net.Conn) *tls.Conn { return tls.Client(c, m.tlsConfig()) }, m.run))
 	}
 	if m.tunnel == nil {
-		return nil, errors.New("message before the server's start")
+		return nil, malformed("message before the server's start")
 	}
 	msg, complete, resp, err := m.framing.receive(data)
 	if err != nil || !complete {
@@ -282,6 +282,9 @@ func (m *method) process(data []byte) ([]byte, error) {
 	if len(msg) == 0 {
 		// Cisco ACS ends PEAP with an empty message,
 		// which wpa_supplicant acknowledges, too.
+		if !m.finished {
+			return nil, malformed("empty message from the server")
+		}
 		return []byte{0}, nil
 	}
 	return m.respond(m.tunnel.step(msg))
