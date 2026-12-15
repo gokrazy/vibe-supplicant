@@ -150,6 +150,26 @@ func TestAntiCloggingToken(t *testing.T) {
 	}
 }
 
+// TestStatusMismatch checks that the AP must derive the PWE
+// the way we told it to:
+// status 126 (hash to element) in answer to 0 (hunting and pecking),
+// or the other way around,
+// means that someone tampered with the beacon or with our commit.
+func TestStatusMismatch(t *testing.T) {
+	for _, h2e := range []bool{false, true} {
+		ap, sta := newPair(t, testPassword, h2e)
+		f := ap.receiveCommit(sta.Commit())
+		st := statusHashToElement
+		if h2e {
+			st = statusSuccess
+		}
+		binary.LittleEndian.PutUint16(f[mgmtHeaderLen+4:], uint16(st))
+		if _, done, err := sta.Handle(f); done || err == nil || !strings.Contains(err.Error(), "rejected our commit") {
+			t.Errorf("h2e %v: AP commit with status %v: Handle() = %v, %v; want an error", h2e, st, done, err)
+		}
+	}
+}
+
 func TestFailures(t *testing.T) {
 	for _, tt := range []struct {
 		name     string

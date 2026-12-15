@@ -197,7 +197,8 @@ func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
 		return x.retryWithToken(body)
 	case st == statusGroupNotSupported:
 		return nil, errors.New("SAE: the AP does not support group 19 (P-256)")
-	case st != statusSuccess && st != statusHashToElement:
+	case st != x.commitStatus():
+		// Also the other way to derive the PWE: a downgrade.
 		return nil, fmt.Errorf("SAE: the AP rejected our commit, status: %v", st)
 	}
 	if len(body) < groupLen+commitLen || binary.LittleEndian.Uint16(body) != group {
