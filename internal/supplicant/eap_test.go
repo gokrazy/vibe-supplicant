@@ -23,6 +23,7 @@ import (
 type fakeEAP struct {
 	msk             []byte
 	started, nakked bool
+	finished        bool // the method is done on our side, and waits for the EAP-Success
 	closed          bool
 	recheck         *eap.Recheck
 }
@@ -38,7 +39,11 @@ func (f *fakeEAP) Handle(packet []byte) ([]byte, eap.Result, error) {
 	case "our method":
 		f.started, f.nakked = true, false
 		return []byte("client hello"), eap.Continue, nil
+	case "server finished":
+		f.finished = true
+		return []byte("ack"), eap.Continue, nil
 	case "success":
+		f.finished = false
 		return nil, eap.Succeeded, nil
 	case "failure":
 		return nil, eap.Failed, nil
@@ -54,6 +59,12 @@ func (f *fakeEAP) Nakked() bool  { return f.nakked }
 func (f *fakeEAP) Close()        { f.closed = true }
 
 func (f *fakeEAP) ServerRecheck() *eap.Recheck { return f.recheck }
+
+func (f *fakeEAP) LowerLayerSuccess() bool {
+	was := f.finished
+	f.finished = false
+	return was
+}
 
 type eapTest struct {
 	*sessionTest
@@ -280,6 +291,99 @@ func TestSessionEAPUnexpected(t *testing.T) {
 		st.frame(eapolFrame(2, eapolEAP, []byte("failure")))
 		st.wantCalls()
 		st.leave()
+	})
+}
+
+// Nobody retransmits an EAP-Success.
+// If it is lost, the AP's message 1/4 stands for it,
+// once the method is done on our side.
+func TestSessionEAPSuccessLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+		et.request("identity?")
+		et.request("our method")
+		et.wantCalls("send in clear", "send in clear")
+
+		// The method is not done: anyone can send a message 1/4.
+		et.frame(et.ap.message1())
+		et.wantCalls()
+
+		et.request("server finished")
+		et.wantCalls("send in clear")
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.wantCalls("send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+		et.enc = frameEncrypted
+
+		// The same when we authenticate again: the next handshake has the new key.
+		msk := bytes.Repeat([]byte{0x4e}, 64)
+		et.peer.msk, et.ap.pmk = msk, msk[:pmkLen]
+		et.request("identity?")
+		et.request("our method")
+		et.request("server finished")
+		et.wantCalls("send", "send", "send")
+		// Not for a message 1/4 that the handshake would not answer.
+		et.enc = frameUnencrypted
+		et.frame(et.ap.message1())
+		et.wantCalls()
+		et.enc = frameEncrypted
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.wantCalls("send", "send", "pairwise key")
+		et.leave()
+	})
+}
+
+// A message 1/4 that the handshake does not answer
+// does not stand for the EAP-Success.
+func TestSessionEAPSuccessLostNotAnswered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+		et.request("identity?")
+		et.request("our method")
+		et.request("server finished")
+		et.wantCalls("send in clear", "send in clear", "send in clear")
+
+		m := et.ap.message(infoPairwise)
+		m.Nonce, m.MIC = et.ap.anonce, [micLen]byte{1}
+		et.frame(m.marshal())
+		et.wantCalls()
+		et.leave()
+		if !et.peer.finished {
+			t.Error("a message 1/4 with a MIC field stood for the EAP-Success")
+		}
+	})
+}
+
+// Once the pairwise key is installed, the AP sends message 1/4 encrypted.
+// An unencrypted one, which anyone can send,
+// does not end the EAP conversation in the AP's place.
+func TestSessionEAPSuccessLostUnencrypted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+		et.authenticate()
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.wantCalls("send in clear", "send in clear", "send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+
+		et.enc = frameEncrypted
+		et.request("identity?")
+		et.request("our method")
+		et.request("server finished")
+		et.wantCalls("send", "send", "send")
+		et.enc = frameUnencrypted
+		et.frame(et.ap.message1())
+		et.wantCalls()
+		et.leave()
+		if !et.peer.finished {
+			t.Error("an unencrypted message 1/4 stood for the EAP-Success")
+		}
 	})
 }
 

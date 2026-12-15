@@ -534,6 +534,41 @@ func TestStalledConversation(t *testing.T) {
 	})
 }
 
+// The EAP-Success is lost on the air.
+// The AP's message 1/4, which follows it, counts as the success
+// once the method has succeeded on our side, and not before.
+func TestLostSuccess(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	srv := newTestServer(t, pki, typePEAP)
+	peer := newTestPeer(t, pki.config("peap"))
+	if peer.LowerLayerSuccess() {
+		t.Fatal("LowerLayerSuccess() = true before any conversation")
+	}
+	req := srv.request(typeIdentity, nil)
+	for req[0] == codeRequest {
+		resp, _, err := peer.Handle(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req, err = srv.next(resp); err != nil {
+			t.Fatalf("server: %v", err)
+		}
+		if req[0] == codeRequest && peer.LowerLayerSuccess() {
+			t.Fatal("LowerLayerSuccess() = true before the server's last request")
+		}
+	}
+	if !peer.LowerLayerSuccess() || !bytes.Equal(peer.MSK(), srv.key) {
+		t.Fatalf("LowerLayerSuccess() = false or MSK() = %x, want the server's key %x", peer.MSK(), srv.key)
+	}
+	// The EAP-Success that comes late is ignored.
+	if _, res, err := peer.Handle(req); err == nil || res != Continue {
+		t.Errorf("late EAP-Success: %v, %v; want an error, Continue", res, err)
+	}
+	if peer.LowerLayerSuccess() {
+		t.Error("LowerLayerSuccess() = true a second time")
+	}
+}
+
 // A notification after the conversation ended starts none:
 // an EAP-Success or EAP-Failure after it is still no end of a conversation.
 func TestNotificationAfterSuccess(t *testing.T) {

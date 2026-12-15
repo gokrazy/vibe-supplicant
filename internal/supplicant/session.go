@@ -96,6 +96,7 @@ type eapPeer interface {
 	Started() bool
 	Nakked() bool
 	ServerRecheck() *eap.Recheck
+	LowerLayerSuccess() bool
 	Close()
 }
 
@@ -427,14 +428,7 @@ func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) er
 	}
 	switch res {
 	case eap.Succeeded:
-		// The first half of the MSK is the PMK (IEEE 802.11-2020, 12.7.1.3).
-		s.hs.pmk = s.eap.MSK()[:pmkLen]
-		s.setRecheck(s.eap.ServerRecheck())
-		if s.authorizedAt.IsZero() {
-			s.logf("EAP authentication (%s) succeeded, waiting for the 4-way handshake", s.eapMethod)
-		} else {
-			s.logf("EAP reauthentication (%s) succeeded", s.eapMethod)
-		}
+		s.eapSucceeded("")
 	case eap.Failed:
 		// Only once the method started can the failure be about our credentials:
 		// before, the server has seen nothing but the outer identity.
@@ -449,6 +443,38 @@ func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) er
 		return leave(reason8021XAuthFailed, withCause(causeCredentials, fmt.Errorf("the RADIUS server rejected us (%s): wrong identity, password or certificate?", s.eapMethod)))
 	}
 	return nil
+}
+
+// eapSucceeded takes the key of the EAP conversation that succeeded.
+// how says so for the log, if it was not by an EAP-Success.
+func (s *session) eapSucceeded(how string) {
+	// The first half of the MSK is the PMK (IEEE 802.11-2020, 12.7.1.3).
+	s.hs.pmk = s.eap.MSK()[:pmkLen]
+	s.setRecheck(s.eap.ServerRecheck())
+	if s.authorizedAt.IsZero() {
+		s.logf("EAP authentication (%s) succeeded%s, waiting for the 4-way handshake", s.eapMethod, how)
+	} else {
+		s.logf("EAP reauthentication (%s) succeeded%s", s.eapMethod, how)
+	}
+}
+
+// keyAsEAPSuccess takes a message 1/4 for the EAP-Success
+// if the method has finished on our side:
+// the AP sends one right after the other,
+// and the EAP-Success, which nobody retransmits, got lost (RFC 3748, 4.2).
+// Without this, we would answer with no key, or with the last one,
+// and the AP would give up on us.
+// Only a message 1/4 that the handshake would answer counts.
+func (s *session) keyAsEAPSuccess(ev *event) {
+	if s.eap == nil || s.hs.installedTK != nil && ev.enc == frameUnencrypted {
+		return
+	}
+	if _, kind, err := s.hs.receive(ev.frame); err != nil || kind != message1 {
+		return
+	}
+	if s.eap.LowerLayerSuccess() {
+		s.eapSucceeded(" (message 1/4 came instead of the EAP-Success, which must have been lost)")
+	}
 }
 
 // clockCheckInterval is how often a session looks whether the clock is right
@@ -578,6 +604,7 @@ func (s *session) whileConnected(ev event) error {
 // handleKey reacts to an EAPOL-Key frame from the AP.
 // It reports whether the first 4-way handshake completed with it.
 func (s *session) handleKey(ev *event) (authorized bool, err error) {
+	s.keyAsEAPSuccess(ev)
 	resp, err := s.hs.handle(ev.frame, ev.enc)
 	if fatal, ok := errors.AsType[*fatalError](err); ok {
 		return false, leave(fatal.reason, err)

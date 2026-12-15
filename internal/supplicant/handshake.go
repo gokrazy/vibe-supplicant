@@ -136,15 +136,39 @@ func (h *handshake) inClear(enc frameEncryption) bool {
 }
 
 func (h *handshake) react(frame []byte, enc frameEncryption) (*response, error) {
-	msg, err := parseKeyFrame(frame)
+	msg, kind, err := h.receive(frame)
 	if err != nil {
 		return nil, err
 	}
+	switch kind {
+	case message1:
+		return h.message1(msg, enc)
+	case message3:
+		return h.message3(msg)
+	}
+	return h.groupMessage1(msg)
+}
+
+type messageKind int
+
+const (
+	message1 messageKind = iota + 1
+	message3
+	groupMessage1
+)
+
+// receive parses a frame and says which message it is,
+// after the checks that take no key.
+func (h *handshake) receive(frame []byte) (*keyFrame, messageKind, error) {
+	msg, err := parseKeyFrame(frame)
+	if err != nil {
+		return nil, 0, err
+	}
 	if h.authentic && msg.ReplayCounter <= h.counter {
-		return nil, fmt.Errorf("replayed message: counter %d, want more than %d", msg.ReplayCounter, h.counter)
+		return nil, 0, fmt.Errorf("replayed message: counter %d, want more than %d", msg.ReplayCounter, h.counter)
 	}
 	if v := msg.Info & infoVersion; v != h.akm.version {
-		return nil, fmt.Errorf("key descriptor version %d, want %d for %s", v, h.akm.version, h.akm.name)
+		return nil, 0, fmt.Errorf("key descriptor version %d, want %d for %s", v, h.akm.version, h.akm.name)
 	}
 	info := msg.Info &^ infoVersion
 	if info&infoPairwise == 0 {
@@ -155,13 +179,16 @@ func (h *handshake) react(frame []byte, enc frameEncryption) (*response, error) 
 	switch info {
 	case infoPairwise | infoAck,
 		infoPairwise | infoAck | infoSecure: // hostapd, when it renews the pairwise key
-		return h.message1(msg, enc)
+		if msg.MIC != [micLen]byte{} {
+			return nil, 0, errors.New("message 1/4: MIC field is not zero")
+		}
+		return msg, message1, nil
 	case infoPairwise | infoInstall | infoAck | infoMIC | infoSecure | infoEncrypted:
-		return h.message3(msg)
+		return msg, message3, nil
 	case infoAck | infoMIC | infoSecure | infoEncrypted:
-		return h.groupMessage1(msg)
+		return msg, groupMessage1, nil
 	}
-	return nil, fmt.Errorf("unexpected message (key info %#04x)", msg.Info)
+	return nil, 0, fmt.Errorf("unexpected message (key info %#04x)", msg.Info)
 }
 
 func (h *handshake) replyTo(msg *keyFrame, info uint16) *keyFrame {
@@ -189,8 +216,6 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 	switch {
 	case h.installedTK != nil && enc == frameUnencrypted:
 		return nil, errors.New("unencrypted message 1/4 although a pairwise key is installed")
-	case msg.MIC != [micLen]byte{}:
-		return nil, errors.New("message 1/4: MIC field is not zero")
 	case h.pmk == nil:
 		// With SAE, the PMK comes from the authentication.
 		// Keys derived without one would come from public values only.

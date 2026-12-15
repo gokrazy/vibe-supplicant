@@ -188,13 +188,23 @@ func (p *Peer) final(pkt packet) (Result, error) {
 		return Failed, nil
 	}
 	// A success's identifier proves nothing; the 4-way handshake does.
-	if p.method == nil || !p.method.finished {
+	if !p.LowerLayerSuccess() {
 		return Continue, errors.New("EAP-Success before the method completed")
+	}
+	return Succeeded, nil
+}
+
+// LowerLayerSuccess ends the conversation like an EAP-Success,
+// if its method has succeeded on our side:
+// for a message 1/4 that comes instead of a lost EAP-Success (RFC 3748, 4.2).
+func (p *Peer) LowerLayerSuccess() bool {
+	if !p.talking || p.method == nil || !p.method.finished {
+		return false
 	}
 	p.talking, p.succeeded = false, true
 	// Ends its goroutine; the key stays.
 	p.method.close()
-	return Succeeded, nil
+	return true
 }
 
 func (p *Peer) request(pkt packet) ([]byte, error) {
