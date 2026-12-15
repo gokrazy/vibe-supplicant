@@ -33,6 +33,8 @@ var (
 
 	// The AKMs we implement, most preferred first.
 	akms = []*akm{akmSAE, akmPSKSHA256, akmPSK}
+	// While SAE keeps failing (see conn.saeFailures).
+	akmsPSKFirst = []*akm{akmPSKSHA256, akmPSK, akmSAE}
 )
 
 // akmNames names the AKM suites as, ours by name.

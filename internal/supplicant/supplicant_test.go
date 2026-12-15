@@ -104,6 +104,52 @@ func TestCause(t *testing.T) {
 	}
 }
 
+func TestSAEFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+		var (
+			saeFailed = result{ap: ap, sae: true}
+			saeLocal  = result{ap: ap, sae: true, cause: causeLocal}
+			saeLasted = result{ap: ap, sae: true, authorized: true, lasted: true}
+			saeShort  = result{ap: ap, sae: true, authorized: true} // authorized, but over early
+			pskFailed = result{ap: ap}
+			pskLasted = result{ap: ap, authorized: true, lasted: true}
+		)
+		c := &conn{avoids: make(map[string]time.Time), pmk: testPMK(), logf: t.Logf}
+		step := func(res result, want bool) {
+			t.Helper()
+			c.finished(res)
+			if got := c.pskFirst(); got != want {
+				t.Errorf("after %+v: PSK first: %v, want %v", res, got, want)
+			}
+		}
+		// Failures on our side do not count,
+		// and a connection with SAE that lasts starts the count again.
+		step(saeFailed, false)
+		step(saeFailed, false)
+		step(saeLocal, false)
+		// Neither does an end after the connection was authorized: SAE worked.
+		step(saeShort, false)
+		step(saeLasted, false)
+		step(saeFailed, false)
+		step(saeFailed, false)
+		step(saeFailed, true)
+		// A connection with PSK changes nothing:
+		// the next attempts use PSK right away.
+		step(pskLasted, true)
+		// After a while, we try SAE again.
+		time.Sleep(retrySAEAfter)
+		if c.pskFirst() {
+			t.Errorf("PSK first after %v, want SAE first again", retrySAEAfter)
+		}
+		// If PSK fails as well, we are back to SAE.
+		step(saeFailed, false)
+		step(saeFailed, false)
+		step(saeFailed, true)
+		step(pskFailed, false)
+	})
+}
+
 func TestAvoids(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &conn{avoids: make(map[string]time.Time)}

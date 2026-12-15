@@ -14,6 +14,8 @@
 //     without password identifiers and without SAE-PK.
 //   - Nothing authenticates a rejection of our SAE confirm:
 //     a forged one reads as a wrong password.
+//   - In transition mode, three failures of SAE in a row,
+//     which anyone in range can forge, make us try WPA2 as well.
 package supplicant
 
 import (
@@ -76,6 +78,11 @@ const (
 	// a restart of the process gets a fresh start.
 	maxLocalFailures = 10
 
+	// After this many failed attempts with SAE in a row, we also try PSK
+	// (see conn.saeFailures), and SAE again once this time has passed.
+	maxSAEFailures = 3
+	retrySAEAfter  = time.Hour
+
 	radioOffPoll = 2 * time.Second // while the radio is switched off
 )
 
@@ -127,9 +134,18 @@ type conn struct {
 	logf     func(string, ...any)
 
 	// state
-	avoids       map[string]time.Time // BSSID → until when to prefer other APs
-	ifindex      int                  // 0: none yet
-	operstateErr error                // the last one, to log it once
+	avoids  map[string]time.Time // BSSID → until when to prefer other APs
+	ifindex int                  // 0: none yet
+	// saeFailures counts the attempts with SAE
+	// that failed before the connection was authorized,
+	// since the last connection with SAE that lasted.
+	// From maxSAEFailures on, we stop preferring SAE (see capabilities.pskFirst):
+	// an AP whose SAE does not work must not keep us off a network
+	// that still offers WPA2.
+	// A failed attempt with PSK, or retrySAEAfter, starts the count again.
+	saeFailures  int
+	pskSince     time.Time // when saeFailures reached maxSAEFailures
+	operstateErr error     // the last one, to log it once
 }
 
 func (c *conn) run(ctx context.Context) error {
@@ -231,9 +247,11 @@ func causeOf(err error) cause {
 
 // result is how a connection attempt went.
 type result struct {
-	ap     net.HardwareAddr // the AP we tried (nil: we did not get that far)
-	cause  cause            // why it ended
-	lasted bool             // the connection was authorized for minSessionTime or longer
+	ap         net.HardwareAddr // the AP we tried (nil: we did not get that far)
+	sae        bool             // with SAE
+	cause      cause            // why it ended
+	authorized bool             // the 4-way handshake completed
+	lasted     bool             // the connection was authorized for minSessionTime or longer
 }
 
 // backoff decides how long Run waits before the next attempt:
@@ -278,9 +296,35 @@ func failedOnOurSide(res result, err error) bool {
 func (c *conn) finished(res result) {
 	now := time.Now()
 	maps.DeleteFunc(c.avoids, func(_ string, until time.Time) bool { return now.After(until) })
-	if res.ap != nil && !res.lasted && res.cause != causeLocal {
+	failedWithAP := res.ap != nil && !res.lasted && res.cause != causeLocal
+	if failedWithAP {
 		c.avoids[string(res.ap)] = now.Add(avoidFailedAP)
 	}
+	switch wasPSKFirst := c.pskFirst(); {
+	case res.sae && res.lasted:
+		c.saeFailures = 0
+	case res.sae && failedWithAP && !res.authorized:
+		// Once the connection was authorized, SAE has worked:
+		// whoever can end a connection (by jamming, say)
+		// must not get us to use PSK.
+		if c.saeFailures++; c.saeFailures == maxSAEFailures {
+			c.pskSince = now
+			if c.pmk != nil {
+				c.logf("SAE failed %d times in a row: trying WPA2 (PSK) as well, if the network offers it", c.saeFailures)
+			}
+		}
+	case wasPSKFirst && failedWithAP:
+		c.saeFailures = 0 // PSK does not work either
+	}
+}
+
+// pskFirst reports whether SAE failed so often that we stop preferring it
+// (see conn.saeFailures).
+func (c *conn) pskFirst() bool {
+	if c.saeFailures >= maxSAEFailures && time.Since(c.pskSince) >= retrySAEAfter {
+		c.saeFailures = 0
+	}
+	return c.saeFailures >= maxSAEFailures
 }
 
 // connect makes one connection attempt
@@ -351,6 +395,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		mfpOptional: labor.mfpOptional(),
 		requireMFP:  c.cfg.RequireMFP,
 		psk:         c.pmk != nil,
+		pskFirst:    c.pskFirst(),
 		sae:         labor.sae && c.password != nil,
 		noSAE:       labor.noSAE,
 	}
@@ -404,9 +449,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
-	res.ap = ap.bssid
+	res.ap, res.sae = ap.bssid, ap.n.akm.sae
 	err = s.run(ctx, events)
-	res.lasted = !s.authorizedAt.IsZero() && time.Since(s.authorizedAt) >= minSessionTime
+	res.authorized = !s.authorizedAt.IsZero()
+	res.lasted = res.authorized && time.Since(s.authorizedAt) >= minSessionTime
 	return res, err
 }
 

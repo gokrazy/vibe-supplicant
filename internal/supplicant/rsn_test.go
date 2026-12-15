@@ -155,6 +155,12 @@ func TestNegotiate(t *testing.T) {
 			mfp: true,
 			own: unhex(t, "301a0100000fac040100000fac040100000fac0880000000000fac06"),
 		}},
+		{name: "transition mode, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, mfpOptional: true, psk: true, sae: true, pskFirst: true}, want: mfp(0x80)},
+		{name: "WPA3 only, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: capabilities{mfp: true, mfpOptional: true, psk: true, sae: true, pskFirst: true}, want: &negotiation{
+			akm: akmSAE,
+			mfp: true,
+			own: unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"),
+		}},
 		{name: "SAE without MFP", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akmSAE.suite} }), can: wpa3, wantErr: "SAE: needs management frame protection"},
 		{name: "WPA3, the driver cannot do SAE", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: capabilities{mfp: true, psk: true, noSAE: "the driver does not support it"}, wantErr: "authentication methods [SAE]: none we can use; SAE: the driver does not support it"},
 		{name: "WPA2, a password too short for PSK", ri: ap(func(*rsnInfo) {}), can: capabilities{mfp: true, sae: true}, wantErr: "PSK: needs a passphrase of 8 to 63 characters"},

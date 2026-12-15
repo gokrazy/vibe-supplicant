@@ -165,6 +165,8 @@ type candidate struct {
 //     against which passphrases can be tried at leisure,
 //     although the network uses SAE:
 //     a downgrade attack on WPA3 transition mode.
+//     Not while SAE keeps failing (see conn.saeFailures):
+//     whoever can make SAE fail gets us to use PSK.
 //  2. APs that did not fail recently (see conn.avoids).
 //     A failure need not be the AP's fault:
 //     nothing protects the frames before the association,
@@ -188,7 +190,7 @@ func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*
 			failed = " (failed recently)"
 		}
 		c.logf("  %v: %d MHz, signal %s%s", b.bssid, b.freqMHz, b.signalString(), failed)
-		if best == nil || cand.better(best) {
+		if best == nil || cand.better(best, can.pskFirst) {
 			best = cand
 		}
 	}
@@ -198,8 +200,8 @@ func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*
 	return best, nil
 }
 
-func (a *candidate) better(b *candidate) bool {
-	if a.n.akm.sae != b.n.akm.sae {
+func (a *candidate) better(b *candidate, pskFirst bool) bool {
+	if a.n.akm.sae != b.n.akm.sae && !pskFirst {
 		return a.n.akm.sae
 	}
 	if a.avoided != b.avoided {

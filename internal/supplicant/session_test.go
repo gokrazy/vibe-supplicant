@@ -377,7 +377,7 @@ func TestSessionZeroKey(t *testing.T) {
 }
 
 // An error from the kernel is a failure on our side, not the AP's:
-// it must not make us avoid the AP.
+// it must not make us avoid the AP, nor count against SAE.
 func TestSessionSocketError(t *testing.T) {
 	t.Run("the kernel refuses to connect", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

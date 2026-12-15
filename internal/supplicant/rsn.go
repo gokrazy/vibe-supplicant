@@ -152,6 +152,9 @@ type capabilities struct {
 	// (not just the PSK). noSAE says why not.
 	sae   bool
 	noSAE string
+	// pskFirst: prefer PSK and PSK-SHA256, because SAE keeps failing
+	// (see conn.saeFailures).
+	pskFirst bool
 }
 
 // negotiate chooses what to use with an AP,
@@ -195,11 +198,15 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 		}
 		return can.psk
 	}
-	i := slices.IndexFunc(akms, usable)
+	preference := akms
+	if can.pskFirst {
+		preference = akmsPSKFirst
+	}
+	i := slices.IndexFunc(preference, usable)
 	if i < 0 {
 		return nil, fmt.Errorf("authentication methods %s: none we can use%s", akmNames(ri.akms), whyNot(ri, can, possible))
 	}
-	n := &negotiation{akm: akms[i]}
+	n := &negotiation{akm: preference[i]}
 	n.mfp = possible && (required || can.mfpOptional || can.requireMFP || n.akm.sae)
 	n.h2e = n.akm.sae && offersH2E(apRSNXE)
 	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}
