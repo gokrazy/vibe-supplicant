@@ -325,6 +325,7 @@ vibesup_eap() {
 	tls*) method=tls phase2= ;;
 	esac
 	printf '{"method": "%s", "phase2": "%s", "identity": "%s", "password": "%s",\n' "$method" "$phase2" "$EAP_IDENTITY" "$TRY_PASSPHRASE"
+	printf ' "ca_file": "%s",\n' "$EAP_CERTS/ca.pem"
 	printf ' "client_cert_file": "%s", "client_key_file": "%s"}\n' "$EAP_CERTS/alice.pem" "$EAP_CERTS/alice.key"
 }
 start_station() {

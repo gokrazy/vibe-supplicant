@@ -6,7 +6,7 @@ import (
 )
 
 func TestConfigValidate(t *testing.T) {
-	ok := Config{Method: "peap", Identity: "a@b", Password: "p"}
+	ok := Config{Method: "peap", Identity: "a@b", Password: "p", CAFile: "ca.pem"}
 	for _, tt := range []struct {
 		name    string
 		mod     func(*Config)
@@ -23,6 +23,7 @@ func TestConfigValidate(t *testing.T) {
 		{name: "PAPWithPEAP", mod: func(c *Config) { c.Phase2 = "pap" }, wantErr: true},
 		{name: "UnknownPhase2", mod: func(c *Config) { c.Method, c.Phase2 = "ttls", "chap" }, wantErr: true},
 		{name: "TLSNoCert", mod: func(c *Config) { c.Method = "tls" }, wantErr: true},
+		{name: "NoCA", mod: func(c *Config) { c.CAFile = "" }, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := ok

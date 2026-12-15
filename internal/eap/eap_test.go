@@ -2,6 +2,8 @@ package eap
 
 import (
 	"bytes"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -153,6 +155,32 @@ func TestRejected(t *testing.T) {
 			}
 			if !peer.Started() || peer.MSK() != nil {
 				t.Errorf("Started() = %v, MSK() = %x; want a method that started, and no key", peer.Started(), peer.MSK())
+			}
+		})
+	}
+}
+
+// A server whose certificate is not from the configured CA
+// gets nothing but the outer identity and our ClientHello.
+func TestRogueServer(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	rogue := newTestPKI(t, "radius.uni.example")
+	for _, tt := range []struct {
+		name    string
+		srvPKI  *testPKI
+		wantErr string
+	}{
+		{"OtherCA", rogue, "certificate signed by unknown authority"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestServer(t, tt.srvPKI, typePEAP)
+			peer := newTestPeer(t, pki.config("peap"))
+			_, err := srv.converse(peer)
+			if fe := (*FatalError)(nil); !errors.As(err, &fe) || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("conversation: %v; want a fatal error containing %q", err, tt.wantErr)
+			}
+			if srv.gotInner != "" {
+				t.Errorf("the rogue server got the inner identity %q", srv.gotInner)
 			}
 		})
 	}

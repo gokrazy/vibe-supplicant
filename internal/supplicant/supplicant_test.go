@@ -124,7 +124,7 @@ func TestNewConn(t *testing.T) {
 		{name: "the PSK, but we require SAE", cfg: Config{Passphrase: psk, RequireSAE: true}, wantErr: "needs the passphrase, not the PSK"},
 		{name: "EAP and a passphrase", cfg: Config{Passphrase: "password", EAP: &eap.Config{Method: "tls"}}, wantErr: "EAP (WPA2/WPA3-Enterprise) goes without a passphrase"},
 		{name: "EAP with a method we do not know", cfg: Config{EAP: &eap.Config{Method: "md5"}}, wantErr: `EAP method "md5"`},
-		{name: "EAP whose files are not there", cfg: Config{EAP: &eap.Config{Method: "tls", Identity: "alice", ClientCertFile: "/nonexistent/cert.pem", ClientKeyFile: "/nonexistent/key.pem"}}, wantErr: "/nonexistent/cert.pem"},
+		{name: "EAP whose files are not there", cfg: Config{EAP: &eap.Config{Method: "tls", Identity: "alice", CAFile: "/nonexistent/ca.pem", ClientCertFile: "/nonexistent/cert.pem", ClientKeyFile: "/nonexistent/key.pem"}}, wantErr: "/nonexistent/"},
 		{name: "unknown EAPOL transport", cfg: Config{Passphrase: "password", EAPOLTransport: "pigeon"}, wantErr: `unknown EAPOL transport "pigeon"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

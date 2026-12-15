@@ -22,6 +22,8 @@ import (
 
 // testPKI is a CA with a server certificate and a client certificate.
 type testPKI struct {
+	caPEM      []byte
+	caFile     string
 	server     tls.Certificate
 	clientCA   *x509.CertPool
 	clientCert string // files
@@ -67,7 +69,7 @@ func newTestPKI(t testing.TB, serverName string) *testPKI {
 		}
 		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k}
 	}
-	p := &testPKI{}
+	p := &testPKI{caPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})}
 	p.server = issue(2, &x509.Certificate{
 		Subject:     pkix.Name{CommonName: serverName},
 		DNSNames:    []string{serverName},
@@ -80,6 +82,7 @@ func newTestPKI(t testing.TB, serverName string) *testPKI {
 	p.clientCA = x509.NewCertPool()
 	p.clientCA.AddCert(ca)
 	dir := t.TempDir()
+	p.caFile = filepath.Join(dir, "ca.pem")
 	p.clientCert = filepath.Join(dir, "client.pem")
 	p.clientKey = filepath.Join(dir, "client.key")
 	keyDER, err := x509.MarshalPKCS8PrivateKey(client.PrivateKey)
@@ -87,6 +90,7 @@ func newTestPKI(t testing.TB, serverName string) *testPKI {
 		t.Fatal(err)
 	}
 	for name, b := range map[string][]byte{
+		p.caFile:     p.caPEM,
 		p.clientCert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: client.Certificate[0]}),
 		p.clientKey:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
 	} {
@@ -104,6 +108,7 @@ func (p *testPKI) config(method string) Config {
 		Method:         method,
 		Identity:       "alice@uni.example",
 		Password:       "secret",
+		CAFile:         p.caFile,
 		ClientCertFile: p.clientCert,
 		ClientKeyFile:  p.clientKey,
 	}

@@ -3,7 +3,10 @@ package eap
 import (
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 )
 
@@ -28,6 +31,10 @@ type Config struct {
 	// "mschapv2" (default) or "pap".
 	Phase2 string `json:"phase2"`
 
+	// CAFile is a PEM file with the CAs
+	// that may have issued the server's certificate.
+	CAFile string `json:"ca_file"`
+
 	// ClientCertFile (with the intermediate certificates)
 	// and ClientKeyFile are PEM files, for EAP-TLS.
 	ClientCertFile string `json:"client_cert_file"`
@@ -36,8 +43,8 @@ type Config struct {
 
 // String leaves out the password.
 func (c *Config) String() string {
-	return fmt.Sprintf("{Method:%s Identity:%q AnonymousIdentity:%q Phase2:%s ClientCertFile:%s}",
-		c.Method, c.Identity, c.AnonymousIdentity, c.Phase2, c.ClientCertFile)
+	return fmt.Sprintf("{Method:%s Identity:%q AnonymousIdentity:%q Phase2:%s CAFile:%s ClientCertFile:%s}",
+		c.Method, c.Identity, c.AnonymousIdentity, c.Phase2, c.CAFile, c.ClientCertFile)
 }
 
 type methodInfo struct {
@@ -86,6 +93,9 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("phase 2 %q: want \"mschapv2\" or \"pap\"", c.Phase2)
 	}
+	if c.CAFile == "" {
+		return errors.New("EAP needs the CA certificate of the server (ca_file): without it, any AP with the network's name gets the credentials")
+	}
 	return nil
 }
 
@@ -96,6 +106,7 @@ type Settings struct {
 	outerIdentity, identity string
 	password                string
 	pap                     bool
+	roots                   *x509.CertPool
 	certs                   []tls.Certificate
 	random                  func([]byte)
 }
@@ -119,6 +130,14 @@ func (c *Config) Load() (*Settings, error) {
 	s.outerIdentity = c.AnonymousIdentity
 	if s.outerIdentity == "" {
 		s.outerIdentity = c.Identity
+	}
+	pem, err := os.ReadFile(c.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	s.roots = x509.NewCertPool()
+	if !s.roots.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s: no PEM certificates", c.CAFile)
 	}
 	if !s.method.tunnel {
 		cert, err := tls.LoadX509KeyPair(c.ClientCertFile, c.ClientKeyFile)

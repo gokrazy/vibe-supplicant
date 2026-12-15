@@ -23,6 +23,8 @@
 //   - Of Transition Disable, we honour only the bit for WPA3-Personal,
 //     not the one for WPA3-Enterprise.
 //   - EAP-TLS takes no encrypted client key.
+//   - Nothing asks whether the server's certificate was revoked
+//     (OCSP, CRL).
 package supplicant
 
 import (

@@ -307,10 +307,15 @@ func (m *method) tlsConfig() *tls.Config {
 		MinVersion:   tls.VersionTLS12,
 		MaxVersion:   maxVersion,
 		Certificates: m.cfg.certs,
-		// TODO: check the server's certificate
+		// Checked in VerifyConnection, not with the rules of HTTPS.
 		InsecureSkipVerify:     true,
+		VerifyConnection:       m.verifyServer,
 		SessionTicketsDisabled: true,
 	}
+}
+
+func (m *method) verifyServer(cs tls.ConnectionState) error {
+	return verifyServer(cs.PeerCertificates, m.cfg.roots, time.Now())
 }
 
 func (m *method) run(conn *tls.Conn) error {
@@ -323,7 +328,7 @@ func (m *method) run(conn *tls.Conn) error {
 		return err
 	}
 	m.key = key
-	m.logf("EAP: %s, server certificate %q (not checked)", versionName(cs.Version), cs.PeerCertificates[0].Subject)
+	m.logf("EAP: %s, server certificate %q verified", versionName(cs.Version), cs.PeerCertificates[0].Subject)
 	return m.inner(conn, cs)
 }
 
