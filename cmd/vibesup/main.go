@@ -18,6 +18,7 @@ func main() {
 	ifname := flag.String("interface", "wlan0", "WiFi interface")
 	ssid := flag.String("ssid", "", "network name")
 	hidden := flag.Bool("hidden", false, "the network does not announce its name: ask for it when scanning")
+	requireSAE := flag.Bool("require-sae", false, "use only WPA3 (SAE), never WPA2")
 	requireMFP := flag.Bool("require-mfp", false, "refuse APs without management frame protection")
 	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
@@ -30,6 +31,7 @@ func main() {
 		SSID:       *ssid,
 		Passphrase: os.Getenv("PASSPHRASE"),
 		Hidden:     *hidden,
+		RequireSAE: *requireSAE,
 		RequireMFP: *requireMFP,
 		NoPTKRekey: *noPTKRekey,
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -101,6 +102,120 @@ func TestCause(t *testing.T) {
 	}
 	if !errors.Is(marked, err) {
 		t.Error("a marked error does not unwrap")
+	}
+}
+
+func TestNewConn(t *testing.T) {
+	psk := strings.Repeat("0123456789abcdef", 4)
+	for _, tt := range []struct {
+		name         string
+		cfg          Config
+		psk, sae     bool // what the passphrase is good for
+		wantErr, log string
+	}{
+		{name: "a passphrase", cfg: Config{Passphrase: "password"}, psk: true, sae: true},
+		{name: "none", wantErr: "no passphrase"},
+		{name: "too short for WPA2", cfg: Config{Passphrase: "pass"}, sae: true, log: "connecting only with WPA3"},
+		{name: "too long for WPA2", cfg: Config{Passphrase: strings.Repeat("x", 100)}, sae: true, log: "connecting only with WPA3"},
+		{name: "too short for WPA2, which we do not want", cfg: Config{Passphrase: "pass", RequireSAE: true}, sae: true},
+		{name: "the PSK", cfg: Config{Passphrase: psk}, psk: true},
+		{name: "a PSK of zeros", cfg: Config{Passphrase: strings.Repeat("0", 64)}, wantErr: "PSK of all zeros"},
+		{name: "the PSK, but we require SAE", cfg: Config{Passphrase: psk, RequireSAE: true}, wantErr: "needs the passphrase, not the PSK"},
+		{name: "unknown EAPOL transport", cfg: Config{Passphrase: "password", EAPOLTransport: "pigeon"}, wantErr: `unknown EAPOL transport "pigeon"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var log strings.Builder
+			tt.cfg.Logf = func(format string, v ...any) { fmt.Fprintf(&log, format+"\n", v...) }
+			c, err := newConn(tt.cfg)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("newConn() = %v, want an error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.pmk != nil; got != tt.psk {
+				t.Errorf("usable for PSK: %v, want %v", got, tt.psk)
+			}
+			if got := c.password != nil; got != tt.sae {
+				t.Errorf("usable for SAE: %v, want %v", got, tt.sae)
+			}
+			if !strings.Contains(log.String(), tt.log) || tt.log == "" && log.Len() > 0 {
+				t.Errorf("log %q, want %q", log.String(), tt.log)
+			}
+		})
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	psk := strings.Repeat("0123456789abcdef", 4)
+	w := &wiphyInfo{ciphers: []uint32{cipherCCMP, cipherBIPCMAC}}
+	for _, tt := range []struct {
+		name   string
+		cfg    Config
+		labor  labor
+		change func(*conn)
+		want   capabilities
+	}{
+		{
+			name:  "a passphrase",
+			cfg:   Config{Passphrase: "password"},
+			labor: labor{sae: true},
+			want:  capabilities{mfp: true, mfpOptional: true, psk: true, sae: true, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+		},
+		{
+			name:  "the driver cannot do SAE",
+			cfg:   Config{Passphrase: "password"},
+			labor: labor{noSAE: "the driver does not support it"},
+			want:  capabilities{mfp: true, mfpOptional: true, psk: true, noSAE: "the driver does not support it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+		},
+		{
+			name:  "the PSK",
+			cfg:   Config{Passphrase: psk},
+			labor: labor{sae: true},
+			want:  capabilities{mfp: true, mfpOptional: true, psk: true, noSAE: "needs the passphrase, not the PSK", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+		},
+		{
+			name:  "a short password",
+			cfg:   Config{Passphrase: "pass"},
+			labor: labor{sae: true},
+			want:  capabilities{mfp: true, mfpOptional: true, sae: true, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+		},
+		{
+			name:  "we require SAE and MFP",
+			cfg:   Config{Passphrase: "password", RequireSAE: true, RequireMFP: true},
+			labor: labor{sae: true},
+			want:  capabilities{mfp: true, mfpOptional: true, requireMFP: true, sae: true, noPSK: "the configuration requires SAE"},
+		},
+		{
+			name:   "SAE keeps failing",
+			cfg:    Config{Passphrase: "password"},
+			labor:  labor{sae: true},
+			change: func(c *conn) { c.saeFailures, c.pskSince = maxSAEFailures, time.Now() },
+			want:   capabilities{mfp: true, mfpOptional: true, psk: true, sae: true, pskFirst: true, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+		},
+		{
+			name:  "the firmware joins",
+			cfg:   Config{Passphrase: "password"},
+			labor: labor{firmwareJoins: true, noSAE: "the driver authenticates in its firmware"},
+			want:  capabilities{mfp: true, psk: true, noSAE: "the driver authenticates in its firmware", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.Logf = t.Logf
+			c, err := newConn(tt.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.change != nil {
+				tt.change(c)
+			}
+			if diff := cmp.Diff(tt.want, c.capabilities(w, tt.labor), cmp.AllowUnexported(capabilities{})); diff != "" {
+				t.Errorf("capabilities() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

@@ -15,7 +15,8 @@
 //   - Nothing authenticates a rejection of our SAE confirm:
 //     a forged one reads as a wrong password.
 //   - In transition mode, three failures of SAE in a row,
-//     which anyone in range can forge, make us try WPA2 as well.
+//     which anyone in range can forge, make us try WPA2 as well,
+//     unless Config.RequireSAE.
 package supplicant
 
 import (
@@ -43,6 +44,11 @@ type Config struct {
 	// we then ask for it by name when scanning,
 	// which tells everyone in range which network we look for.
 	Hidden bool
+
+	// RequireSAE allows only WPA3 (SAE), never WPA2 (PSK),
+	// which exposes the passphrase to guessing by whoever records a handshake
+	// or runs an AP with the network's name.
+	RequireSAE bool
 
 	// RequireMFP refuses APs with which
 	// we cannot use management frame protection.
@@ -92,16 +98,24 @@ const (
 // (the interface is gone, the driver does not respond):
 // the caller should then exit, so that the process starts afresh.
 func Run(ctx context.Context, cfg Config) error {
+	c, err := newConn(cfg)
+	if err != nil {
+		return err
+	}
+	return c.run(ctx)
+}
+
+func newConn(cfg Config) (*conn, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
 	switch cfg.EAPOLTransport {
 	case "", "nl80211", "packet":
 	default:
-		return fmt.Errorf("unknown EAPOL transport %q, want nl80211 or packet", cfg.EAPOLTransport)
+		return nil, fmt.Errorf("unknown EAPOL transport %q, want nl80211 or packet", cfg.EAPOLTransport)
 	}
 	if cfg.Passphrase == "" {
-		return errors.New("no passphrase")
+		return nil, errors.New("no passphrase")
 	}
 	c := &conn{
 		cfg:    cfg,
@@ -114,14 +128,17 @@ func Run(ctx context.Context, cfg Config) error {
 	if !isHexPSK(cfg.Passphrase) {
 		c.password = []byte(cfg.Passphrase)
 	}
-	if c.pmk == nil && c.password == nil {
-		return err
+	switch {
+	case c.pmk == nil && c.password == nil:
+		return nil, err
+	case cfg.RequireSAE && c.password == nil:
+		return nil, errors.New("SAE, which the configuration requires, needs the passphrase, not the PSK")
 	}
-	if err != nil {
+	if err != nil && !cfg.RequireSAE {
 		// SAE takes passwords of any length.
 		c.logf("passphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", err)
 	}
-	return c.run(ctx)
+	return c, nil
 }
 
 // conn holds what persists across connection attempts.
@@ -309,7 +326,7 @@ func (c *conn) finished(res result) {
 		// must not get us to use PSK.
 		if c.saeFailures++; c.saeFailures == maxSAEFailures {
 			c.pskSince = now
-			if c.pmk != nil {
+			if c.pmk != nil && !c.cfg.RequireSAE {
 				c.logf("SAE failed %d times in a row: trying WPA2 (PSK) as well, if the network offers it", c.saeFailures)
 			}
 		}
@@ -390,19 +407,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
-	can := capabilities{
-		mfp:         w.canMFP(),
-		mfpOptional: labor.mfpOptional(),
-		requireMFP:  c.cfg.RequireMFP,
-		psk:         c.pmk != nil,
-		pskFirst:    c.pskFirst(),
-		sae:         labor.sae && c.password != nil,
-		noSAE:       labor.noSAE,
-	}
-	if labor.sae && c.password == nil {
-		can.noSAE = "needs the passphrase, not the PSK"
-	}
-	ap, err := c.chooseAP(bsses, maxAge, can)
+	ap, err := c.chooseAP(bsses, maxAge, c.capabilities(w, labor))
 	if err != nil {
 		return res, err
 	}
@@ -479,4 +484,26 @@ func (c *conn) join(nl *nl80211, s *session) error {
 		return err
 	}
 	return nl.authenticate(s.join, s.sae.Commit())
+}
+
+// capabilities is what we can do with the driver, the configuration
+// and what we learned about the network.
+func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
+	can := capabilities{
+		mfp:         w.canMFP(),
+		mfpOptional: labor.mfpOptional(),
+		requireMFP:  c.cfg.RequireMFP,
+		psk:         c.pmk != nil && !c.cfg.RequireSAE,
+		noPSK:       "needs a passphrase of 8 to 63 characters, or the PSK",
+		pskFirst:    c.pskFirst(),
+		sae:         labor.sae && c.password != nil,
+		noSAE:       labor.noSAE,
+	}
+	if labor.sae && c.password == nil {
+		can.noSAE = "needs the passphrase, not the PSK"
+	}
+	if c.cfg.RequireSAE {
+		can.noPSK = "the configuration requires SAE"
+	}
+	return can
 }

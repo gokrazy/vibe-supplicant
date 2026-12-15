@@ -147,7 +147,9 @@ type capabilities struct {
 	mfp         bool // the driver can do management frame protection
 	mfpOptional bool // see labor.mfpOptional
 	requireMFP  bool // Config.RequireMFP
-	psk         bool // PSK and PSK-SHA256: we have the PSK
+	// PSK and PSK-SHA256: we have the PSK, and may use it. noPSK says why not.
+	psk   bool
+	noPSK string
 	// SAE: the driver can do it, and we have the passphrase
 	// (not just the PSK). noSAE says why not.
 	sae   bool
@@ -237,7 +239,7 @@ func whyNot(ri *rsnInfo, can capabilities, mfpPossible bool) string {
 		}
 	}
 	if !can.psk && (slices.Contains(ri.akms, akmPSK.suite) || slices.Contains(ri.akms, akmPSKSHA256.suite)) {
-		why += "; PSK: needs a passphrase of 8 to 63 characters, or the PSK"
+		why += "; PSK: " + can.noPSK
 	}
 	return why
 }
