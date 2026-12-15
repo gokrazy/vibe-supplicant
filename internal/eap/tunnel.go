@@ -31,7 +31,7 @@ const (
 	// and the AP's RADIUS packets need room for the rest
 	// (wpa_supplicant: 1398).
 	fragmentSize = 1300
-	// The largest message inside the tunnel that we read.
+	// What a server can make us buffer. Certificate chains have a few KiB.
 	maxMessage = 64 << 10
 	// For crypto/tls to react: only computation, no network.
 	stepTimeout = 10 * time.Second
@@ -44,9 +44,11 @@ const (
 // framing reassembles the server's fragments and fragments our messages
 // (RFC 5216, 3.2): each side acknowledges a fragment with an empty message.
 type framing struct {
-	in       []byte // fragments received so far
-	out      []byte // what is left of our message to send (nil: nothing)
-	outFirst bool   // the next fragment of out is the first
+	in        []byte // fragments received so far (nil: none)
+	inTotal   int    // the total length the first fragment announced…
+	haveTotal bool   // …if it did
+	out       []byte // what is left of our message to send (nil: nothing)
+	outFirst  bool   // the next fragment of out is the first
 }
 
 // receive returns the complete message once its last fragment arrived,
@@ -57,21 +59,44 @@ func (f *framing) receive(data []byte) (msg []byte, complete bool, resp []byte, 
 	}
 	flags := data[0]
 	data = data[1:]
+	var n uint32
 	if flags&flagLength != 0 {
 		if len(data) < 4 {
 			return nil, false, nil, malformed("TLS message too short for its length field")
 		}
-		data = data[4:]
+		n, data = binary.BigEndian.Uint32(data), data[4:]
+		if n > maxMessage {
+			return nil, false, nil, malformed("TLS message of %d bytes (we take up to %d)", n, maxMessage)
+		}
 	}
 	if f.out != nil {
 		// The server's ACK of our fragment.
+		// A length it announces there is about nothing.
+		if len(data) != 0 || flags&flagMore != 0 {
+			return nil, false, nil, malformed("data from the server while we send fragments")
+		}
 		return nil, false, f.nextFragment(), nil
+	}
+	if len(f.in)+len(data) > maxMessage {
+		return nil, false, nil, malformed("TLS message longer than %d bytes", maxMessage)
+	}
+	if flags&flagLength != 0 && f.in == nil {
+		// The first fragment's length counts (RFC 5216, 3.1), even 0.
+		f.inTotal, f.haveTotal = int(n), true
 	}
 	f.in = append(f.in, data...)
 	if flags&flagMore != 0 {
+		if f.in == nil {
+			f.in = []byte{}
+		}
 		return nil, false, []byte{0}, nil
 	}
 	msg, f.in = f.in, nil
+	total, haveTotal := f.inTotal, f.haveTotal
+	f.inTotal, f.haveTotal = 0, false
+	if haveTotal && len(msg) != total {
+		return nil, false, nil, fmt.Errorf("TLS message of %d bytes, announced %d", len(msg), total)
+	}
 	return msg, true, nil, nil
 }
 
