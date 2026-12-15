@@ -87,7 +87,9 @@ func (s *session) next(deadline time.Time) (event, error) {
 		case err != nil:
 			return event{}, err
 		case ev.err != nil:
-			return event{}, ev.err
+			// Reading the kernel's events failed:
+			// nothing the AP did.
+			return event{}, local(ev.err)
 		case ev.frame != nil && !bytes.Equal(ev.from, s.ap):
 			// Not from our AP.
 		case ev.cmd == unix.NL80211_CMD_DISCONNECT:
@@ -120,8 +122,12 @@ func (s *session) disconnected(ev event) error {
 	reason, _ := ev.attrs.uint16(unix.NL80211_ATTR_REASON_CODE)
 	if reason == reason4WayHandshakeTimeout && s.authorizedAt.IsZero() {
 		// The AP could not verify the MIC of our message 2/4.
-		return errors.New("the AP gave up on the 4-way handshake: wrong passphrase?")
+		return withCause(causeCredentials, errors.New("the AP gave up on the 4-way handshake: wrong passphrase?"))
 	}
+	// Not by the AP is still about the AP, not a failure on our side:
+	// mostly mac80211 giving up on an AP it no longer hears (reason 4),
+	// and whoever is in range can bring that about.
+	// So we prefer other APs for a while, and Run does not give up over it.
 	by := "the kernel or the driver"
 	if _, ok := ev.attrs[unix.NL80211_ATTR_DISCONNECTED_BY_AP]; ok {
 		by = "the AP"
@@ -139,8 +145,8 @@ func (s *session) end(err error) error {
 	if !ok {
 		return err
 	}
-	if s.drv.disconnect(e.reason) != nil {
-		return e.err
+	if err := s.drv.disconnect(e.reason); err != nil {
+		return local(fmt.Errorf("%w (and disconnecting failed: %v)", e.err, err))
 	}
 	timeout := time.After(disconnectWait)
 	for {
@@ -255,23 +261,23 @@ func (s *session) handleKey(frame []byte) (authorized bool, err error) {
 // the AP starts to decrypt only once it has seen message 4/4.
 func (s *session) apply(resp *response) error {
 	if err := s.send(s.ap, resp.reply); err != nil {
-		return fmt.Errorf("sending EAPOL frame: %w", err)
+		return leave(reasonUnspecified, local(fmt.Errorf("sending EAPOL frame: %w", err)))
 	}
 	if resp.pairwiseKey != nil {
 		if err := s.drv.installPairwiseKey(s.ap, resp.pairwiseKey); err != nil {
-			return leave(reasonUnspecified, fmt.Errorf("installing the pairwise key: %w", err))
+			return leave(reasonUnspecified, local(fmt.Errorf("installing the pairwise key: %w", err)))
 		}
 		s.logf("installed the pairwise key")
 	}
 	if g := resp.groupKey; g != nil {
 		if err := s.drv.installGroupKey(g); err != nil {
-			return leave(reasonUnspecified, fmt.Errorf("installing the group key: %w", err))
+			return leave(reasonUnspecified, local(fmt.Errorf("installing the group key: %w", err)))
 		}
 		s.logf("installed group key %d", g.index)
 	}
 	if resp.authorize {
 		if err := s.drv.authorize(s.ap); err != nil {
-			return leave(reasonUnspecified, fmt.Errorf("authorizing the connection: %w", err))
+			return leave(reasonUnspecified, local(fmt.Errorf("authorizing the connection: %w", err)))
 		}
 	}
 	return nil

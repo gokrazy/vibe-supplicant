@@ -1,5 +1,6 @@
 // Package supplicant is a WPA supplicant:
-// it joins a WiFi network and keeps the keys of the connection current.
+// it joins a WiFi network, keeps the keys of the connection current,
+// and joins again when the connection is lost.
 //
 // The kernel scans, associates, and encrypts all frames once it has keys.
 // We choose the AP, do the key handshakes with it (see handshake)
@@ -8,10 +9,15 @@ package supplicant
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type Config struct {
@@ -28,9 +34,28 @@ type Config struct {
 	Logf func(format string, v ...any)
 }
 
-// Run joins the network
-// and keeps the keys of the connection current until it ends.
-// It returns why the connection ended.
+// Timing policy. None of it comes from the standard: all arbitrary.
+const (
+	reconnectDelay  = time.Second      // after losing a connection that lasted
+	minBackoff      = 5 * time.Second  // after a failed attempt; doubles with every further failure…
+	maxBackoff      = 5 * time.Minute  // …up to this if the passphrase seems wrong, so that we do not hammer the AP;
+	maxRetryBackoff = 30 * time.Second // …or up to this otherwise: we notice soon when the AP is back
+	// A connection lost sooner than this counts as a failed attempt.
+	// As long as maxRetryBackoff: an AP that drops us right away
+	// then sees us no more often than one that refuses us.
+	minSessionTime = maxRetryBackoff
+	avoidFailedAP  = 2 * time.Minute // prefer other APs over one that failed
+
+	// After this many attempts in a row that failed on our side, Run gives up:
+	// a restart of the process gets a fresh start.
+	maxLocalFailures = 10
+)
+
+// Run joins the network and stays connected until ctx is canceled.
+// It returns early if cfg is invalid,
+// and when attempts keep failing on our side
+// (the interface is gone, the driver does not respond):
+// the caller should then exit, so that the process starts afresh.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
@@ -40,39 +65,175 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	c := &conn{
-		cfg:  cfg,
-		ssid: []byte(cfg.SSID),
-		pmk:  pmk,
-		logf: cfg.Logf,
+		cfg:    cfg,
+		ssid:   []byte(cfg.SSID),
+		pmk:    pmk,
+		logf:   cfg.Logf,
+		avoids: make(map[string]time.Time),
 	}
-	return c.connect(ctx)
+	return c.run(ctx)
 }
 
-// conn is the network we join, and how.
+// conn holds what persists across connection attempts.
 type conn struct {
 	// config
 	cfg  Config
 	ssid []byte
 	pmk  []byte
 	logf func(string, ...any)
+
+	// state
+	avoids map[string]time.Time // BSSID → until when to prefer other APs
 }
 
-// connect connects to the AP of our choice
+func (c *conn) run(ctx context.Context) error {
+	b := newBackoff()
+	for local := 0; ; {
+		res, err := c.connect(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.finished(res)
+		if failedOnOurSide(res, err) {
+			if local++; local >= maxLocalFailures {
+				return fmt.Errorf("%d connection attempts in a row failed on our side, the last one with: %w", local, err)
+			}
+		} else {
+			local = 0
+		}
+		delay := b.after(res)
+		c.logf("%v; reconnecting in %v", err, delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+// cause is why a connection attempt failed, or a connection ended,
+// as far as we can tell.
+// It decides how long we wait before the next attempt (see backoff).
+//
+// Nothing an AP sends before the 4-way handshake completes is authenticated:
+// anyone in radio range can make an attempt fail,
+// with any of these causes but causeLocal.
+type cause int
+
+const (
+	// The AP did not answer, refused, or dropped us,
+	// or we could not make sense of what it sent. The default.
+	causeAP cause = iota
+	// We found no AP of the network that we can join.
+	causeNoAP
+	// The AP seems to have another passphrase.
+	causeCredentials
+	// The interface, the driver or the kernel failed us.
+	causeLocal
+)
+
+// causeError is an error with a cause other than causeAP.
+type causeError struct {
+	cause cause
+	err   error
+}
+
+func (e *causeError) Error() string { return e.err.Error() }
+func (e *causeError) Unwrap() error { return e.err }
+
+func local(err error) error { return withCause(causeLocal, err) }
+
+// withCause marks err (if not nil, and not marked yet).
+func withCause(c cause, err error) error {
+	if _, ok := errors.AsType[*causeError](err); err == nil || ok {
+		return err
+	}
+	return &causeError{cause: c, err: err}
+}
+
+func causeOf(err error) cause {
+	if ce, ok := errors.AsType[*causeError](err); ok {
+		return ce.cause
+	}
+	return causeAP
+}
+
+// result is how a connection attempt went.
+type result struct {
+	ap     net.HardwareAddr // the AP we tried (nil: we did not get that far)
+	cause  cause            // why it ended
+	lasted bool             // the connection was authorized for minSessionTime or longer
+}
+
+// backoff decides how long Run waits before the next attempt:
+// longer after each failure, counted separately by cause.
+type backoff struct {
+	credentials, retry, scan time.Duration // the next delay for causeCredentials, causeAP, and the others
+}
+
+func newBackoff() *backoff {
+	return &backoff{credentials: minBackoff, retry: minBackoff, scan: minBackoff}
+}
+
+func (b *backoff) after(res result) time.Duration {
+	next := func(d *time.Duration, limit time.Duration) time.Duration {
+		delay := *d
+		*d = min(2**d, limit)
+		return delay
+	}
+	switch {
+	case res.lasted:
+		*b = *newBackoff()
+		return reconnectDelay
+	case res.cause == causeCredentials:
+		return next(&b.credentials, maxBackoff)
+	case res.cause == causeAP:
+		// We found the AP: the next time we do not, start over.
+		b.scan = minBackoff
+		return next(&b.retry, maxRetryBackoff)
+	}
+	return next(&b.scan, maxRetryBackoff)
+}
+
+// failedOnOurSide tells whether an attempt counts towards maxLocalFailures.
+// Lost events (ENOBUFS) do not, though they end the session:
+// frames in the AP's name are events, too,
+// so anyone in range can make the kernel run out of room for them.
+func failedOnOurSide(res result, err error) bool {
+	return res.cause == causeLocal && !res.lasted && !errors.Is(err, unix.ENOBUFS)
+}
+
+// finished takes note of how a connection attempt went.
+func (c *conn) finished(res result) {
+	now := time.Now()
+	maps.DeleteFunc(c.avoids, func(_ string, until time.Time) bool { return now.After(until) })
+	if res.ap != nil && !res.lasted && res.cause != causeLocal {
+		c.avoids[string(res.ap)] = now.Add(avoidFailedAP)
+	}
+}
+
+// connect makes one connection attempt
 // and follows the connection until it is lost or ctx is canceled.
-func (c *conn) connect(ctx context.Context) error {
+func (c *conn) connect(ctx context.Context) (res result, err error) {
+	// Whatever fails before we chose an AP failed on our side.
+	defer func() {
+		if res.cause = causeOf(err); res.ap == nil && res.cause == causeAP {
+			res.cause = causeLocal
+		}
+	}()
 	ifi, err := net.InterfaceByName(c.cfg.Interface)
 	if err != nil {
-		return err
+		return res, err
 	}
 	nl, err := dialNL80211(ifi.Index)
 	if err != nil {
-		return err
+		return res, err
 	}
 	// Before we connect, so that no frame gets lost.
 	eapol, err := listenEAPOL(ifi)
 	if err != nil {
 		nl.close()
-		return err
+		return res, err
 	}
 	// Closing the sockets makes the goroutines return,
 	// for which we wait: none outlives the attempt.
@@ -93,21 +254,22 @@ func (c *conn) connect(ctx context.Context) error {
 	}
 	maxAge, err := nl.scan(ctx, probe, events)
 	if err != nil {
-		return err
+		return res, err
 	}
 	bsses, err := nl.scanResults()
 	if err != nil {
-		return err
+		return res, err
 	}
 	ap, err := c.chooseAP(bsses, maxAge)
 	if err != nil {
-		return err
+		return res, err
 	}
 
 	c.logf("connecting to %v (%d MHz)", ap.bssid, ap.freqMHz)
 	if err := nl.connect(ap, ownRSNE); err != nil {
-		return fmt.Errorf("connecting: %w", err)
+		return res, fmt.Errorf("connecting: %w", err)
 	}
+	res.ap = ap.bssid
 	s := &session{
 		drv:  nl,
 		ap:   ap.bssid,
@@ -115,5 +277,7 @@ func (c *conn) connect(ctx context.Context) error {
 		send: eapol.send,
 		logf: c.logf,
 	}
-	return s.run(ctx, events)
+	err = s.run(ctx, events)
+	res.lasted = !s.authorizedAt.IsZero() && time.Since(s.authorizedAt) >= minSessionTime
+	return res, err
 }

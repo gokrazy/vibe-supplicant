@@ -145,9 +145,12 @@ func (b *bss) usable() error {
 
 // chooseAP chooses among the scan results for ssid that we can join,
 // skipping results older than maxAge (not from our scan).
-// It prefers the strongest signal.
+// It prefers APs that did not fail recently (see conn.avoids),
+// then the strongest signal.
 func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration) (*bss, error) {
 	var best *bss
+	now := time.Now()
+	avoided := func(b *bss) bool { return now.Before(c.avoids[string(b.bssid)]) }
 	for _, b := range bsses {
 		if b.seenAgo > maxAge || !bytes.Equal(b.ssid, c.ssid) {
 			continue
@@ -156,13 +159,21 @@ func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration) (*bss, error) {
 			c.logf("  %v: %v, skipping", b.bssid, err)
 			continue
 		}
-		c.logf("  %v: %d MHz, signal %s", b.bssid, b.freqMHz, b.signalString())
-		if best == nil || b.signal > best.signal {
+		failed := ""
+		if avoided(b) {
+			failed = " (failed recently)"
+		}
+		c.logf("  %v: %d MHz, signal %s%s", b.bssid, b.freqMHz, b.signalString(), failed)
+		switch {
+		case best == nil, avoided(best) && !avoided(b):
+			best = b
+		case avoided(b) != avoided(best):
+		case b.signal > best.signal:
 			best = b
 		}
 	}
 	if best == nil {
-		return nil, fmt.Errorf("no suitable AP found for SSID %q", c.ssid)
+		return nil, withCause(causeNoAP, fmt.Errorf("no suitable AP found for SSID %q", c.ssid))
 	}
 	return best, nil
 }

@@ -86,6 +86,7 @@ func TestChooseAP(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		bsses   []*bss
+		avoid   byte
 		want    byte
 		wantErr string
 		wantLog string
@@ -94,6 +95,8 @@ func TestChooseAP(t *testing.T) {
 		{name: "the only one", bsses: []*bss{ap(1, -7000)}, want: 1},
 		{name: "the strongest", bsses: []*bss{ap(1, -7000), ap(2, -4000), ap(3, -5000)}, want: 2},
 		{name: "unknown signal is the weakest", bsses: []*bss{ap(1, math.MinInt32), ap(2, -9000)}, want: 2},
+		{name: "not one that failed recently", bsses: []*bss{ap(1, -7000), ap(2, -4000), ap(3, -5000)}, avoid: 2, want: 3},
+		{name: "one that failed, if it is the only one", bsses: []*bss{ap(2, -4000)}, avoid: 2, want: 2, wantLog: "failed recently"},
 		{name: "other networks", bsses: []*bss{
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.ssid = []byte("vibe2") }),
@@ -123,6 +126,7 @@ func TestChooseAP(t *testing.T) {
 					t.Logf(format, v...)
 					fmt.Fprintf(&log, format+"\n", v...)
 				},
+				avoids: map[string]time.Time{string(net.HardwareAddr{2, 0, 0, 0, 0, tt.avoid}): time.Now().Add(time.Minute)},
 			}
 			got, err := c.chooseAP(tt.bsses, 10*time.Second)
 			if !strings.Contains(log.String(), tt.wantLog) {
@@ -131,6 +135,9 @@ func TestChooseAP(t *testing.T) {
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("chooseAP() = %v, %v, want an error containing %q", got, err, tt.wantErr)
+				}
+				if causeOf(err) != causeNoAP {
+					t.Errorf("cause %d, want causeNoAP", causeOf(err))
 				}
 				return
 			}

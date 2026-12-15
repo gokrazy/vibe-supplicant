@@ -44,7 +44,7 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	scan_ssid=1'
 
 # What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey hidden unicode wpa1-wpa2 transition wrong-passphrase"
+VIBESUP_ROWS="wpa2 capture rekey hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice transition wrong-passphrase"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2

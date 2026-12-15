@@ -106,12 +106,16 @@ func (st *sessionTest) wantCalls(want ...string) {
 	st.drv.calls = nil
 }
 
-func (st *sessionTest) wantExit(substr string) {
+// wantExit checks why the session ended.
+func (st *sessionTest) wantExit(substr string, want cause) {
 	st.t.Helper()
 	select {
 	case err := <-st.errc:
 		if err == nil || !strings.Contains(err.Error(), substr) {
 			st.t.Fatalf("run() = %v, want an error containing %q", err, substr)
+		}
+		if got := causeOf(err); got != want {
+			st.t.Errorf("run() = %v: cause %d, want %d", err, got, want)
 		}
 	case <-time.After(time.Minute):
 		st.t.Fatal("run() did not return")
@@ -163,7 +167,7 @@ func TestSession(t *testing.T) {
 		st.wantCalls()
 
 		st.events <- disconnect(reasonDeauthLeaving, true)
-		st.wantExit("disconnected by the AP, reason: 3 (the sender is leaving the network)")
+		st.wantExit("disconnected by the AP, reason: 3 (the sender is leaving the network)", causeAP)
 		st.wantCalls()
 	})
 }
@@ -175,7 +179,7 @@ func TestSessionWrongPassphrase(t *testing.T) {
 		st.frame(st.ap.message1())
 		// hostapd cannot verify our MIC, retransmits message 1/4, and gives up.
 		st.events <- disconnect(reason4WayHandshakeTimeout, true)
-		st.wantExit("wrong passphrase?")
+		st.wantExit("wrong passphrase?", causeCredentials)
 		st.wantCalls("send")
 	})
 }
@@ -186,7 +190,7 @@ func TestSessionDisconnectedLater(t *testing.T) {
 		st := startSession(t, t.Context())
 		st.handshake()
 		st.events <- disconnect(reason4WayHandshakeTimeout, true)
-		st.wantExit("disconnected by the AP, reason: 15")
+		st.wantExit("disconnected by the AP, reason: 15", causeAP)
 	})
 }
 
@@ -209,7 +213,7 @@ func TestSessionTimeouts(t *testing.T) {
 				st := startSession(t, t.Context())
 				start := time.Now()
 				tt.events(st)
-				st.wantExit(tt.want)
+				st.wantExit(tt.want, causeAP)
 				// The kernel does not confirm our disconnect: we do not wait long.
 				if got, want := time.Since(start), handshakeTimeout+disconnectWait; got != want {
 					t.Errorf("run() returned after %v, want %v", got, want)
@@ -224,7 +228,7 @@ func TestSessionRejected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := startSession(t, t.Context())
 		st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(17)}}
-		st.wantExit("status: 17 (the AP has too many stations)")
+		st.wantExit("status: 17 (the AP has too many stations)", causeAP)
 		st.wantCalls()
 	})
 }
@@ -239,7 +243,7 @@ func TestSessionCanceled(t *testing.T) {
 		// We wait for the kernel to confirm.
 		st.wantCalls("disconnect 3")
 		st.events <- disconnect(reasonDeauthLeaving, false)
-		st.wantExit("context canceled")
+		st.wantExit("context canceled", causeAP)
 	})
 }
 
@@ -250,7 +254,7 @@ func TestSessionFatal(t *testing.T) {
 		st.frame(st.ap.message1())
 		st.ap.receiveMessage2(st.lastSent())
 		st.frame(st.ap.message3With(ownRSNE))
-		st.wantExit("no group key")
+		st.wantExit("no group key", causeAP)
 		st.wantCalls("send", "disconnect 1")
 	})
 }
@@ -264,7 +268,7 @@ func TestSessionKeyRefused(t *testing.T) {
 		st.frame(st.ap.message1())
 		st.ap.receiveMessage2(st.lastSent())
 		st.frame(st.ap.message3())
-		st.wantExit("installing the pairwise key")
+		st.wantExit("installing the pairwise key", causeLocal)
 		st.wantCalls("send", "send", "pairwise key", "disconnect 1")
 		if !st.s.authorizedAt.IsZero() {
 			t.Error("authorized after a failed key installation")
@@ -272,12 +276,36 @@ func TestSessionKeyRefused(t *testing.T) {
 	})
 }
 
+// An error from the kernel is a failure on our side, not the AP's:
+// it must not make us avoid the AP.
 func TestSessionSocketError(t *testing.T) {
+	t.Run("the kernel refuses to connect", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := startSession(t, t.Context())
+			st.events <- event{err: unix.EINVAL}
+			st.wantExit("invalid argument", causeLocal)
+			st.wantCalls()
+		})
+	})
+	t.Run("connected", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := startSession(t, t.Context())
+			st.handshake()
+			st.events <- event{err: unix.ENETDOWN}
+			st.wantExit("network is down", causeLocal)
+			st.wantCalls()
+		})
+	})
+}
+
+// The kernel gives up on an AP it no longer hears:
+// that is about the AP.
+func TestSessionDisconnectedByKernel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := startSession(t, t.Context())
-		st.handshake()
-		st.events <- event{err: unix.ENETDOWN}
-		st.wantExit("network is down")
+		st.connected()
+		st.events <- disconnect(4, false)
+		st.wantExit("disconnected by the kernel or the driver, reason: 4", causeAP)
 		st.wantCalls()
 	})
 }

@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -186,6 +187,9 @@ type event struct {
 
 // forwardEvents sends the notifications for our interface to ch
 // until done is closed or reading fails.
+//
+// Any error ends the session, also the one for lost events (ENOBUFS):
+// we cannot know what we missed, e.g. that the AP disconnected us.
 func (nl *nl80211) forwardEvents(ch chan<- event, done <-chan struct{}) {
 	send := func(ev event) bool {
 		select {
@@ -197,6 +201,9 @@ func (nl *nl80211) forwardEvents(ch chan<- event, done <-chan struct{}) {
 	}
 	for {
 		msgs, _, err := nl.events.Receive()
+		if errors.Is(err, unix.ENOBUFS) {
+			err = fmt.Errorf("lost events from the kernel: %w", err)
+		}
 		if err != nil {
 			send(event{err: err})
 			return
