@@ -130,7 +130,13 @@ type keyData struct {
 	rsnxes [][]byte // RSN extension elements
 	gtk    *groupKey
 	igtk   *groupKey
+	// transitionDisable is the bitmap of the Transition Disable KDE (0: none).
+	transitionDisable byte
 }
+
+// The only bit of Transition Disable that we honour.
+// The others (WPA3-Enterprise, SAE-PK, Enhanced Open) we ignore.
+const transitionDisableWPA3Personal = 1 << 0 // only SAE, no PSK
 
 // Keys come in vendor-specific elements
 // ("key data encapsulation", IEEE 802.11-2020, 12.7.2),
@@ -138,6 +144,10 @@ type keyData struct {
 var (
 	kdeGTK  = []byte{0x00, 0x0f, 0xac, 1}
 	kdeIGTK = []byte{0x00, 0x0f, 0xac, 9}
+	// Transition Disable (WPA3 specification, section 8):
+	// the Wi-Fi Alliance's OUI, and a bitmap of the transition modes
+	// that the network no longer needs.
+	kdeTransitionDisable = []byte{0x50, 0x6f, 0x9a, 0x20}
 )
 
 // parseKeyData parses decrypted key data.
@@ -174,6 +184,8 @@ func parseKeyData(b []byte) (*keyData, error) {
 				return nil, err
 			}
 			kd.gtk = gtk
+		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeTransitionDisable) && len(e.body) > len(kdeTransitionDisable):
+			kd.transitionDisable |= e.body[len(kdeTransitionDisable)]
 		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeIGTK):
 			if kd.igtk != nil {
 				return nil, errors.New("more than one IGTK")

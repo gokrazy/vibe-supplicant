@@ -84,6 +84,8 @@ type response struct {
 	pairwiseKey  []byte      // nil: none
 	groupKeys    []*groupKey // GTK and IGTK, unless installed already
 	authorize    bool
+	// saeOnly: the AP disabled WPA3 transition mode (see conn.saeOnly).
+	saeOnly bool
 }
 
 // A fatalError ends the connection.
@@ -225,6 +227,10 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 		reply:     h.ptk.sign(h.replyTo(msg, infoPairwise|infoSecure)),
 		groupKeys: h.newGroupKeys(kd),
 		authorize: !h.authorized,
+		// Like wpa_supplicant, only with SAE:
+		// with PSK, whoever knows the passphrase could send it,
+		// and lock out the stations that cannot do SAE.
+		saeOnly: h.akm.sae && kd.transitionDisable&transitionDisableWPA3Personal != 0,
 	}
 	if subtle.ConstantTimeCompare(h.installedTK, h.ptk.tk) != 1 {
 		h.installedTK = h.ptk.tk

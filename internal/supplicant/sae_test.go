@@ -272,3 +272,26 @@ func TestSessionSAECanceled(t *testing.T) {
 		sa.wantCalls("deauthenticate(3)")
 	})
 }
+
+func TestSessionTransitionDisable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sa := startSAE(t, t.Context(), "password")
+		disabled := 0
+		sa.s.disableTransition = func() { disabled++ }
+		sa.authenticate()
+		sa.connected()
+		td := []byte{elemVendor, 5, 0x50, 0x6f, 0x9a, 0x20, transitionDisableWPA3Personal}
+		// Anyone can send message 1/4, but not a message 3/4 we accept.
+		for want := 1; want <= 2; want++ {
+			sa.frame(sa.ap.message1())
+			sa.ap.receiveMessage2(sa.lastSent())
+			sa.frame(sa.ap.message3With(apRSNE, sa.ap.gtkKDE(), td))
+			synctest.Wait()
+			if disabled != want {
+				t.Errorf("after %d handshakes: told %d times that the AP disabled transition mode", want, disabled)
+			}
+			sa.enc = frameEncrypted
+		}
+		sa.leave()
+	})
+}

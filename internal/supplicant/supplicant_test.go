@@ -190,6 +190,13 @@ func TestCapabilities(t *testing.T) {
 			want:  capabilities{mfp: true, mfpOptional: true, requireMFP: true, sae: true, noPSK: "the configuration requires SAE"},
 		},
 		{
+			name:   "the network disabled transition mode",
+			cfg:    Config{Passphrase: "password"},
+			labor:  labor{sae: true},
+			change: func(c *conn) { c.disableTransition() },
+			want:   capabilities{mfp: true, mfpOptional: true, sae: true, noPSK: "the network disabled WPA3 transition mode"},
+		},
+		{
 			name:   "SAE keeps failing",
 			cfg:    Config{Passphrase: "password"},
 			labor:  labor{sae: true},

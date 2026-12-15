@@ -153,6 +153,12 @@ type conn struct {
 	// state
 	avoids  map[string]time.Time // BSSID → until when to prefer other APs
 	ifindex int                  // 0: none yet
+	// saeOnly is set once an AP of the network disabled WPA3 transition mode
+	// (Transition Disable KDE in a message 3/4 of a connection with SAE):
+	// the network's operator says that all its APs do SAE.
+	// From then on, we use only SAE with this network, never PSK,
+	// whatever an AP in range announces.
+	saeOnly bool
 	// saeFailures counts the attempts with SAE
 	// that failed before the connection was authorized,
 	// since the last connection with SAE that lasted.
@@ -326,7 +332,7 @@ func (c *conn) finished(res result) {
 		// must not get us to use PSK.
 		if c.saeFailures++; c.saeFailures == maxSAEFailures {
 			c.pskSince = now
-			if c.pmk != nil && !c.cfg.RequireSAE {
+			if c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly {
 				c.logf("SAE failed %d times in a row: trying WPA2 (PSK) as well, if the network offers it", c.saeFailures)
 			}
 		}
@@ -437,8 +443,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		send:       send,
 		logf:       c.logf,
 		authorized: func() { c.setOperstate(linkModeDormant, operUp) },
-		saQuery:    ap.n.mfp && labor.asksSAQuery(),
-		join:       &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
+
+		disableTransition: c.disableTransition,
+		saQuery:           ap.n.mfp && labor.asksSAQuery(),
+		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
 		hs: &handshake{
 			akm:     ap.n.akm,
 			aa:      ap.bssid,
@@ -486,6 +494,15 @@ func (c *conn) join(nl *nl80211, s *session) error {
 	return nl.authenticate(s.join, s.sae.Commit())
 }
 
+// disableTransition makes us use only SAE with the network from now on.
+func (c *conn) disableTransition() {
+	if c.saeOnly {
+		return
+	}
+	c.saeOnly = true
+	c.logf("the network disabled WPA3 transition mode: using only SAE from now on")
+}
+
 // capabilities is what we can do with the driver, the configuration
 // and what we learned about the network.
 func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
@@ -493,7 +510,7 @@ func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
 		mfp:         w.canMFP(),
 		mfpOptional: labor.mfpOptional(),
 		requireMFP:  c.cfg.RequireMFP,
-		psk:         c.pmk != nil && !c.cfg.RequireSAE,
+		psk:         c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,
 		noPSK:       "needs a passphrase of 8 to 63 characters, or the PSK",
 		pskFirst:    c.pskFirst(),
 		sae:         labor.sae && c.password != nil,
@@ -502,8 +519,11 @@ func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
 	if labor.sae && c.password == nil {
 		can.noSAE = "needs the passphrase, not the PSK"
 	}
-	if c.cfg.RequireSAE {
+	switch {
+	case c.cfg.RequireSAE:
 		can.noPSK = "the configuration requires SAE"
+	case c.saeOnly:
+		can.noPSK = "the network disabled WPA3 transition mode"
 	}
 	return can
 }

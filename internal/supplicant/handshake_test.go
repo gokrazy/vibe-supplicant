@@ -383,6 +383,40 @@ func TestRSNXEDowngrade(t *testing.T) {
 	}
 }
 
+func TestTransitionDisable(t *testing.T) {
+	kde := func(bitmap ...byte) []byte {
+		return append([]byte{elemVendor, byte(4 + len(bitmap)), 0x50, 0x6f, 0x9a, 0x20}, bitmap...)
+	}
+	for _, tt := range []struct {
+		name string
+		akm  *akm
+		kde  []byte
+		want bool
+	}{
+		{name: "SAE", akm: akmSAE, kde: kde(transitionDisableWPA3Personal), want: true},
+		{name: "SAE, more transition modes", akm: akmSAE, kde: kde(0x0f, 0), want: true},
+		{name: "SAE, another transition mode", akm: akmSAE, kde: kde(1 << 2)},
+		{name: "SAE, empty", akm: akmSAE, kde: kde()},
+		// Whoever knows the passphrase could send it.
+		{name: "PSK", akm: akmPSK, kde: kde(transitionDisableWPA3Personal)},
+		{name: "PSK-SHA256", akm: akmPSKSHA256, kde: kde(transitionDisableWPA3Personal)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newTestPairWith(t, tt.akm)
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			resp := mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), tt.kde))
+			if resp.saeOnly != tt.want {
+				t.Errorf("saeOnly = %v, want %v", resp.saeOnly, tt.want)
+			}
+			// The group key handshake has no say.
+			ap.gtk.index = 2
+			if resp := mustHandle(t, sta, ap.groupMessage1With(ap.gtkKDE(), kde(transitionDisableWPA3Personal))); resp.saeOnly {
+				t.Error("saeOnly from a group key handshake")
+			}
+		})
+	}
+}
+
 // Until SAE has given us a PMK, there is nothing to derive keys from.
 func TestMessage1WithoutPMK(t *testing.T) {
 	ap, sta := newTestPairWith(t, akmSAE)

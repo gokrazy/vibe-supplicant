@@ -48,6 +48,9 @@
 #                   (most real ones; mac80211_hwsim can):
 #                   expect a reconnect when the AP renews the pairwise key
 #   RESTART_AP=1    restart hostapd, expect a reconnect
+#   TRANSITION_DISABLE=1  with RESTART_AP=1, STATION=vibesup and an AP
+#                   that disables WPA3 transition mode:
+#                   expect the station to notice
 #   RFKILL=1        switch the station's radio off (rfkill) for 8 s,
 #                   expect a reconnect.
 #                   Not for wpa_supplicant, which does not find
@@ -407,6 +410,10 @@ if [ "$OK" = 1 ] && [ "${RESTART_AP:-0}" = 1 ]; then
 	wait_authorized 60
 	ping_both 3
 	CONNECTIONS=2
+	if [ "${TRANSITION_DISABLE:-0}" = 1 ] && [ "$STATION" = vibesup ]; then
+		grep -q 'disabled WPA3 transition mode: using only SAE' "$LOGS/station.log" ||
+			{ echo "the station did not notice that the network disabled WPA3 transition mode"; OK=0; }
+	fi
 fi
 if [ "$OK" = 1 ] && [ "${RFKILL:-0}" = 1 ]; then
 	echo "=== the station's radio is switched off (rfkill) for 8 s, as by a laptop's airplane mode"
