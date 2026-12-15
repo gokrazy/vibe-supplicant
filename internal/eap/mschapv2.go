@@ -137,6 +137,29 @@ func (m *mschapv2) checkSuccess(msg []byte) error {
 	return nil
 }
 
+// innerSessionKey is for PEAP's crypto binding, like wpa_supplicant's:
+// our send key and then our receive key (RFC 3079, 3.4).
+func (m *mschapv2) innerSessionKey() []byte {
+	hashHash := md4.New()
+	hashHash.Write(ntPasswordHash(m.password))
+	h := sha1.New()
+	h.Write(hashHash.Sum(nil))
+	h.Write(m.ntResp)
+	h.Write([]byte("This is the MPPE Master Key"))
+	masterKey := h.Sum(nil)[:16]
+	startKey := func(magic string) []byte {
+		h := sha1.New()
+		h.Write(masterKey)
+		h.Write(make([]byte, 40)) // SHSpad1
+		h.Write([]byte(magic))
+		h.Write(bytes.Repeat([]byte{0xf2}, 40)) // SHSpad2
+		return h.Sum(nil)[:16]
+	}
+	send := startKey("On the client side, this is the send key; on the server side, it is the receive key.")
+	recv := startKey("On the client side, this is the receive key; on the server side, it is the send key.")
+	return append(send, recv...)
+}
+
 // failure describes a failure message ("E=691 R=0 C=… V=3 M=…", RFC 2759, 6).
 func failure(msg []byte) string {
 	s := string(msg)

@@ -140,6 +140,33 @@ func configName(typ byte) string {
 	return map[byte]string{typePEAP: "peap", typeTTLS: "ttls", typeTLS: "tls"}[typ]
 }
 
+// With a server that sends a Crypto-Binding TLV (like hostapd and NPS),
+// the peer answers with its own (which the server checks),
+// and the MSK comes from the compound key.
+// Without one (like FreeRADIUS), it comes from the tunnel.
+// The server's MAC is over its TLV as sent: also with a flag in the header.
+func TestPEAPCryptoBinding(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	for _, binding := range []string{"", "mandatory", "none"} {
+		t.Run(binding, func(t *testing.T) {
+			srv := newTestServer(t, pki, typePEAP)
+			srv.binding = binding
+			peer := newTestPeer(t, pki.config("peap"))
+			res, err := srv.converse(peer)
+			if err != nil || res != Succeeded {
+				t.Fatalf("conversation: %v, %v; want success", res, err)
+			}
+			msk := peer.MSK()
+			if !bytes.Equal(msk, srv.key) {
+				t.Errorf("peer's MSK %x, server's %x", msk, srv.key)
+			}
+			if bound := !bytes.Equal(msk, srv.tlsKey); bound != (binding != "none") {
+				t.Errorf("MSK from the compound key: %v, want %v", bound, binding != "none")
+			}
+		})
+	}
+}
+
 func TestRejected(t *testing.T) {
 	pki := newTestPKI(t, "radius.uni.example")
 	for _, tt := range []struct {
@@ -217,6 +244,12 @@ func TestUnproven(t *testing.T) {
 		{"PEAPNoMSCHAPSuccess", typePEAP, "", func(srv *testServer) { srv.noMSCHAPSuccess = true }, "without having proven"},
 		{"PEAPWrongAuthResp", typePEAP, "", func(srv *testServer) { srv.wrongAuthResp = true }, "authenticator response is wrong"},
 		{"TTLSWrongAuthResp", typeTTLS, "mschapv2", func(srv *testServer) { srv.wrongAuthResp = true }, "authenticator response is wrong"},
+		// A relay of the inner exchange from another tunnel,
+		// or a server with other keys.
+		{"PEAPWrongBindingMAC", typePEAP, "", func(srv *testServer) { srv.binding = "wrongMAC" }, "Crypto-Binding TLV has the wrong MAC"},
+		// A Crypto-Binding TLV that is not version 0's request, whatever its MAC.
+		{"PEAPBindingVersion", typePEAP, "", func(srv *testServer) { srv.binding = "version" }, "Crypto-Binding TLV of version 1"},
+		{"PEAPBindingSubtype", typePEAP, "", func(srv *testServer) { srv.binding = "subtype" }, "Crypto-Binding TLV of subtype 1"},
 		{"TTLSWrongIdent", typeTTLS, "mschapv2", func(srv *testServer) { srv.wrongIdent = true }, "MS-CHAP2-Success with identifier"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

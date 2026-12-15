@@ -48,6 +48,12 @@ func TestMSCHAPv2(t *testing.T) {
 	if err := m.checkSuccess([]byte("S=407A5589115FD0D6209F510FE9C04566932CDA56 M=welcome")); err != nil || !m.proven {
 		t.Errorf("checkSuccess(right) = %v, proven %v", err, m.proven)
 	}
+	// RFC 3079, 3.5.3, the same exchange:
+	// the server's send key, which is our receive key, the second half of the ISK
+	// (as wpa_supplicant's test_ms_funcs checks it).
+	if got, want := m.innerSessionKey()[16:], unhex(t, "8B 7C DC 14 9B 99 3A 1B A1 18 CB 15 3F 56 DC CB"); !bytes.Equal(got, want) {
+		t.Errorf("innerSessionKey()[16:] = %X, want %X", got, want)
+	}
 
 	m = newExchange()
 	if err := m.checkSuccess([]byte("S=407A5589115FD0D6209F510FE9C04566932CDA57")); err == nil || m.proven {

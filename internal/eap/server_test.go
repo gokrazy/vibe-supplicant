@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -155,6 +157,12 @@ type testServer struct {
 	noMSCHAPSuccess bool // PEAP: the Result TLV with success right after the MS-CHAPv2 response
 	wrongAuthResp   bool // MS-CHAPv2: the authenticator response for another password
 
+	// PEAP's crypto binding, the server's Crypto-Binding TLV:
+	// "" (like hostapd) with the right MAC, "none" (like FreeRADIUS), "wrongMAC",
+	// and with the right MAC over what the peer must mind:
+	// "mandatory" (the flag in the TLV's header), "version" 1, "subtype" response.
+	binding string
+
 	splitRecords bool // PEAP, TTLS: write each inner message in two TLS records
 	wrongIdent   bool // TTLS: MS-CHAP2-Success with another identifier
 
@@ -163,6 +171,7 @@ type testServer struct {
 	framing  framing
 	tunnel   *tunnel
 	key      []byte // the MSK, from the server's TLS side
+	tlsKey   []byte // the MSK without PEAP's crypto binding
 	accepted bool   // the server's TLS side accepted the peer
 	rejected bool   // …or rejected it
 	sentLast bool   // the server's TLS side has nothing more to say
@@ -330,7 +339,7 @@ func (srv *testServer) runTLS(conn *tls.Conn) error {
 	if err != nil {
 		return err
 	}
-	srv.key = key
+	srv.key, srv.tlsKey = key, key
 	switch srv.method {
 	case typeTLS:
 		return srv.runEAPTLS(conn, cs)
@@ -414,16 +423,58 @@ func (srv *testServer) runPEAP(conn *tls.Conn) error {
 			return fmt.Errorf("phase 2: expected MS-CHAPv2 success response, got %x", buf[:n])
 		}
 	}
+	// The Result TLV, and the Crypto-Binding TLV
+	// as hostapd's EAP server builds it (eap_peap_build_phase2_tlv).
 	tlv := []byte{0x80, tlvResult, 0, 2, 0, tlvResultSuccess}
+	wantResp := bytes.Clone(tlv)
+	var ipmk []byte
+	if srv.binding != "none" {
+		isk := (&mschapv2{password: srv.password, ntResp: ntResp}).innerSessionKey()
+		imck := peapPRF(srv.tlsKey[:40], "Inner Methods Compound Keys", isk, 60)
+		cmk := imck[40:]
+		ipmk = imck[:40]
+		mac := func(tlv []byte) []byte {
+			b := bytes.Clone(tlv)
+			clear(b[40:60])
+			m := hmac.New(sha1.New, cmk)
+			m.Write(append(b, typePEAP))
+			return m.Sum(nil)
+		}
+		nonce := make([]byte, 32)
+		rand.Read(nonce)
+		cb := append([]byte{0, tlvCryptoBinding, 0, 56, 0, 0, 0, 0}, nonce...)
+		switch srv.binding {
+		case "mandatory":
+			cb[0] = tlvMandatory >> 8
+		case "version":
+			cb[5] = 1
+		case "subtype":
+			cb[7] = cryptoBindingSubRsp
+		}
+		cb = append(cb, make([]byte, 20)...)
+		copy(cb[40:], mac(cb))
+		if srv.binding == "wrongMAC" {
+			cb[59] ^= 1
+		}
+		tlv = append(tlv, cb...)
+		ours := append([]byte{0, tlvCryptoBinding, 0, 56, 0, 0, 0, 1}, nonce...)
+		ours = append(ours, make([]byte, 20)...)
+		copy(ours[40:], mac(ours))
+		wantResp = append(wantResp, ours...)
+	}
 	if err := write(packet{code: codeRequest, id: 8, typ: typeTLV, data: tlv}.marshal()); err != nil {
 		return err
 	}
 	if n, err = conn.Read(buf); err != nil {
 		return err
 	}
-	want := packet{code: codeResponse, id: 8, typ: typeTLV, data: tlv}.marshal()
+	want := packet{code: codeResponse, id: 8, typ: typeTLV, data: wantResp}.marshal()
 	if !bytes.Equal(buf[:n], want) {
 		return fmt.Errorf("phase 2: Result TLV response %x, want %x", buf[:n], want)
+	}
+	if ipmk != nil {
+		// The compound session key (eap_peap_getKey).
+		srv.key = peapPRF(ipmk, "Session Key Generating Function", []byte{0}, 128)[:64]
 	}
 	srv.accepted = true
 	_, err = conn.Read(buf)

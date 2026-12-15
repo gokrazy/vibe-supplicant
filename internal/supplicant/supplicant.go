@@ -25,6 +25,8 @@
 //   - EAP-TLS takes no encrypted client key.
 //   - Nothing asks whether the server's certificate was revoked
 //     (OCSP, CRL).
+//   - PEAP's crypto binding is optional: a server can leave it out,
+//     and so can a man in the middle.
 //   - The last time we saw the clock right, which the state file keeps,
 //     has no upper bound: after a clock that ran ahead,
 //     every certificate is refused as expired until the file is corrected.
