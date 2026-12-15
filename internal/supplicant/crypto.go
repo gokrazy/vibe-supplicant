@@ -5,6 +5,8 @@ import (
 	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/binary"
 	"net"
 )
 
@@ -41,20 +43,38 @@ func prf(key []byte, label string, data []byte, n int) []byte {
 	return out[:n]
 }
 
+// kdfSHA256 is the key derivation function of IEEE 802.11-2020, 12.7.1.6.2:
+// n bytes of HMAC-SHA256(key, i || label || data || 8n) for i = 1, 2, …
+// with i and the length in bits as 16-bit little endian numbers.
+func kdfSHA256(key []byte, label string, data []byte, n int) []byte {
+	var out []byte
+	for i := uint16(1); len(out) < n; i++ {
+		h := hmac.New(sha256.New, key)
+		h.Write(binary.LittleEndian.AppendUint16(nil, i))
+		h.Write([]byte(label))
+		h.Write(data)
+		h.Write(binary.LittleEndian.AppendUint16(nil, uint16(8*n)))
+		out = h.Sum(out)
+	}
+	return out[:n]
+}
+
 // ptk is the pairwise transient key:
 // fresh keys for each 4-way handshake,
 // from the PMK and a random number of each side.
 type ptk struct {
+	akm *akm
 	kck []byte // key confirmation key: authenticates handshake messages
 	kek []byte // key encryption key: decrypts the group key
 	tk  []byte // temporal key: encrypts data frames, in the kernel
 }
 
 // derivePTK implements IEEE 802.11-2020, 12.7.1.3.
-func derivePTK(pmk []byte, aa, spa net.HardwareAddr, anonce, snonce [nonceLen]byte) *ptk {
+func derivePTK(akm *akm, pmk []byte, aa, spa net.HardwareAddr, anonce, snonce [nonceLen]byte) *ptk {
 	data := append(minMax(aa, spa), minMax(anonce[:], snonce[:])...)
-	b := prf(pmk, "Pairwise key expansion", data, kckLen+kekLen+tkLen)
+	b := akm.kdf(pmk, "Pairwise key expansion", data, kckLen+kekLen+tkLen)
 	return &ptk{
+		akm: akm,
 		kck: b[:kckLen:kckLen],
 		kek: b[kckLen : kckLen+kekLen : kckLen+kekLen],
 		tk:  b[kckLen+kekLen:],
@@ -70,10 +90,10 @@ func minMax(a, b []byte) []byte {
 	return append(bytes.Clone(a), b...)
 }
 
-// mic is the message integrity code of an EAPOL-Key frame
-// whose MIC field is zero:
+// hmacSHA1MIC is the message integrity code of an EAPOL-Key frame
+// whose MIC field is zero, with key descriptor version 2:
 // HMAC-SHA1 with the key confirmation key, cut to 16 bytes.
-func mic(kck, frame []byte) [micLen]byte {
+func hmacSHA1MIC(kck, frame []byte) [micLen]byte {
 	h := hmac.New(sha1.New, kck)
 	h.Write(frame)
 	return [micLen]byte(h.Sum(nil))

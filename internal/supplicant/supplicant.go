@@ -313,6 +313,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		logf:    c.logf,
 		saQuery: ap.n.mfp && nl.saQueryErr == nil,
 		hs: &handshake{
+			akm:    ap.n.akm,
 			pmk:    c.pmk,
 			aa:     ap.bssid,
 			spa:    ifi.HardwareAddr,

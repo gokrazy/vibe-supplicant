@@ -2,12 +2,16 @@ package supplicant
 
 import (
 	"bytes"
+	"errors"
+	"slices"
 	"testing"
 )
 
 func seedFrames(f *testing.F) {
-	for _, s := range []string{recording.msg1, recording.msg2, recording.msg3, recording.msg4} {
-		f.Add(unhex(f, s))
+	for _, r := range recordings {
+		for _, s := range []string{r.msg1, r.msg2, r.msg3, r.msg4} {
+			f.Add(unhex(f, s))
+		}
 	}
 }
 
@@ -44,7 +48,8 @@ func FuzzParseKeyData(f *testing.F) {
 	})
 }
 
-// FuzzHandle feeds a frame to a handshake in one of three states:
+// FuzzHandle feeds a frame to a handshake of each AKM
+// in one of three states:
 // new, after message 1/4, and after a completed 4-way handshake.
 // Whatever the frame is, handle must not panic,
 // and must not hand out keys for a frame the AP did not sign.
@@ -57,8 +62,9 @@ func FuzzHandle(f *testing.F) {
 	f.Add(ap.message3())
 	f.Add(ap.groupMessage1())
 	f.Fuzz(func(t *testing.T, frame []byte) {
-		for state := range 3 {
-			ap, sta := newTestPair(t)
+		for i := range 3 * len(akms) {
+			state, akm := i%3, akms[i/3]
+			ap, sta := newTestPairWith(t, akm)
 			if state >= 1 {
 				ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
 			}
@@ -70,14 +76,72 @@ func FuzzHandle(f *testing.F) {
 				continue
 			}
 			if len(resp.reply) < keyHeaderLen {
-				t.Errorf("state %d: response without a reply", state)
+				t.Errorf("%s, state %d: response without a reply", akm.name, state)
 			}
 			if resp.pairwiseKey == nil && resp.groupKeys == nil {
 				continue
 			}
 			if m, err := parseKeyFrame(frame); err != nil || ap.ptk == nil || !ap.ptk.verifies(m) {
-				t.Errorf("state %d: keys from a frame without a valid MIC", state)
+				t.Errorf("%s, state %d: keys from a frame without a valid MIC", akm.name, state)
 			}
+		}
+	})
+}
+
+// FuzzAuthenticatedKeyData sends message 3/4,
+// or group message 1/2 after a completed handshake,
+// with any key data, encrypted and signed as someone
+// who knows the passphrase can: every station of a WPA2 network.
+// An error must end the connection, and keys must be usable.
+func FuzzAuthenticatedKeyData(f *testing.F) {
+	const (
+		connected = 1 << iota // the 4-way handshake completed
+		mfp                   // PSK-SHA256 with management frame protection
+	)
+	gtk := gtkKDE(1, bytes.Repeat([]byte{0x47}, tkLen))
+	igtk := igtkKDE(4, [6]byte{1}, bytes.Repeat([]byte{0x49}, tkLen))
+	f.Add(byte(0), slices.Concat(apRSNE, gtk))
+	f.Add(byte(connected), gtkKDE(2, bytes.Repeat([]byte{0x48}, tkLen)))
+	f.Add(byte(mfp), slices.Concat(apRSNE, gtk, igtk))
+	f.Add(byte(connected|mfp), slices.Concat(gtk, igtkKDE(5, [6]byte{2}, bytes.Repeat([]byte{0x4a}, tkLen))))
+	f.Fuzz(func(t *testing.T, state byte, kd []byte) {
+		ap, sta := newTestPair(t)
+		if state&mfp != 0 {
+			ap, sta = newTestPairWith(t, akmPSKSHA256)
+			sta.mfp = true
+		}
+		var frame []byte
+		if state&connected != 0 {
+			if state&mfp != 0 {
+				ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+				mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), igtk))
+			} else {
+				ap.complete(sta)
+			}
+			frame = ap.groupMessage1With(kd)
+		} else {
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			frame = ap.message3With(kd)
+		}
+		resp, err := sta.handle(frame, frameEncrypted)
+		if err != nil {
+			if fe := (*fatalError)(nil); !errors.As(err, &fe) {
+				t.Errorf("authentic frame ignored, not fatal: %v", err)
+			}
+			return
+		}
+		for _, g := range resp.groupKeys {
+			switch {
+			case len(g.key) == 0 || isZero(g.key):
+				t.Errorf("group key %d: %x", g.index, g.key)
+			case g.isIGTK() && (g.index > 5 || !sta.mfp):
+				t.Errorf("IGTK %d, management frame protection %v", g.index, sta.mfp)
+			case !g.isIGTK() && g.index < 1:
+				t.Errorf("group key %d", g.index)
+			}
+		}
+		if k := resp.pairwiseKey; k != nil && isZero(k) {
+			t.Error("all-zero pairwise key")
 		}
 	})
 }

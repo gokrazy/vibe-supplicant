@@ -38,18 +38,18 @@ func TestParseRSNE(t *testing.T) {
 		{name: "hostapd", raw: apRSNE, want: &rsnInfo{
 			group:        cipherCCMP,
 			pairwise:     []uint32{cipherCCMP},
-			akms:         []uint32{akmPSK},
+			akms:         []uint32{akmPSK.suite},
 			capabilities: 0x000c,
 		}},
 		{name: "ours", raw: ownRSNE, want: &rsnInfo{
 			group:    cipherCCMP,
 			pairwise: []uint32{cipherCCMP},
-			akms:     []uint32{akmPSK},
+			akms:     []uint32{akmPSK.suite},
 		}},
 		{name: "transition mode", raw: unhex(t, "30180100000fac040100000fac040200000fac02000fac088c00"), want: &rsnInfo{
 			group:        cipherCCMP,
 			pairwise:     []uint32{cipherCCMP},
-			akms:         []uint32{akmPSK, 0x000fac08},
+			akms:         []uint32{akmPSK.suite, 0x000fac08},
 			capabilities: 0x008c,
 		}},
 		{name: "with PMKIDs and a group management cipher", raw: unhex(t, "303a0100000fac040100000fac040100000fac06c0000200"+
@@ -94,13 +94,13 @@ func TestNegotiate(t *testing.T) {
 		gmac = 0x000fac0b
 	)
 	ap := func(change func(*rsnInfo)) *rsnInfo {
-		ri := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSK}}
+		ri := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSK.suite}}
 		change(ri)
 		return ri
 	}
-	plain := &negotiation{own: ownRSNE}
+	plain := &negotiation{akm: akmPSK, own: ownRSNE}
 	mfp := func(capabilities byte) *negotiation {
-		return &negotiation{mfp: true, own: unhex(t, fmt.Sprintf("301a0100000fac040100000fac040100000fac02%02x000000000fac06", capabilities))}
+		return &negotiation{akm: akmPSK, mfp: true, own: unhex(t, fmt.Sprintf("301a0100000fac040100000fac040100000fac02%02x000000000fac06", capabilities))}
 	}
 	driver := capabilities{mfp: true}
 	for _, tt := range []struct {
@@ -113,7 +113,17 @@ func TestNegotiate(t *testing.T) {
 		{name: "WPA2-PSK", ri: ap(func(*rsnInfo) {}), can: driver, want: plain},
 		{name: "with TKIP for WPA1 stations", ri: ap(func(ri *rsnInfo) { ri.group, ri.pairwise = tkip, []uint32{tkip, cipherCCMP} }), can: driver, wantErr: "group cipher"},
 		{name: "GCMP only", ri: ap(func(ri *rsnInfo) { ri.pairwise = []uint32{gcmp} }), can: driver, wantErr: "no CCMP"},
-		{name: "WPA3 only", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{sae} }), can: driver, wantErr: "no PSK"},
+		{name: "WPA3 only", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{sae} }), can: driver, wantErr: "none we can use"},
+
+		{name: "PSK and PSK-SHA256", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akmPSK.suite, akmPSKSHA256.suite} }), can: driver, want: &negotiation{
+			akm: akmPSKSHA256,
+			own: unhex(t, "30140100000fac040100000fac040100000fac060000"),
+		}},
+		{name: "PSK-SHA256 with MFP required", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSKSHA256.suite}, 0x00c0 }), can: driver, want: &negotiation{
+			akm: akmPSKSHA256,
+			mfp: true,
+			own: unhex(t, "301a0100000fac040100000fac040100000fac06c0000000000fac06"),
+		}},
 
 		{name: "MFP offered", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: driver, want: mfp(0x80)},
 		{name: "MFP offered, BIP-CMAC-128 named", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x0080, cipherBIPCMAC }), can: driver, want: mfp(0x80)},
@@ -139,7 +149,7 @@ func TestNegotiate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(negotiation{})); diff != "" {
+			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(negotiation{}), cmp.Comparer(func(a, b *akm) bool { return a == b })); diff != "" {
 				t.Errorf("negotiate() mismatch (-want +got):\n%s", diff)
 			}
 			// What we send must parse.

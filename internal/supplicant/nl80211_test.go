@@ -109,7 +109,7 @@ func TestConnect(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a := commandOf(t, unix.NL80211_CMD_CONNECT, func(nl *nl80211) error {
-				return nl.connect(&candidate{bss: ap, n: &negotiation{mfp: tt.mfp}}, tt.overNL80211)
+				return nl.connect(&candidate{bss: ap, n: &negotiation{akm: akmPSK, mfp: tt.mfp}}, tt.overNL80211)
 			})
 			got := attrs{}
 			for _, typ := range []uint16{

@@ -23,7 +23,6 @@ const (
 	// Suite selectors: the OUI 00-0F-AC (IEEE 802.11) and a number.
 	cipherCCMP    = 0x000fac04
 	cipherBIPCMAC = 0x000fac06 // the default for broadcast management frames
-	akmPSK        = 0x000fac02
 
 	rsnCapMFPRequired = 1 << 6 // management frame protection
 	rsnCapMFPCapable  = 1 << 7
@@ -111,15 +110,16 @@ func (r *rsneReader) suites() []uint32 {
 // negotiation is what we chose for an AP,
 // from what its RSN element offers and what we can do.
 type negotiation struct {
+	akm *akm
 	mfp bool   // management frame protection (IEEE 802.11-2020, 12.6.3)
 	own []byte // our RSN element, which tells the AP what we chose
 }
 
 func (n *negotiation) String() string {
 	if n.mfp {
-		return "PSK, management frame protection"
+		return n.akm.name + ", management frame protection"
 	}
-	return "PSK"
+	return n.akm.name
 }
 
 // capabilities is what we can do, apart from what an AP offers.
@@ -130,7 +130,7 @@ type capabilities struct {
 
 // negotiate chooses what to use with an AP,
 // or says why we cannot join it.
-// All we can do is WPA2-PSK with CCMP.
+// All we can do is WPA2 with a passphrase and CCMP.
 //
 // Like iwd, we use management frame protection whenever the AP and the driver
 // can do it, not only when the AP requires it.
@@ -142,13 +142,15 @@ func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 		return nil, fmt.Errorf("group cipher %08x, want CCMP", ri.group)
 	case !slices.Contains(ri.pairwise, cipherCCMP):
 		return nil, fmt.Errorf("pairwise ciphers %08x: no CCMP", ri.pairwise)
-	case !slices.Contains(ri.akms, akmPSK):
-		return nil, fmt.Errorf("authentication methods %08x: no PSK", ri.akms)
+	}
+	i := slices.IndexFunc(akms, func(a *akm) bool { return slices.Contains(ri.akms, a.suite) })
+	if i < 0 {
+		return nil, fmt.Errorf("authentication methods %08x: none we can use", ri.akms)
 	}
 	required := ri.capabilities&rsnCapMFPRequired != 0
 	capable := ri.capabilities&rsnCapMFPCapable != 0
 	bip := ri.mgmt == 0 || ri.mgmt == cipherBIPCMAC
-	n := &negotiation{mfp: capable && bip && can.mfp}
+	n := &negotiation{akm: akms[i], mfp: capable && bip && can.mfp}
 	switch {
 	case required && !capable:
 		return nil, errors.New("requires management frame protection, but is not capable of it (invalid RSN capabilities)")
@@ -161,7 +163,7 @@ func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 	case can.requireMFP && !n.mfp:
 		return nil, errors.New("offers management frame protection only in a way that we or the driver cannot do, and the configuration requires it")
 	}
-	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSK}}
+	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}
 	if n.mfp {
 		own.capabilities |= rsnCapMFPCapable
 		own.mgmt = cipherBIPCMAC

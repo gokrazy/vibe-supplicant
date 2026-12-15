@@ -116,7 +116,7 @@ func TestChooseAP(t *testing.T) {
 		{name: "not what we cannot do", bsses: []*bss{
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
-		}, want: 1, wantLog: "no PSK"},
+		}, want: 1, wantLog: "none we can use"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var log strings.Builder

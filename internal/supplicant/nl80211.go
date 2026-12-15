@@ -346,7 +346,7 @@ func (nl *nl80211) connect(ap *candidate, overNL80211 bool) error {
 		ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, unix.NL80211_WPA_VERSION_2)
 		ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, cipherCCMP)
 		ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, cipherCCMP)
-		ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, akmPSK)
+		ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, ap.n.akm.suite)
 		ae.Bytes(unix.NL80211_ATTR_IE, ap.n.own)
 		if ap.n.mfp {
 			ae.Uint32(unix.NL80211_ATTR_USE_MFP, unix.NL80211_MFP_REQUIRED)

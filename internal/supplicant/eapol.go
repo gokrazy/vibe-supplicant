@@ -48,7 +48,7 @@ const (
 	keyHeaderLen  = 99 // binary.Size(keyHeader{})
 	micOffset     = 81
 
-	infoHMACSHA1  = 2       // MIC is HMAC-SHA1, key data is AES-wrapped
+	infoVersion   = 7       // the key descriptor version: which MIC (see akm)
 	infoPairwise  = 1 << 3  // 4-way handshake (not group key handshake)
 	infoIndex     = 3 << 4  // reserved; the key index in WPA1
 	infoInstall   = 1 << 6  // install the pairwise key
@@ -89,7 +89,7 @@ func (f *keyFrame) marshal() []byte {
 // sign returns the frame with its MIC.
 func (p *ptk) sign(f *keyFrame) []byte {
 	f.MIC = [micLen]byte{}
-	f.MIC = mic(p.kck, f.marshal())
+	f.MIC = p.akm.mic(p.kck, f.marshal())
 	return f.marshal()
 }
 
@@ -100,7 +100,7 @@ func (p *ptk) sign(f *keyFrame) []byte {
 func (p *ptk) verifies(f *keyFrame) bool {
 	b := bytes.Clone(f.raw)
 	clear(b[micOffset : micOffset+micLen])
-	want := mic(p.kck, b)
+	want := p.akm.mic(p.kck, b)
 	return hmac.Equal(f.MIC[:], want[:])
 }
 

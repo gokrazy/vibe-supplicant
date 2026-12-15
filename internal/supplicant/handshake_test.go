@@ -18,6 +18,7 @@ import (
 // The tests here cover what a cooperative AP never does.
 type testAP struct {
 	t        testing.TB
+	akm      *akm
 	pmk      []byte
 	addr     net.HardwareAddr
 	sta      net.HardwareAddr
@@ -40,16 +41,19 @@ var testPMK = sync.OnceValue(func() []byte {
 	return pmk
 })
 
-func newTestPair(t testing.TB) (*testAP, *handshake) {
+func newTestPair(t testing.TB) (*testAP, *handshake) { return newTestPairWith(t, akmPSK) }
+
+func newTestPairWith(t testing.TB, akm *akm) (*testAP, *handshake) {
 	ap := &testAP{
 		t:      t,
+		akm:    akm,
 		pmk:    testPMK(),
 		addr:   net.HardwareAddr{2, 0, 0, 0, 0, 0},
 		sta:    net.HardwareAddr{2, 0, 0, 0, 1, 0},
 		anonce: [nonceLen]byte{0xa},
 		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, 16), rsc: [6]byte{0x2a}},
 	}
-	return ap, &handshake{pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apRSNE: apRSNE}
+	return ap, &handshake{akm: akm, pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apRSNE: apRSNE}
 }
 
 func (ap *testAP) message(info uint16) *keyFrame {
@@ -58,7 +62,7 @@ func (ap *testAP) message(info uint16) *keyFrame {
 		Version:       2,
 		Type:          eapolKey,
 		Descriptor:    descriptorRSN,
-		Info:          infoHMACSHA1 | infoAck | info,
+		Info:          ap.akm.version | infoAck | info,
 		ReplayCounter: ap.counter,
 	}}
 }
@@ -82,7 +86,7 @@ func (ap *testAP) receiveMessage2(frame []byte) {
 	}
 	// Secure: the station renews the pairwise key (see TestPTKRekey).
 	ap.secure = m.Info&infoSecure != 0
-	if want := uint16(infoHMACSHA1 | infoPairwise | infoMIC); m.Info&^infoSecure != want {
+	if want := ap.akm.version | infoPairwise | infoMIC; m.Info&^infoSecure != want {
 		ap.t.Fatalf("message 2/4: key info %#04x, want %#04x", m.Info, want)
 	}
 	if m.ReplayCounter != ap.counter {
@@ -91,7 +95,7 @@ func (ap *testAP) receiveMessage2(frame []byte) {
 	if !bytes.Equal(m.data, ownRSNE) {
 		ap.t.Fatalf("message 2/4: key data %x, want our RSN element", m.data)
 	}
-	ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
+	ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
 	if !ap.ptk.verifies(m) {
 		ap.t.Fatal("message 2/4: invalid MIC")
 	}
@@ -173,7 +177,13 @@ func wantFatal(t *testing.T, sta *handshake, frame []byte, substr string) {
 var cmpResponse = cmp.AllowUnexported(response{}, groupKey{})
 
 func TestHandshakes(t *testing.T) {
-	ap, sta := newTestPair(t)
+	for _, akm := range akms {
+		t.Run(akm.name, func(t *testing.T) { testHandshakes(t, akm) })
+	}
+}
+
+func testHandshakes(t *testing.T, akm *akm) {
+	ap, sta := newTestPairWith(t, akm)
 
 	resp := mustHandle(t, sta, ap.message1())
 	if diff := cmp.Diff(&response{reply: resp.reply, replyInClear: true}, resp, cmpResponse); diff != "" {
@@ -190,7 +200,7 @@ func TestHandshakes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := uint16(infoHMACSHA1 | infoPairwise | infoMIC | infoSecure); m4.Info != want {
+	if want := akm.version | infoPairwise | infoMIC | infoSecure; m4.Info != want {
 		t.Errorf("message 4/4: key info %#04x, want %#04x", m4.Info, want)
 	}
 	if m4.ReplayCounter != ap.counter || !ap.ptk.verifies(m4) || m4.Nonce != [nonceLen]byte{} || len(m4.data) != 0 {
@@ -207,7 +217,7 @@ func TestHandshakes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := uint16(infoHMACSHA1 | infoMIC | infoSecure); g2.Info != want || g2.ReplayCounter != ap.counter || !ap.ptk.verifies(g2) {
+	if want := akm.version | infoMIC | infoSecure; g2.Info != want || g2.ReplayCounter != ap.counter || !ap.ptk.verifies(g2) {
 		t.Errorf("group message 2/2: key info %#04x (want %#04x), wrong replay counter or invalid MIC", g2.Info, want)
 	}
 
@@ -605,6 +615,16 @@ func TestIgnored(t *testing.T) {
 			m.MIC[3] = 1
 			return m.marshal()
 		}, "MIC field is not zero"},
+		// An attacker must not choose the weaker MIC.
+		{"another key descriptor version", func(ap *testAP, _ *handshake) []byte {
+			ap.akm = akmPSKSHA256
+			return ap.message1()
+		}, "key descriptor version 3, want 2 for PSK"},
+		{"key descriptor version 0", func(ap *testAP, _ *handshake) []byte {
+			m := ap.message(infoPairwise)
+			m.Info &^= infoVersion
+			return m.marshal()
+		}, "key descriptor version 0"},
 		{"message 1/4 with a key index", func(ap *testAP, _ *handshake) []byte {
 			m := ap.message(infoPairwise | 1<<4)
 			return m.marshal()
@@ -614,11 +634,11 @@ func TestIgnored(t *testing.T) {
 			return m.marshal()
 		}, "unexpected message"},
 		{"message 3/4 first", func(ap *testAP, _ *handshake) []byte {
-			ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
+			ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
 			return ap.message3()
 		}, "without message 1/4"},
 		{"group message 1/2 first", func(ap *testAP, _ *handshake) []byte {
-			ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
+			ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
 			return ap.groupMessage1()
 		}, "invalid MIC"},
 		{"message 3/4 from an AP with another PMK", func(_ *testAP, sta *handshake) []byte {
@@ -659,7 +679,7 @@ func (ap *testAP) receiveMessage2Unchecked(frame []byte) {
 	if err != nil {
 		ap.t.Fatal(err)
 	}
-	ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
+	ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
 }
 
 func TestFatal(t *testing.T) {

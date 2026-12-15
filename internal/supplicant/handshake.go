@@ -38,6 +38,7 @@ type handshake struct {
 	aa   net.HardwareAddr // authenticator address: the AP
 	spa  net.HardwareAddr // supplicant address: us
 	rsne []byte           // our RSN element, for message 2/4
+	akm  *akm
 	// The AP's RSN element, from its beacon or probe response.
 	apRSNE []byte
 	mfp    bool // management frame protection: the AP sends an IGTK
@@ -120,19 +121,22 @@ func (h *handshake) react(frame []byte, enc frameEncryption) (*response, error) 
 	if h.authentic && msg.ReplayCounter <= h.counter {
 		return nil, fmt.Errorf("replayed message: counter %d, want more than %d", msg.ReplayCounter, h.counter)
 	}
-	info := msg.Info
+	if v := msg.Info & infoVersion; v != h.akm.version {
+		return nil, fmt.Errorf("key descriptor version %d, want %d for %s", v, h.akm.version, h.akm.name)
+	}
+	info := msg.Info &^ infoVersion
 	if info&infoPairwise == 0 {
 		// WPA1 had the group key's index here.
 		// RSN reserves the bits, and like wpa_supplicant, we ignore them.
 		info &^= infoIndex
 	}
 	switch info {
-	case infoHMACSHA1 | infoPairwise | infoAck,
-		infoHMACSHA1 | infoPairwise | infoAck | infoSecure: // hostapd, when it renews the pairwise key
+	case infoPairwise | infoAck,
+		infoPairwise | infoAck | infoSecure: // hostapd, when it renews the pairwise key
 		return h.message1(msg, enc)
-	case infoHMACSHA1 | infoPairwise | infoInstall | infoAck | infoMIC | infoSecure | infoEncrypted:
+	case infoPairwise | infoInstall | infoAck | infoMIC | infoSecure | infoEncrypted:
 		return h.message3(msg)
-	case infoHMACSHA1 | infoAck | infoMIC | infoSecure | infoEncrypted:
+	case infoAck | infoMIC | infoSecure | infoEncrypted:
 		return h.groupMessage1(msg)
 	}
 	return nil, fmt.Errorf("unexpected message (key info %#04x)", msg.Info)
@@ -143,7 +147,7 @@ func (h *handshake) replyTo(msg *keyFrame, info uint16) *keyFrame {
 		Version:       msg.Version,
 		Type:          eapolKey,
 		Descriptor:    descriptorRSN,
-		Info:          infoHMACSHA1 | infoMIC | info,
+		Info:          h.akm.version | infoMIC | info,
 		ReplayCounter: msg.ReplayCounter,
 	}}
 }
@@ -170,7 +174,7 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 		rand.Read(h.snonce[:])
 		h.haveSNonce = true
 	}
-	p := derivePTK(h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
+	p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
 	info := uint16(infoPairwise)
 	if h.ptk != nil {
 		info |= infoSecure // renewing the pairwise key, like wpa_supplicant
@@ -319,7 +323,7 @@ func (h *handshake) authenticate(msg *keyFrame, p *ptk) bool {
 // a retransmission after the handshake (our message 4/4 got lost).
 func (h *handshake) authenticateMessage3(msg *keyFrame) error {
 	if h.haveSNonce {
-		p := derivePTK(h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
+		p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
 		if h.authenticate(msg, p) {
 			h.ptk, h.anonce = p, msg.Nonce
 			h.haveSNonce = false
