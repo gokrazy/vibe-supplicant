@@ -151,7 +151,7 @@ func TestNewConn(t *testing.T) {
 
 func TestCapabilities(t *testing.T) {
 	psk := strings.Repeat("0123456789abcdef", 4)
-	w := &wiphyInfo{ciphers: []uint32{cipherCCMP, cipherBIPCMAC}}
+	w := &wiphyInfo{ciphers: withBIP}
 	for _, tt := range []struct {
 		name   string
 		cfg    Config
@@ -163,58 +163,58 @@ func TestCapabilities(t *testing.T) {
 			name:  "a passphrase",
 			cfg:   Config{Passphrase: "password"},
 			labor: labor{sae: saeByUs},
-			want:  capabilities{mfp: true, mfpOptional: true, psk: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:  capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "the driver cannot do SAE",
 			cfg:   Config{Passphrase: "password"},
 			labor: labor{noSAE: "the driver does not support it"},
-			want:  capabilities{mfp: true, mfpOptional: true, psk: true, noSAE: "the driver does not support it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:  capabilities{ciphers: withBIP, mfpOptional: true, psk: true, noSAE: "the driver does not support it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			// The kernel refuses NL80211_ATTR_SAE_PASSWORD over SAE_PASSWORD_MAX_LEN.
 			name:  "the firmware does SAE, with a password too long for it",
 			cfg:   Config{SSID: "test", Passphrase: strings.Repeat("p", 129)},
 			labor: labor{firmwareJoins: true, sae: saeInFirmware},
-			want:  capabilities{mfp: true, noSAE: "the firmware takes a password of up to 128 bytes", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:  capabilities{ciphers: withBIP, noSAE: "the firmware takes a password of up to 128 bytes", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "the PSK",
 			cfg:   Config{Passphrase: psk},
 			labor: labor{sae: saeByUs},
-			want:  capabilities{mfp: true, mfpOptional: true, psk: true, noSAE: "needs the passphrase, not the PSK", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:  capabilities{ciphers: withBIP, mfpOptional: true, psk: true, noSAE: "needs the passphrase, not the PSK", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "a short password",
 			cfg:   Config{Passphrase: "pass"},
 			labor: labor{sae: saeByUs},
-			want:  capabilities{mfp: true, mfpOptional: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:  capabilities{ciphers: withBIP, mfpOptional: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "we require SAE and MFP",
 			cfg:   Config{Passphrase: "password", RequireSAE: true, RequireMFP: true},
 			labor: labor{sae: saeByUs},
-			want:  capabilities{mfp: true, mfpOptional: true, requireMFP: true, sae: saeByUs, noPSK: "the configuration requires SAE"},
+			want:  capabilities{ciphers: withBIP, mfpOptional: true, requireMFP: true, sae: saeByUs, noPSK: "the configuration requires SAE"},
 		},
 		{
 			name:   "the network disabled transition mode",
 			cfg:    Config{Passphrase: "password"},
 			labor:  labor{sae: saeByUs},
 			change: func(c *conn) { c.disableTransition() },
-			want:   capabilities{mfp: true, mfpOptional: true, sae: saeByUs, noPSK: "the network disabled WPA3 transition mode"},
+			want:   capabilities{ciphers: withBIP, mfpOptional: true, sae: saeByUs, noPSK: "the network disabled WPA3 transition mode"},
 		},
 		{
 			name:   "SAE keeps failing",
 			cfg:    Config{Passphrase: "password"},
 			labor:  labor{sae: saeByUs},
 			change: func(c *conn) { c.saeFailures, c.pskSince = maxSAEFailures, time.Now() },
-			want:   capabilities{mfp: true, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:   capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "the firmware joins",
 			cfg:   Config{Passphrase: "password"},
 			labor: labor{firmwareJoins: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it"},
-			want:  capabilities{mfp: true, psk: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			want:  capabilities{ciphers: withBIP, psk: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

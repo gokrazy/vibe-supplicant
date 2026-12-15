@@ -39,6 +39,8 @@ type handshake struct {
 	spa  net.HardwareAddr // supplicant address: us
 	rsne []byte           // our RSN element (and extension element), for message 2/4
 	akm  *akm
+	// ciphers decide how long the keys are; the kernel uses them.
+	ciphers cipherSuites
 	// The AP's RSN element and extension element (nil: none),
 	// from its beacon or probe response.
 	apRSNE, apRSNXE []byte
@@ -187,7 +189,7 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 		rand.Read(h.snonce[:])
 		h.haveSNonce = true
 	}
-	p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
+	p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce, cipherOf(h.ciphers.pairwise).keyLen)
 	info := uint16(infoPairwise)
 	if h.ptk != nil {
 		info |= infoSecure // renewing the pairwise key, like wpa_supplicant
@@ -210,8 +212,8 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	case msg.Nonce != h.anonce:
 		// Only a retransmission can get here.
 		return nil, fatalf(reasonUnspecified, "message 3/4: ANonce differs from the one of its pairwise key")
-	case msg.KeyLength != tkLen:
-		return nil, fatalf(reasonInvalidPairwise, "message 3/4: key length %d, want %d (CCMP)", msg.KeyLength, tkLen)
+	case int(msg.KeyLength) != cipherOf(h.ciphers.pairwise).keyLen:
+		return nil, fatalf(reasonInvalidPairwise, "message 3/4: key length %d, want %d (%s)", msg.KeyLength, cipherOf(h.ciphers.pairwise).keyLen, cipherName(h.ciphers.pairwise))
 	}
 	kd, err := h.keyData(msg)
 	if err == nil {
@@ -270,8 +272,8 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 	// The key length is 0 here, as hostapd sends it,
 	// but the standard is not consistent about that:
 	// like iwd, we also accept the length of the group key.
-	if msg.KeyLength != 0 && msg.KeyLength != tkLen {
-		return nil, fatalf(reasonInvalidGroupCipher, "group message 1/2: key length %d, want %d (CCMP)", msg.KeyLength, tkLen)
+	if group := cipherOf(h.ciphers.group); msg.KeyLength != 0 && int(msg.KeyLength) != group.keyLen {
+		return nil, fatalf(reasonInvalidGroupCipher, "group message 1/2: key length %d, want %d (%s)", msg.KeyLength, group.keyLen, group.name)
 	}
 	kd, err := h.keyData(msg)
 	if err != nil {
@@ -324,8 +326,8 @@ func (h *handshake) checkRSNEs(kd *keyData) error {
 	if err != nil {
 		return fatalf(reasonIEIn4WayDiffers, "second RSN element: %w", err)
 	}
-	if !slices.Equal(ri.pairwise, []uint32{cipherCCMP}) {
-		return fatalf(reasonInvalidPairwise, "the AP assigns pairwise ciphers %08x, want CCMP", ri.pairwise)
+	if !slices.Equal(ri.pairwise, []uint32{h.ciphers.pairwise}) {
+		return fatalf(reasonInvalidPairwise, "the AP assigns pairwise ciphers %s, want %s", cipherNames(ri.pairwise), cipherName(h.ciphers.pairwise))
 	}
 	return nil
 }
@@ -361,7 +363,7 @@ func (h *handshake) authenticate(msg *keyFrame, p *ptk) bool {
 // a retransmission after the handshake (our message 4/4 got lost).
 func (h *handshake) authenticateMessage3(msg *keyFrame) error {
 	if h.haveSNonce {
-		p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
+		p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce, cipherOf(h.ciphers.pairwise).keyLen)
 		if h.authenticate(msg, p) {
 			h.ptk, h.anonce = p, msg.Nonce
 			h.haveSNonce = false
@@ -390,6 +392,13 @@ func (h *handshake) keyData(msg *keyFrame) (*keyData, error) {
 	}
 	if kd.gtk == nil {
 		return nil, fatalf(reasonUnspecified, "no group key in the key data")
+	}
+	// A key of another length is not for the cipher we agreed on.
+	if group := cipherOf(h.ciphers.group); len(kd.gtk.key) != group.keyLen {
+		return nil, fatalf(reasonInvalidGroupCipher, "GTK of %d bytes, want %d (%s)", len(kd.gtk.key), group.keyLen, group.name)
+	}
+	if mgmt := cipherOf(h.ciphers.mgmt); h.mfp && kd.igtk != nil && len(kd.igtk.key) != mgmt.keyLen {
+		return nil, fatalf(reasonUnspecified, "IGTK of %d bytes, want %d (%s)", len(kd.igtk.key), mgmt.keyLen, mgmt.name)
 	}
 	copy(kd.gtk.rsc[:], msg.RSC[:])
 	return kd, nil

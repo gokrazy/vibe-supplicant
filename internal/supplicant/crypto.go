@@ -17,7 +17,6 @@ const (
 	pmkLen   = 32
 	kckLen   = 16
 	kekLen   = 16
-	tkLen    = 16 // CCMP
 	nonceLen = 32
 	micLen   = 16
 
@@ -104,7 +103,8 @@ type ptk struct {
 }
 
 // derivePTK implements IEEE 802.11-2020, 12.7.1.3.
-func derivePTK(akm *akm, pmk []byte, aa, spa net.HardwareAddr, anonce, snonce [nonceLen]byte) *ptk {
+// The length of the temporal key is the pairwise cipher's.
+func derivePTK(akm *akm, pmk []byte, aa, spa net.HardwareAddr, anonce, snonce [nonceLen]byte, tkLen int) *ptk {
 	data := append(minMax(aa, spa), minMax(anonce[:], snonce[:])...)
 	b := akm.kdf(pmk, "Pairwise key expansion", data, kckLen+kekLen+tkLen)
 	return &ptk{

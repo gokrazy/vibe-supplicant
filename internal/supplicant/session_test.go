@@ -37,10 +37,10 @@ func (d *fakeDriver) call(name string) error {
 	return d.fail[name]
 }
 
-func (d *fakeDriver) installPairwiseKey(net.HardwareAddr, []byte) error {
+func (d *fakeDriver) installPairwiseKey(net.HardwareAddr, uint32, []byte) error {
 	return d.call("pairwise key")
 }
-func (d *fakeDriver) installGroupKey(g *groupKey) error {
+func (d *fakeDriver) installGroupKey(_ uint32, g *groupKey) error {
 	return d.call(fmt.Sprintf("group key %d", g.index))
 }
 func (d *fakeDriver) authorize(net.HardwareAddr) error { return d.call("authorize") }

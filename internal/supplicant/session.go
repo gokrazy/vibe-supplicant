@@ -15,8 +15,8 @@ import (
 
 // driver is what a session needs from nl80211.
 type driver interface {
-	installPairwiseKey(ap net.HardwareAddr, tk []byte) error
-	installGroupKey(g *groupKey) error
+	installPairwiseKey(ap net.HardwareAddr, cipher uint32, tk []byte) error
+	installGroupKey(cipher uint32, g *groupKey) error
 	authorize(ap net.HardwareAddr) error
 	authenticate(j *joining, body []byte) error
 	associate(j *joining) error
@@ -438,13 +438,17 @@ func (s *session) apply(resp *response) error {
 		return leave(reasonUnspecified, local(errors.New("refusing to install a key of all zeros")))
 	}
 	if resp.pairwiseKey != nil {
-		if err := s.drv.installPairwiseKey(s.ap, resp.pairwiseKey); err != nil {
+		if err := s.drv.installPairwiseKey(s.ap, s.hs.ciphers.pairwise, resp.pairwiseKey); err != nil {
 			return leave(reasonUnspecified, local(fmt.Errorf("installing the pairwise key: %w", err)))
 		}
 		s.logf("installed the pairwise key")
 	}
 	for _, g := range resp.groupKeys {
-		if err := s.drv.installGroupKey(g); err != nil {
+		cipher := s.hs.ciphers.group
+		if g.isIGTK() {
+			cipher = s.hs.ciphers.mgmt
+		}
+		if err := s.drv.installGroupKey(cipher, g); err != nil {
 			return leave(reasonUnspecified, local(fmt.Errorf("installing %v: %w", g, err)))
 		}
 		s.logf("installed %v", g)

@@ -457,8 +457,8 @@ func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
 		version = unix.NL80211_WPA_VERSION_3
 	}
 	ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, version)
-	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, cipherCCMP)
-	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, cipherCCMP)
+	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, j.n.ciphers.pairwise)
+	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, j.n.ciphers.group)
 	ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, j.n.akm.suite)
 	ae.Bytes(unix.NL80211_ATTR_IE, j.n.own)
 	if j.n.mfp {
@@ -534,12 +534,12 @@ func (nl *nl80211) disconnect(reason uint16) error {
 // installPairwiseKey hands the kernel the key
 // with which it encrypts and decrypts the frames between us and the AP
 // (or has the WiFi chip do it).
-func (nl *nl80211) installPairwiseKey(ap net.HardwareAddr, tk []byte) error {
+func (nl *nl80211) installPairwiseKey(ap net.HardwareAddr, cipher uint32, tk []byte) error {
 	return nl.command(unix.NL80211_CMD_NEW_KEY, func(ae *netlink.AttributeEncoder) {
 		ae.Bytes(unix.NL80211_ATTR_MAC, ap)
 		ae.Nested(unix.NL80211_ATTR_KEY, func(ae *netlink.AttributeEncoder) error {
 			ae.Uint32(unix.NL80211_KEY_TYPE, unix.NL80211_KEYTYPE_PAIRWISE)
-			ae.Uint32(unix.NL80211_KEY_CIPHER, cipherCCMP)
+			ae.Uint32(unix.NL80211_KEY_CIPHER, cipher)
 			ae.Uint8(unix.NL80211_KEY_IDX, 0)
 			ae.Bytes(unix.NL80211_KEY_DATA, tk)
 			return nil
@@ -552,11 +552,7 @@ func (nl *nl80211) installPairwiseKey(ap net.HardwareAddr, tk []byte) error {
 // data frames (GTK) or management frames (IGTK).
 // Stations only receive with them:
 // our own broadcast frames go to the AP, under the pairwise key.
-func (nl *nl80211) installGroupKey(g *groupKey) error {
-	cipher := uint32(cipherCCMP)
-	if g.isIGTK() {
-		cipher = cipherBIPCMAC
-	}
+func (nl *nl80211) installGroupKey(cipher uint32, g *groupKey) error {
 	return nl.command(unix.NL80211_CMD_NEW_KEY, func(ae *netlink.AttributeEncoder) {
 		ae.Nested(unix.NL80211_ATTR_KEY, func(ae *netlink.AttributeEncoder) error {
 			ae.Uint32(unix.NL80211_KEY_TYPE, unix.NL80211_KEYTYPE_GROUP)

@@ -152,7 +152,7 @@ func TestChooseAP(t *testing.T) {
 				},
 				avoids: map[string]time.Time{string(net.HardwareAddr{2, 0, 0, 0, 0, tt.avoid}): time.Now().Add(time.Minute)},
 			}
-			got, err := c.chooseAP(tt.bsses, 10*time.Second, capabilities{mfp: true, psk: true, sae: tt.sae, pskFirst: tt.pskFirst, noSAE: "the driver does not support it"})
+			got, err := c.chooseAP(tt.bsses, 10*time.Second, capabilities{ciphers: withBIP, psk: true, sae: tt.sae, pskFirst: tt.pskFirst, noSAE: "the driver does not support it"})
 			if !strings.Contains(log.String(), tt.wantLog) {
 				t.Errorf("log %q does not contain %q", log.String(), tt.wantLog)
 			}

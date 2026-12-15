@@ -206,9 +206,6 @@ func parseGTK(b []byte) (*groupKey, error) {
 	if len(b) < 2 {
 		return nil, errors.New("truncated GTK")
 	}
-	if len(b) != 2+tkLen {
-		return nil, fmt.Errorf("GTK of %d bytes, want %d", len(b)-2, tkLen)
-	}
 	g := &groupKey{index: b[0] & 3, key: b[2:]}
 	switch {
 	case g.index == 0:
@@ -225,8 +222,8 @@ func parseGTK(b []byte) (*groupKey, error) {
 // the key's index (little endian), the packet number of the AP's last
 // protected frame, and the key.
 func parseIGTK(b []byte) (*groupKey, error) {
-	if len(b) != 2+6+tkLen {
-		return nil, fmt.Errorf("IGTK of %d bytes, want %d", len(b)-2-6, tkLen)
+	if len(b) < 2+6 {
+		return nil, errors.New("truncated IGTK")
 	}
 	g := &groupKey{key: b[8:], rsc: [6]byte(b[2:8])}
 	// Deployed APs put junk into the index's high byte, or swap its bytes.

@@ -89,9 +89,7 @@ func TestParseRSNE(t *testing.T) {
 func TestNegotiate(t *testing.T) {
 	const (
 		tkip = 0x000fac02
-		gcmp = 0x000fac08
 		ft   = 0x000fac04
-		gmac = 0x000fac0b
 	)
 	ap := func(change func(*rsnInfo)) *rsnInfo {
 		ri := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSK.suite}}
@@ -102,11 +100,15 @@ func TestNegotiate(t *testing.T) {
 	mfp := func(capabilities byte) *negotiation {
 		return &negotiation{akm: akmPSK, mfp: true, own: unhex(t, fmt.Sprintf("301a0100000fac040100000fac040100000fac02%02x000000000fac06", capabilities))}
 	}
-	driver := capabilities{mfp: true, mfpOptional: true, psk: true}
+	driver := capabilities{ciphers: withBIP, mfpOptional: true, psk: true}
 	// A driver whose firmware joins.
-	fullMAC := capabilities{mfp: true, psk: true}
+	fullMAC := capabilities{ciphers: withBIP, psk: true}
 	noMFP := capabilities{psk: true}
-	wpa3 := capabilities{mfp: true, mfpOptional: true, psk: true, sae: saeByUs}
+	wpa3 := capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs}
+	// A driver with all the ciphers we implement, like mac80211's.
+	wifi6 := capabilities{mfpOptional: true, psk: true, ciphers: []uint32{
+		cipherCCMP, cipherGCMP, cipherGCMP256, cipherCCMP256, cipherBIPCMAC, cipherBIPGMAC, cipherBIPGMAC256, cipherBIPCMAC256,
+	}}
 	for _, tt := range []struct {
 		name    string
 		ri      *rsnInfo
@@ -117,7 +119,30 @@ func TestNegotiate(t *testing.T) {
 	}{
 		{name: "WPA2-PSK", ri: ap(func(*rsnInfo) {}), can: driver, want: plain},
 		{name: "with TKIP for WPA1 stations", ri: ap(func(ri *rsnInfo) { ri.group, ri.pairwise = tkip, []uint32{tkip, cipherCCMP} }), can: driver, wantErr: "group cipher"},
-		{name: "GCMP only", ri: ap(func(ri *rsnInfo) { ri.pairwise = []uint32{gcmp} }), can: driver, wantErr: "no CCMP"},
+		// Also with a driver that can do TKIP: we do not handle its keys.
+		{name: "with TKIP, and a driver that has it", ri: ap(func(ri *rsnInfo) { ri.group, ri.pairwise = tkip, []uint32{tkip, cipherCCMP} }), can: capabilities{ciphers: append([]uint32{tkip}, withBIP...), mfpOptional: true, psk: true}, wantErr: "group cipher 000fac02, which is not implemented"},
+		{name: "GCMP only, which the driver cannot do", ri: ap(func(ri *rsnInfo) { ri.pairwise = []uint32{cipherGCMP} }), can: driver, wantErr: "pairwise ciphers [GCMP]: none we and the driver support"},
+		{name: "GCMP only", ri: ap(func(ri *rsnInfo) { ri.pairwise = []uint32{cipherGCMP} }), can: wifi6, want: &negotiation{
+			akm:     akmPSK,
+			ciphers: cipherSuites{pairwise: cipherGCMP, group: cipherCCMP},
+			own:     unhex(t, "30140100000fac040100000fac080100000fac020000"),
+		}},
+		// Our order of preference, not the AP's.
+		{name: "all pairwise ciphers", ri: ap(func(ri *rsnInfo) { ri.pairwise = []uint32{cipherCCMP, cipherGCMP, cipherCCMP256, cipherGCMP256} }), can: wifi6, want: &negotiation{
+			akm:     akmPSK,
+			ciphers: cipherSuites{pairwise: cipherGCMP256, group: cipherCCMP},
+			own:     unhex(t, "30140100000fac040100000fac090100000fac020000"),
+		}},
+		{name: "all pairwise ciphers, a driver with CCMP only", ri: ap(func(ri *rsnInfo) { ri.pairwise = []uint32{cipherGCMP256, cipherCCMP} }), can: driver, want: plain},
+		{name: "GCMP-256 and BIP-GMAC-256", ri: ap(func(ri *rsnInfo) {
+			ri.group, ri.pairwise, ri.capabilities, ri.mgmt = cipherGCMP256, []uint32{cipherGCMP256}, 0x00c0, cipherBIPGMAC256
+		}), can: wifi6, want: &negotiation{
+			akm:     akmPSK,
+			mfp:     true,
+			ciphers: cipherSuites{pairwise: cipherGCMP256, group: cipherGCMP256, mgmt: cipherBIPGMAC256},
+			own:     unhex(t, "301a0100000fac090100000fac090100000fac02c0000000000fac0c"),
+		}},
+		{name: "a group cipher the driver cannot do", ri: ap(func(ri *rsnInfo) { ri.group = cipherGCMP256 }), can: driver, wantErr: "group cipher GCMP-256, which the driver does not support"},
 		{name: "fast transition only", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{ft} }), can: wpa3, wantErr: "authentication methods [000fac04]: none we can use"},
 
 		{name: "WPA3", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: wpa3, want: &negotiation{
@@ -143,26 +168,26 @@ func TestNegotiate(t *testing.T) {
 		}},
 		// A firmware that joins does not use optional MFP,
 		// but SAE needs it.
-		{name: "transition mode, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, psk: true, sae: saeByUs}, want: &negotiation{
+		{name: "transition mode, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{ciphers: withBIP, psk: true, sae: saeByUs}, want: &negotiation{
 			akm: akmSAE,
 			mfp: true,
 			own: unhex(t, "301a0100000fac040100000fac040100000fac0880000000000fac06"),
 		}},
 		{name: "transition mode, the driver cannot do SAE", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: driver, want: mfp(0x80)},
 		{name: "transition mode, the driver cannot do MFP", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{psk: true, sae: saeByUs}, want: plain},
-		{name: "transition mode, a password too short for PSK", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, mfpOptional: true, sae: saeByUs}, want: &negotiation{
+		{name: "transition mode, a password too short for PSK", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{ciphers: withBIP, mfpOptional: true, sae: saeByUs}, want: &negotiation{
 			akm: akmSAE,
 			mfp: true,
 			own: unhex(t, "301a0100000fac040100000fac040100000fac0880000000000fac06"),
 		}},
-		{name: "transition mode, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true}, want: mfp(0x80)},
-		{name: "WPA3 only, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: capabilities{mfp: true, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true}, want: &negotiation{
+		{name: "transition mode, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true}, want: mfp(0x80)},
+		{name: "WPA3 only, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true}, want: &negotiation{
 			akm: akmSAE,
 			mfp: true,
 			own: unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"),
 		}},
 		// brcmfmac does not send our elements: we claim no hash to element.
-		{name: "WPA3 in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{mfp: true, psk: true, sae: saeInFirmware}, want: &negotiation{
+		{name: "WPA3 in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{ciphers: withBIP, psk: true, sae: saeInFirmware}, want: &negotiation{
 			akm:     akmSAE,
 			mfp:     true,
 			offload: true,
@@ -170,25 +195,25 @@ func TestNegotiate(t *testing.T) {
 		}},
 		// The 43430b0 does not pass us a commit with hash to element.
 		// The RSNXE is the one brcmfmac gives the firmware.
-		{name: "WPA3, SAE by us for the firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{mfp: true, psk: true, sae: saeForFirmware}, want: &negotiation{
+		{name: "WPA3, SAE by us for the firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{ciphers: withBIP, psk: true, sae: saeForFirmware}, want: &negotiation{
 			akm:      akmSAE,
 			mfp:      true,
 			external: true,
 			own:      unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"+"f40100"),
 		}},
-		{name: "transition mode, SAE in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, psk: true, sae: saeInFirmware}, want: &negotiation{
+		{name: "transition mode, SAE in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{ciphers: withBIP, psk: true, sae: saeInFirmware}, want: &negotiation{
 			akm:     akmSAE,
 			mfp:     true,
 			offload: true,
 			own:     unhex(t, "301a0100000fac040100000fac040100000fac0880000000000fac06"),
 		}},
-		{name: "transition mode, SAE in firmware keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, psk: true, sae: saeInFirmware, pskFirst: true}, want: plain},
+		{name: "transition mode, SAE in firmware keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{ciphers: withBIP, psk: true, sae: saeInFirmware, pskFirst: true}, want: plain},
 		{name: "SAE without MFP", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akmSAE.suite} }), can: wpa3, wantErr: "SAE: needs management frame protection"},
-		{name: "WPA3, the driver cannot do SAE", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: capabilities{mfp: true, psk: true, noSAE: "the driver does not support it"}, wantErr: "authentication methods [SAE]: none we can use; SAE: the driver does not support it"},
-		{name: "WPA2, a password too short for PSK", ri: ap(func(*rsnInfo) {}), can: capabilities{mfp: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"}, wantErr: "PSK: needs a passphrase of 8 to 63 characters"},
+		{name: "WPA3, the driver cannot do SAE", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), can: capabilities{ciphers: withBIP, psk: true, noSAE: "the driver does not support it"}, wantErr: "authentication methods [SAE]: none we can use; SAE: the driver does not support it"},
+		{name: "WPA2, a password too short for PSK", ri: ap(func(*rsnInfo) {}), can: capabilities{ciphers: withBIP, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"}, wantErr: "PSK: needs a passphrase of 8 to 63 characters"},
 		// Config.RequireSAE: as without the PSK.
-		{name: "WPA2, we require SAE", ri: ap(func(*rsnInfo) {}), can: capabilities{mfp: true, sae: saeByUs, noPSK: "the configuration requires SAE"}, wantErr: "authentication methods [PSK]: none we can use; PSK: the configuration requires SAE"},
-		{name: "transition mode, we require SAE, which keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, mfpOptional: true, sae: saeByUs, pskFirst: true}, want: &negotiation{
+		{name: "WPA2, we require SAE", ri: ap(func(*rsnInfo) {}), can: capabilities{ciphers: withBIP, sae: saeByUs, noPSK: "the configuration requires SAE"}, wantErr: "authentication methods [PSK]: none we can use; PSK: the configuration requires SAE"},
+		{name: "transition mode, we require SAE, which keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{ciphers: withBIP, mfpOptional: true, sae: saeByUs, pskFirst: true}, want: &negotiation{
 			akm: akmSAE,
 			mfp: true,
 			own: unhex(t, "301a0100000fac040100000fac040100000fac0880000000000fac06"),
@@ -209,16 +234,17 @@ func TestNegotiate(t *testing.T) {
 		{name: "MFP required", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x00c0 }), can: driver, want: mfp(0xc0)},
 		{name: "MFP offered, the driver cannot", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: noMFP, want: plain},
 		{name: "MFP required, the driver cannot", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x00c0 }), can: noMFP, wantErr: "the driver does not support"},
-		{name: "MFP offered with BIP-GMAC-256", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x0080, gmac }), can: driver, want: plain},
-		{name: "MFP required with BIP-GMAC-256", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x00c0, gmac }), can: driver, wantErr: "want BIP-CMAC-128"},
+		{name: "MFP offered with BIP-GMAC-128", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x0080, cipherBIPGMAC }), can: driver, want: plain},
+		{name: "MFP required with BIP-GMAC-128", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x00c0, cipherBIPGMAC }), can: driver, wantErr: "requires management frame protection with BIP-GMAC-128, which the driver does not support"},
+		{name: "MFP required with a cipher we do not know", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x00c0, 0x000fac77 }), can: wifi6, wantErr: "requires management frame protection with 000fac77, which is not implemented"},
 		{name: "MFP required, but not capable", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0040 }), can: driver, wantErr: "invalid RSN capabilities"},
 
 		{name: "MFP offered, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: fullMAC, want: plain},
 		{name: "MFP required, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x00c0 }), can: fullMAC, want: mfp(0xc0)},
-		{name: "we require MFP, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{mfp: true, requireMFP: true, psk: true}, want: mfp(0xc0)},
+		{name: "we require MFP, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{ciphers: withBIP, requireMFP: true, psk: true}, want: mfp(0xc0)},
 
-		{name: "we require MFP, the AP offers it", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{mfp: true, mfpOptional: true, requireMFP: true, psk: true}, want: mfp(0xc0)},
-		{name: "we require MFP, the AP does not offer it", ri: ap(func(*rsnInfo) {}), can: capabilities{mfp: true, requireMFP: true, psk: true}, wantErr: "does not offer management frame protection"},
+		{name: "we require MFP, the AP offers it", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{ciphers: withBIP, mfpOptional: true, requireMFP: true, psk: true}, want: mfp(0xc0)},
+		{name: "we require MFP, the AP does not offer it", ri: ap(func(*rsnInfo) {}), can: capabilities{ciphers: withBIP, requireMFP: true, psk: true}, wantErr: "does not offer management frame protection"},
 		{name: "we require MFP, the driver cannot", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{requireMFP: true, psk: true}, wantErr: "the configuration requires it"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -236,7 +262,15 @@ func TestNegotiate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(negotiation{}), cmp.Comparer(func(a, b *akm) bool { return a == b })); diff != "" {
+			// Rows that say nothing of ciphers mean CCMP and BIP-CMAC-128.
+			want := *tt.want
+			if want.ciphers == (cipherSuites{}) {
+				want.ciphers = cipherSuites{pairwise: cipherCCMP, group: cipherCCMP}
+				if want.mfp {
+					want.ciphers.mgmt = cipherBIPCMAC
+				}
+			}
+			if diff := cmp.Diff(&want, got, cmp.AllowUnexported(negotiation{}, cipherSuites{}), cmp.Comparer(func(a, b *akm) bool { return a == b })); diff != "" {
 				t.Errorf("negotiate() mismatch (-want +got):\n%s", diff)
 			}
 			// What we send must parse.

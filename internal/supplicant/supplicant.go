@@ -500,6 +500,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
 		hs: &handshake{
 			akm:     ap.n.akm,
+			ciphers: ap.n.ciphers,
 			aa:      ap.bssid,
 			spa:     ifi.HardwareAddr,
 			rsne:    ap.n.own,
@@ -582,7 +583,7 @@ func (c *conn) disableTransition() {
 // and what we learned about the network.
 func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
 	can := capabilities{
-		mfp:         w.canMFP(),
+		ciphers:     w.ciphers,
 		mfpOptional: labor.mfpOptional(),
 		requireMFP:  c.cfg.RequireMFP,
 		psk:         c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,

@@ -1,6 +1,7 @@
 package supplicant
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,10 +21,6 @@ type rsnInfo struct {
 }
 
 const (
-	// Suite selectors: the OUI 00-0F-AC (IEEE 802.11) and a number.
-	cipherCCMP    = 0x000fac04
-	cipherBIPCMAC = 0x000fac06 // the default for broadcast management frames
-
 	rsnCapMFPRequired = 1 << 6 // management frame protection
 	rsnCapMFPCapable  = 1 << 7
 
@@ -128,9 +125,10 @@ func offersH2E(rsnxe []byte) bool { return len(rsnxe) > 2 && rsnxe[2]&rsnxCapH2E
 // negotiation is what we chose for an AP,
 // from what its RSN element offers and what we can do.
 type negotiation struct {
-	akm *akm
-	mfp bool // management frame protection (IEEE 802.11-2020, 12.6.3)
-	h2e bool // SAE with hash to element instead of hunting and pecking
+	akm     *akm
+	ciphers cipherSuites
+	mfp     bool // management frame protection (IEEE 802.11-2020, 12.6.3)
+	h2e     bool // SAE with hash to element instead of hunting and pecking
 	// offload: with SAE, the firmware does it and the 4-way handshake,
 	// given the password (see labor.sae).
 	offload bool
@@ -144,8 +142,17 @@ func (n *negotiation) String() string {
 	if n.h2e {
 		s += " with hash to element"
 	}
+	if c := n.ciphers; c.pairwise != cipherCCMP || c.group != cipherCCMP {
+		s += ", " + cipherName(c.pairwise)
+		if c.group != c.pairwise {
+			s += " (group: " + cipherName(c.group) + ")"
+		}
+	}
 	if n.mfp {
 		s += ", management frame protection"
+		if n.ciphers.mgmt != cipherBIPCMAC {
+			s += " (" + cipherName(n.ciphers.mgmt) + ")"
+		}
 	}
 	if n.offload {
 		s += ", in firmware"
@@ -158,9 +165,9 @@ func (n *negotiation) String() string {
 
 // capabilities is what we can do, apart from what an AP offers.
 type capabilities struct {
-	mfp         bool // the driver can do management frame protection
-	mfpOptional bool // see labor.mfpOptional
-	requireMFP  bool // Config.RequireMFP
+	ciphers     []uint32 // the driver's (see supports)
+	mfpOptional bool     // see labor.mfpOptional
+	requireMFP  bool     // Config.RequireMFP
 	// PSK and PSK-SHA256: we have the PSK, and may use it. noPSK says why not.
 	psk   bool
 	noPSK string
@@ -173,9 +180,37 @@ type capabilities struct {
 	pskFirst bool
 }
 
+// supports reports whether the driver supports a cipher that we implement.
+// Every driver does CCMP.
+func (can capabilities) supports(suite uint32) bool {
+	return suite == cipherCCMP || slices.Contains(can.ciphers, suite)
+}
+
+// chooseCiphers chooses the pairwise cipher (see ciphers),
+// and checks the group cipher.
+func chooseCiphers(ri *rsnInfo, can capabilities) (cipherSuites, error) {
+	var data []uint32
+	for _, c := range ciphers {
+		if !c.mgmt {
+			data = append(data, c.suite)
+		}
+	}
+	switch {
+	case !slices.Contains(data, ri.group):
+		return cipherSuites{}, fmt.Errorf("group cipher %s, which is not implemented (implemented: %s)", cipherName(ri.group), cipherNames(data))
+	case !can.supports(ri.group):
+		return cipherSuites{}, fmt.Errorf("group cipher %s, which the driver does not support", cipherName(ri.group))
+	}
+	i := slices.IndexFunc(data, func(c uint32) bool { return slices.Contains(ri.pairwise, c) && can.supports(c) })
+	if i < 0 {
+		return cipherSuites{}, fmt.Errorf("pairwise ciphers %s: none we and the driver support", cipherNames(ri.pairwise))
+	}
+	return cipherSuites{pairwise: data[i], group: ri.group}, nil
+}
+
 // negotiate chooses what to use with an AP,
 // or says why we cannot join it.
-// All we can do is WPA2 and WPA3 with a passphrase, and CCMP.
+// All we can do is WPA2 and WPA3 with a passphrase.
 //
 // Like iwd, we use management frame protection whenever the AP and the driver
 // can do it, not only when the AP requires it (but see labor.mfpOptional).
@@ -183,22 +218,23 @@ type capabilities struct {
 // With Config.RequireMFP, we refuse an AP with which we cannot use it,
 // like wpa_supplicant with ieee80211w=2.
 func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, error) {
-	switch {
-	case ri.group != cipherCCMP:
-		return nil, fmt.Errorf("group cipher %08x, want CCMP", ri.group)
-	case !slices.Contains(ri.pairwise, cipherCCMP):
-		return nil, fmt.Errorf("pairwise ciphers %08x: no CCMP", ri.pairwise)
+	suites, err := chooseCiphers(ri, can)
+	if err != nil {
+		return nil, err
 	}
 	required := ri.capabilities&rsnCapMFPRequired != 0
 	capable := ri.capabilities&rsnCapMFPCapable != 0
-	bip := ri.mgmt == 0 || ri.mgmt == cipherBIPCMAC
-	possible := capable && bip && can.mfp
+	mgmt := cmp.Or(ri.mgmt, cipherBIPCMAC)
+	implemented := cipherOf(mgmt).mgmt
+	possible := capable && implemented && can.supports(mgmt)
 	switch {
 	case required && !capable:
 		return nil, errors.New("requires management frame protection, but is not capable of it (invalid RSN capabilities)")
-	case required && !bip:
-		return nil, fmt.Errorf("requires management frame protection with cipher %08x, want BIP-CMAC-128", ri.mgmt)
-	case required && !can.mfp:
+	case required && !implemented:
+		return nil, fmt.Errorf("requires management frame protection with %s, which is not implemented", cipherName(mgmt))
+	case required && !possible && mgmt != cipherBIPCMAC:
+		return nil, fmt.Errorf("requires management frame protection with %s, which the driver does not support", cipherName(mgmt))
+	case required && !possible:
 		return nil, errors.New("requires management frame protection, which the driver does not support")
 	case can.requireMFP && !capable:
 		return nil, errors.New("does not offer management frame protection, which the configuration requires")
@@ -222,15 +258,16 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 	if i < 0 {
 		return nil, fmt.Errorf("authentication methods %s: none we can use%s", akmNames(ri.akms), whyNot(ri, can, possible))
 	}
-	n := &negotiation{akm: preference[i]}
+	n := &negotiation{akm: preference[i], ciphers: suites}
 	n.mfp = possible && (required || can.mfpOptional || can.requireMFP || n.akm.sae)
 	n.offload = n.akm.sae && can.sae == saeInFirmware
 	n.external = n.akm.sae && can.sae == saeForFirmware
 	n.h2e = n.akm.sae && can.sae.hashToElement() && offersH2E(apRSNXE)
-	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}
+	own := &rsnInfo{group: suites.group, pairwise: []uint32{suites.pairwise}, akms: []uint32{n.akm.suite}}
 	if n.mfp {
+		n.ciphers.mgmt = mgmt
 		own.capabilities |= rsnCapMFPCapable
-		own.mgmt = cipherBIPCMAC
+		own.mgmt = mgmt
 	}
 	// Like wpa_supplicant, we require what the AP requires.
 	if n.mfp && (required || can.requireMFP) {

@@ -6,6 +6,77 @@ import (
 	"strings"
 )
 
+// Cipher suite selectors (IEEE 802.11-2020, table 9-149):
+// the OUI 00-0F-AC and a number.
+const (
+	cipherCCMP       = 0x000fac04
+	cipherBIPCMAC    = 0x000fac06 // the default for broadcast management frames
+	cipherGCMP       = 0x000fac08
+	cipherGCMP256    = 0x000fac09
+	cipherCCMP256    = 0x000fac0a
+	cipherBIPGMAC    = 0x000fac0b
+	cipherBIPGMAC256 = 0x000fac0c
+	cipherBIPCMAC256 = 0x000fac0d
+)
+
+// cipher is what a cipher suite means for us.
+// The kernel (or the WiFi chip) does the work: we hand it the keys.
+type cipher struct {
+	suite  uint32
+	name   string
+	keyLen int  // bytes: of the TK, GTK or IGTK (table 12-8)
+	mgmt   bool // for broadcast management frames (BIP), with management frame protection
+}
+
+// ciphers are the cipher suites we implement.
+// First those for data frames,
+// in our order of preference for the pairwise cipher,
+// which is wpa_supplicant's (wpa_pick_pairwise_cipher).
+// The group cipher is the AP's choice, any of them.
+// Then those for management frames, the AP's choice as well.
+var ciphers = []cipher{
+	{suite: cipherGCMP256, name: "GCMP-256", keyLen: 32},
+	{suite: cipherCCMP256, name: "CCMP-256", keyLen: 32},
+	{suite: cipherCCMP, name: "CCMP", keyLen: 16},
+	{suite: cipherGCMP, name: "GCMP", keyLen: 16},
+	{suite: cipherBIPCMAC, name: "BIP-CMAC-128", keyLen: 16, mgmt: true},
+	{suite: cipherBIPGMAC, name: "BIP-GMAC-128", keyLen: 16, mgmt: true},
+	{suite: cipherBIPGMAC256, name: "BIP-GMAC-256", keyLen: 32, mgmt: true},
+	{suite: cipherBIPCMAC256, name: "BIP-CMAC-256", keyLen: 32, mgmt: true},
+}
+
+// cipherOf returns the row of a cipher suite,
+// or the zero value (key length 0) if we do not implement it.
+func cipherOf(suite uint32) cipher {
+	i := slices.IndexFunc(ciphers, func(c cipher) bool { return c.suite == suite })
+	if i < 0 {
+		return cipher{}
+	}
+	return ciphers[i]
+}
+
+// cipherName names a cipher suite, ours by name.
+func cipherName(suite uint32) string {
+	if c := cipherOf(suite); c.name != "" {
+		return c.name
+	}
+	return fmt.Sprintf("%08x", suite)
+}
+
+func cipherNames(suites []uint32) string {
+	names := make([]string, len(suites))
+	for i, s := range suites {
+		names[i] = cipherName(s)
+	}
+	return "[" + strings.Join(names, " ") + "]"
+}
+
+// cipherSuites are the ciphers of a connection.
+type cipherSuites struct {
+	pairwise, group uint32
+	mgmt            uint32 // 0: no management frame protection
+}
+
 // akm is an authentication and key management suite
 // (IEEE 802.11-2020, table 9-151), and what it means for us:
 // how the keys of a 4-way handshake are derived,

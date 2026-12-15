@@ -123,10 +123,10 @@ func TestDerivePTK(t *testing.T) {
 		tk:  unhex(t, "168c2d4397b22a825e93070d197b143d"),
 	}
 	opt := cmpPTK
-	if diff := cmp.Diff(want, derivePTK(akmPSK, pmk, aa, spa, anonce, snonce), opt); diff != "" {
+	if diff := cmp.Diff(want, derivePTK(akmPSK, pmk, aa, spa, anonce, snonce, 16), opt); diff != "" {
 		t.Errorf("derivePTK mismatch (-want +got):\n%s", diff)
 	}
-	if diff := cmp.Diff(want, derivePTK(akmPSK, pmk, spa, aa, snonce, anonce), opt); diff != "" {
+	if diff := cmp.Diff(want, derivePTK(akmPSK, pmk, spa, aa, snonce, anonce, 16), opt); diff != "" {
 		t.Errorf("derivePTK with the roles swapped mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -267,7 +267,7 @@ func TestRecordedKeys(t *testing.T) {
 			if diff := cmp.Diff(unhex(t, r.pmk), pmk); diff != "" {
 				t.Fatalf("PMK mismatch (-want +got):\n%s", diff)
 			}
-			p := derivePTK(r.akm, pmk, r.aa, r.spa, recorded(t, r.msg1).Nonce, recorded(t, r.msg2).Nonce)
+			p := derivePTK(r.akm, pmk, r.aa, r.spa, recorded(t, r.msg1).Nonce, recorded(t, r.msg2).Nonce, 16)
 			want := &ptk{akm: r.akm, kck: unhex(t, r.kck), kek: unhex(t, r.kek), tk: unhex(t, r.tk)}
 			if diff := cmp.Diff(want, p, cmpPTK); diff != "" {
 				t.Fatalf("PTK mismatch (-want +got):\n%s", diff)
@@ -310,11 +310,11 @@ func TestRecordedHandshake(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n, err := negotiate(ri, nil, capabilities{mfp: true, mfpOptional: true, psk: true})
+			n, err := negotiate(ri, nil, capabilities{ciphers: withBIP, mfpOptional: true, psk: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			h := &handshake{akm: n.akm, pmk: unhex(t, r.pmk), aa: r.aa, spa: r.spa, rsne: n.own, apRSNE: apRSNE, mfp: n.mfp}
+			h := &handshake{akm: n.akm, ciphers: n.ciphers, pmk: unhex(t, r.pmk), aa: r.aa, spa: r.spa, rsne: n.own, apRSNE: apRSNE, mfp: n.mfp}
 			h.snonce, h.haveSNonce = recorded(t, r.msg2).Nonce, true
 			kck := &ptk{akm: r.akm, kck: unhex(t, r.kck)}
 			check := func(name string, got []byte, wantHex string) {

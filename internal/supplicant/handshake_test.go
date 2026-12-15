@@ -26,10 +26,19 @@ type testAP struct {
 	anonce   [nonceLen]byte
 	ptk      *ptk
 	gtk      groupKey
+	tkLen    int  // of the pairwise cipher
 	renewing bool // sent a message 3/4 before
 	secure   bool // the last message 2/4 had the Secure bit
 	station  *handshake
 }
+
+// The tests use CCMP and BIP-CMAC-128 unless they say otherwise.
+const tkLen = 16
+
+var (
+	ccmp    = cipherSuites{pairwise: cipherCCMP, group: cipherCCMP, mgmt: cipherBIPCMAC}
+	withBIP = []uint32{cipherBIPCMAC}
+)
 
 // PBKDF2 takes thousands of times longer
 // than everything else a test or a fuzz iteration does.
@@ -51,9 +60,10 @@ func newTestPairWith(t testing.TB, akm *akm) (*testAP, *handshake) {
 		addr:   net.HardwareAddr{2, 0, 0, 0, 0, 0},
 		sta:    net.HardwareAddr{2, 0, 0, 0, 1, 0},
 		anonce: [nonceLen]byte{0xa},
-		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, 16), rsc: [6]byte{0x2a}},
+		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, tkLen), rsc: [6]byte{0x2a}},
+		tkLen:  tkLen,
 	}
-	return ap, &handshake{akm: akm, pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apRSNE: apRSNE}
+	return ap, &handshake{akm: akm, ciphers: ccmp, pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apRSNE: apRSNE}
 }
 
 func (ap *testAP) message(info uint16) *keyFrame {
@@ -95,7 +105,7 @@ func (ap *testAP) receiveMessage2(frame []byte) {
 	if !bytes.Equal(m.data, ownRSNE) {
 		ap.t.Fatalf("message 2/4: key data %x, want our RSN element", m.data)
 	}
-	ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
+	ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce, ap.tkLen)
 	if !ap.ptk.verifies(m) {
 		ap.t.Fatal("message 2/4: invalid MIC")
 	}
@@ -106,7 +116,7 @@ func (ap *testAP) message3() []byte { return ap.message3With(apRSNE, ap.gtkKDE()
 // message3With returns message 3/4 with the given elements as key data.
 func (ap *testAP) message3With(elems ...[]byte) []byte {
 	m := ap.message(infoPairwise | infoInstall | infoMIC | infoSecure | infoEncrypted)
-	m.KeyLength = tkLen
+	m.KeyLength = uint16(ap.tkLen)
 	m.Nonce = ap.anonce
 	copy(m.RSC[:], ap.gtk.rsc[:])
 	m.data = ap.wrap(elems...)
@@ -424,7 +434,7 @@ func TestMessage1WithoutPMK(t *testing.T) {
 	wantIgnored(t, sta, ap.message1(), "before the authentication")
 	// Nor is there a handshake that a message 3/4 could complete,
 	// with keys from what everyone knows.
-	ap.ptk = derivePTK(ap.akm, nil, ap.addr, ap.sta, ap.anonce, sta.snonce)
+	ap.ptk = derivePTK(ap.akm, nil, ap.addr, ap.sta, ap.anonce, sta.snonce, tkLen)
 	wantIgnored(t, sta, ap.message3(), "without message 1/4")
 }
 
@@ -595,6 +605,42 @@ func TestIGTK(t *testing.T) {
 	}
 }
 
+// The keys the AP hands us must fit the ciphers we agreed on.
+// (The parser takes any length.)
+func TestKeyLengths(t *testing.T) {
+	gcmp256 := cipherSuites{pairwise: cipherGCMP256, group: cipherGCMP256, mgmt: cipherBIPGMAC256}
+	long, short := bytes.Repeat([]byte{0x47}, 32), bytes.Repeat([]byte{0x47}, 16)
+	for _, tt := range []struct {
+		name      string
+		ciphers   cipherSuites
+		gtk, igtk []byte
+		wantErr   string
+	}{
+		{name: "CCMP", ciphers: ccmp, gtk: short, igtk: short},
+		{name: "GCMP-256", ciphers: gcmp256, gtk: long, igtk: long},
+		{name: "a GTK for GCMP-256 with CCMP", ciphers: ccmp, gtk: long, igtk: short, wantErr: "GTK of 32 bytes, want 16 (CCMP)"},
+		{name: "a GTK for CCMP with GCMP-256", ciphers: gcmp256, gtk: short, igtk: long, wantErr: "GTK of 16 bytes, want 32 (GCMP-256)"},
+		{name: "an IGTK for BIP-GMAC-256 with BIP-CMAC-128", ciphers: ccmp, gtk: short, igtk: long, wantErr: "IGTK of 32 bytes, want 16 (BIP-CMAC-128)"},
+		{name: "an IGTK for BIP-CMAC-128 with BIP-GMAC-256", ciphers: gcmp256, gtk: long, igtk: short, wantErr: "IGTK of 16 bytes, want 32 (BIP-GMAC-256)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newTestPair(t)
+			sta.mfp, sta.ciphers = true, tt.ciphers
+			ap.tkLen, ap.gtk.key = cipherOf(tt.ciphers.pairwise).keyLen, tt.gtk
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			m3 := ap.message3With(apRSNE, ap.gtkKDE(), igtkKDE(4, [6]byte{7}, tt.igtk))
+			if tt.wantErr != "" {
+				wantFatal(t, sta, m3, tt.wantErr)
+				return
+			}
+			resp := mustHandle(t, sta, m3)
+			if len(resp.pairwiseKey) != ap.tkLen || len(resp.groupKeys) != 2 {
+				t.Errorf("response: pairwise key of %d bytes, %d group keys, want %d and 2", len(resp.pairwiseKey), len(resp.groupKeys), ap.tkLen)
+			}
+		})
+	}
+}
+
 func TestParseIGTK(t *testing.T) {
 	key := bytes.Repeat([]byte{0x49}, tkLen)
 	pn := [6]byte{1, 2, 3, 4, 5, 6}
@@ -611,7 +657,7 @@ func TestParseIGTK(t *testing.T) {
 		{name: "index 1", kde: igtkKDE(1, pn, key), wantErr: "index 1, want 4 or 5"},
 		{name: "index 6", kde: igtkKDE(6, pn, key), wantErr: "index 6"},
 		{name: "index 6, bytes swapped", kde: igtkKDE(0x0600, pn, key), wantErr: "index 1536"},
-		{name: "a longer key", kde: igtkKDE(4, pn, bytes.Repeat([]byte{1}, 32)), wantErr: "IGTK of 32 bytes"},
+		{name: "truncated", kde: []byte{elemVendor, 4 + 7, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 2, 3, 4, 5}, wantErr: "truncated IGTK"},
 		{name: "all zeros", kde: igtkKDE(4, pn, make([]byte, tkLen)), wantErr: "IGTK of all zeros"},
 		{name: "twice", kde: append(igtkKDE(4, pn, key), igtkKDE(5, pn, key)...), wantErr: "more than one IGTK"},
 	} {
@@ -733,11 +779,11 @@ func TestIgnored(t *testing.T) {
 			return m.marshal()
 		}, "unexpected message"},
 		{"message 3/4 first", func(ap *testAP, _ *handshake) []byte {
-			ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
+			ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{}, tkLen)
 			return ap.message3()
 		}, "without message 1/4"},
 		{"group message 1/2 first", func(ap *testAP, _ *handshake) []byte {
-			ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
+			ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{}, tkLen)
 			return ap.groupMessage1()
 		}, "invalid MIC"},
 		{"message 3/4 from an AP with another PMK", func(_ *testAP, sta *handshake) []byte {
@@ -778,7 +824,7 @@ func (ap *testAP) receiveMessage2Unchecked(frame []byte) {
 	if err != nil {
 		ap.t.Fatal(err)
 	}
-	ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
+	ap.ptk = derivePTK(ap.akm, ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce, ap.tkLen)
 }
 
 func TestFatal(t *testing.T) {
@@ -834,7 +880,7 @@ func TestFatal(t *testing.T) {
 		}, "ANonce differs"},
 		{"message 3/4 with key data that does not unwrap", func(ap *testAP) []byte {
 			m := ap.message(infoPairwise | infoInstall | infoMIC | infoSecure | infoEncrypted)
-			m.KeyLength = tkLen
+			m.KeyLength = uint16(ap.tkLen)
 			m.Nonce = ap.anonce
 			m.data = make([]byte, 24)
 			return ap.ptk.sign(m)
@@ -861,7 +907,7 @@ func TestTolerated(t *testing.T) {
 	// The key index of WPA1 in the reserved bits, and the group key's length.
 	ap.gtk.index = 2
 	m := ap.message(infoMIC | infoSecure | infoEncrypted | 2<<4)
-	m.KeyLength = tkLen
+	m.KeyLength = uint16(ap.tkLen)
 	m.data = ap.wrap(ap.gtkKDE())
 	if resp := mustHandle(t, sta, ap.ptk.sign(m)); resp.groupKeys == nil {
 		t.Error("no group key from a group message 1/2 with a key index and a key length")

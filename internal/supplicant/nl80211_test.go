@@ -148,6 +148,37 @@ func TestSendEAPOLInClear(t *testing.T) {
 	}
 }
 
+// A group key goes to the kernel under the index the AP gave it
+// (the AP alternates, and says in each frame which key it used),
+// and with the AP's packet number:
+// without it, the kernel would accept the frames
+// that the AP sent before we joined, again.
+func TestInstallGroupKey(t *testing.T) {
+	g := &groupKey{index: 2, key: bytes.Repeat([]byte{0x47}, tkLen), rsc: [6]byte{1, 2, 3, 4, 5, 6}}
+	a := commandOf(t, unix.NL80211_CMD_NEW_KEY, func(nl *nl80211) error {
+		return nl.installGroupKey(cipherCCMP, g)
+	})
+	key, err := parseAttrs(a[unix.NL80211_ATTR_KEY])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, _ := key.uint32(unix.NL80211_KEY_CIPHER)
+	typ, _ := key.uint32(unix.NL80211_KEY_TYPE)
+	if cipher != cipherCCMP || typ != unix.NL80211_KEYTYPE_GROUP {
+		t.Errorf("cipher %08x, type %d, want CCMP, group", cipher, typ)
+	}
+	want := attrs{
+		unix.NL80211_KEY_IDX:  {2},
+		unix.NL80211_KEY_DATA: g.key,
+		unix.NL80211_KEY_SEQ:  g.rsc[:],
+	}
+	delete(key, unix.NL80211_KEY_CIPHER)
+	delete(key, unix.NL80211_KEY_TYPE)
+	if diff := cmp.Diff(want, key); diff != "" {
+		t.Errorf("key attributes mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // The events socket hears the events of all interfaces,
 // and the frames of all protocols on the control port.
 func TestEventFromMessage(t *testing.T) {

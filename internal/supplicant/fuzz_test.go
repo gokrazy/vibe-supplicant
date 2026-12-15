@@ -30,6 +30,7 @@ func FuzzParseKeyFrame(f *testing.F) {
 
 // Whatever the key data is, parseKeyData must not panic,
 // and a group key it returns must be usable as one.
+// (The handshake checks its length against the cipher.)
 func FuzzParseKeyData(f *testing.F) {
 	f.Add(append(bytes.Clone(apRSNE), gtkKDE(1, bytes.Repeat([]byte{0x47}, tkLen))...))
 	f.Add([]byte{elemVendor, 0, 0, 0})
@@ -39,10 +40,10 @@ func FuzzParseKeyData(f *testing.F) {
 		if err != nil || kd.gtk == nil {
 			return
 		}
-		if g := kd.gtk; g.index < 1 || g.index > 3 || len(g.key) != tkLen || isZero(g.key) {
+		if g := kd.gtk; g.index < 1 || g.index > 3 || len(g.key) == 0 || isZero(g.key) {
 			t.Errorf("parseKeyData(%x): group key %d of %d bytes", b, g.index, len(g.key))
 		}
-		if g := kd.igtk; g != nil && (!g.isIGTK() || g.index > 5 || len(g.key) != tkLen || isZero(g.key)) {
+		if g := kd.igtk; g != nil && (!g.isIGTK() || g.index > 5 || len(g.key) == 0 || isZero(g.key)) {
 			t.Errorf("parseKeyData(%x): IGTK %d of %d bytes", b, g.index, len(g.key))
 		}
 	})
