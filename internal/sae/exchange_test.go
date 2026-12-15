@@ -417,3 +417,87 @@ func TestTimedOut(t *testing.T) {
 		t.Errorf("TimedOut() after our confirm = %v, want ErrPassword", err)
 	}
 }
+
+// TestExternalForged checks that with Config.External,
+// frames that do not fit the state of the exchange are ignored
+// (IEEE 802.11-2020, 12.4.8.6.4 and 12.4.8.6.5), whatever their status:
+// one forged frame must not end the attempt,
+// least of all as a wrong password.
+func TestExternalForged(t *testing.T) {
+	garbage := make([]byte, sendConfirmLen+32)
+	for _, tt := range []struct {
+		name  string
+		after bool // the frame comes after the AP's commit (and our confirm)
+		frame func(ap *fakeAP) []byte
+	}{
+		{"RejectedConfirmFirst", false, func(ap *fakeAP) []byte { return ap.frame(txConfirm, statusChallengeFailure, nil) }},
+		{"FailedConfirmFirst", false, func(ap *fakeAP) []byte { return ap.frame(txConfirm, 1, nil) }},
+		{"ConfirmFirst", false, func(ap *fakeAP) []byte { return ap.frame(txConfirm, statusSuccess, garbage) }},
+		{"RejectedCommitAfter", true, func(ap *fakeAP) []byte { return ap.frame(txCommit, 1, nil) }},
+		{"GroupNotSupportedAfter", true, func(ap *fakeAP) []byte {
+			return ap.frame(txCommit, statusGroupNotSupported, []byte{group, 0})
+		}},
+		{"ConfirmNotVerifying", true, func(ap *fakeAP) []byte { return ap.frame(txConfirm, statusSuccess, garbage) }},
+		{"ShortConfirm", true, func(ap *fakeAP) []byte { return ap.frame(txConfirm, statusSuccess, []byte{1, 0}) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newPair(t, testPassword, false)
+			sta.external = true
+			apCommit := ap.receiveCommit(sta.Commit())
+			var confirm []byte
+			if tt.after {
+				var err error
+				if confirm, _, err = sta.Handle(apCommit); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if reply, done, err := sta.Handle(tt.frame(ap)); reply != nil || done || (err != nil && !errors.As(err, new(*Ignored))) {
+				t.Fatalf("Handle(forged frame) = %x, %v, %v; want an ignored frame", reply, done, err)
+			}
+			if !tt.after {
+				var err error
+				if confirm, _, err = sta.Handle(apCommit); err != nil {
+					t.Fatalf("the AP's commit after the forged frame: %v", err)
+				}
+			}
+			if _, done, err := sta.Handle(ap.receiveConfirm(confirm)); !done || err != nil {
+				t.Errorf("the AP's confirm after the forged frame: done %v, %v", done, err)
+			}
+		})
+	}
+
+	// The AP's own answer to a wrong password still ends the attempt.
+	ap, sta := newPair(t, "wrong", false)
+	sta.external = true
+	if _, _, err := sta.Handle(ap.receiveCommit(sta.Commit())); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sta.Handle(ap.frame(txConfirm, statusChallengeFailure, nil)); !errors.Is(err, ErrPassword) || errors.As(err, new(*Ignored)) {
+		t.Errorf("Handle(status 15 after our confirm) = %v, want ErrPassword", err)
+	}
+
+	// Unless we answered a forged commit and ignored the AP's own:
+	// then its answer, or its silence, is not about the passphrase (see TestTwoCommits).
+	for _, end := range []func(*fakeAP, *Exchange) error{
+		func(ap *fakeAP, sta *Exchange) error {
+			_, _, err := sta.Handle(ap.frame(txConfirm, statusChallengeFailure, nil))
+			return err
+		},
+		func(_ *fakeAP, sta *Exchange) error { return sta.TimedOut() },
+	} {
+		ap, sta := newPair(t, testPassword, false)
+		sta.external = true
+		for _, c := range [][]byte{forgedCommit(ap), ap.receiveCommit(sta.Commit())} {
+			if _, _, err := sta.Handle(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The AP's confirm for its own commit is ignored like a forged one.
+		if _, done, err := sta.Handle(ap.frame(txConfirm, statusSuccess, ap.confirm())); done || !errors.As(err, new(*Ignored)) {
+			t.Errorf("Handle(the AP's confirm after a forged commit) = %v, %v; want an ignored frame", done, err)
+		}
+		if err := end(ap, sta); err == nil || errors.Is(err, ErrPassword) || !strings.Contains(err.Error(), "a second, different commit") {
+			t.Errorf("after a forged commit and the AP's: %v; want an error about a second commit that is not ErrPassword", err)
+		}
+	}
+}

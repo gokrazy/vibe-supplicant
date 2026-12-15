@@ -91,6 +91,10 @@ type Config struct {
 	// H2E: both sides announced hash to element,
 	// which replaces hunting and pecking.
 	H2E bool
+
+	// External: SAE for the firmware of a FullMAC driver,
+	// where no mac80211 sorts out frames that do not fit the exchange.
+	External bool
 }
 
 func (c *Config) pwe() (*nistec.P256Point, error) {
@@ -107,8 +111,9 @@ func (c *Config) pwe() (*nistec.P256Point, error) {
 // Exchange is our side of SAE with an AP.
 type Exchange struct {
 	// config
-	ap  net.HardwareAddr
-	h2e bool
+	ap       net.HardwareAddr
+	h2e      bool
+	external bool
 
 	// state
 	side       *side
@@ -127,7 +132,7 @@ func New(c Config) (*Exchange, error) {
 }
 
 func newExchange(c Config, pwe *nistec.P256Point) *Exchange {
-	return &Exchange{ap: c.AP, h2e: c.H2E, side: newSide(pwe)}
+	return &Exchange{ap: c.AP, h2e: c.H2E, external: c.External, side: newSide(pwe)}
 }
 
 // PMK returns the pairwise master key, once Handle reported done.
@@ -311,6 +316,11 @@ func (x *Exchange) retryWithToken(body []byte) ([]byte, error) {
 func (x *Exchange) handleConfirm(st status, body []byte) error {
 	const confirmLen = sendConfirmLen + sha256.Size
 	switch {
+	case !x.committed() && x.external:
+		// The Committed state takes no confirm (12.4.8.6.4).
+		// With mac80211, the kernel has ended the authentication
+		// if the status is not success, and so it ends here.
+		return ignoref("SAE: confirm from the AP before its commit, status: %v", st)
 	case !x.committed() && st != statusSuccess:
 		return fmt.Errorf("SAE: the AP refused before its commit, status: %v", st)
 	case st == statusChallengeFailure:
@@ -320,10 +330,17 @@ func (x *Exchange) handleConfirm(st status, body []byte) error {
 	case !x.committed():
 		// mac80211 goes on waiting for a commit.
 		return ignoref("SAE: confirm from the AP before its commit")
+	case len(body) < confirmLen && x.external:
+		return ignoref("SAE: confirm from the AP has %d bytes, want at least %d", len(body), confirmLen)
 	case len(body) < confirmLen:
 		return fmt.Errorf("SAE: confirm from the AP has %d bytes, want at least %d", len(body), confirmLen)
 	}
 	if !x.side.verifies(binary.LittleEndian.Uint16(body), body[sendConfirmLen:confirmLen]) {
+		if x.external {
+			// The Confirmed state discards it (12.4.8.6.5): it may be forged.
+			// The AP's own answer is status 15 or silence, see TimedOut.
+			return ignoref("SAE: the AP's confirm does not verify")
+		}
 		return fmt.Errorf("SAE: the AP's confirm does not verify: %w", ErrPassword)
 	}
 	// Elements may follow, as wpa_supplicant accepts.
