@@ -170,6 +170,107 @@ func TestStatusMismatch(t *testing.T) {
 	}
 }
 
+// forgedCommit is a commit that takes no password:
+// the scalar 2 and the generator.
+func forgedCommit(ap *fakeAP) []byte {
+	scalar := make([]byte, feLen)
+	scalar[feLen-1] = 2
+	g := nistec.NewP256Point().SetGenerator().Bytes()[1:]
+	return ap.frame(txCommit, ap.commitStatus(), slices.Concat([]byte{group, 0}, scalar, g))
+}
+
+// TestTwoCommits checks that the password is not blamed
+// once two different commits came in the AP's name.
+// Anyone can send the first: we answer it,
+// and the AP, which sent the other, cannot confirm what we confirmed.
+func TestTwoCommits(t *testing.T) {
+	timedOut := func(_ *fakeAP, sta *Exchange) error { return sta.TimedOut() }
+	handle := func(st status, confirm bool) func(*fakeAP, *Exchange) error {
+		return func(ap *fakeAP, sta *Exchange) error {
+			var body []byte
+			if confirm {
+				body = ap.confirm()
+			}
+			_, _, err := sta.Handle(ap.frame(txConfirm, st, body))
+			return err
+		}
+	}
+	for _, tt := range []struct {
+		name        string
+		forgedFirst bool
+		end         func(*fakeAP, *Exchange) error
+	}{
+		{"ForgedFirstTimedOut", true, timedOut},
+		{"ForgedFirstConfirm", true, handle(statusSuccess, true)},
+		{"ForgedFirstRejected", true, handle(statusChallengeFailure, false)},
+		{"ForgedSecondTimedOut", false, timedOut},
+		{"ForgedSecondRejected", false, handle(statusChallengeFailure, false)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newPair(t, testPassword, false)
+			commits := [][]byte{ap.receiveCommit(sta.Commit()), forgedCommit(ap)}
+			if tt.forgedFirst {
+				slices.Reverse(commits)
+			}
+			for _, c := range commits {
+				if _, _, err := sta.Handle(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := tt.end(ap, sta)
+			if err == nil || errors.Is(err, ErrPassword) || !strings.Contains(err.Error(), "a second, different commit") {
+				t.Errorf("after two different commits: %v; want an error about a second commit that is not ErrPassword", err)
+			}
+		})
+	}
+
+	// The AP's own commit again is no second one, with whatever status.
+	ap, sta := newPair(t, "wrong", false)
+	commit := ap.receiveCommit(sta.Commit())
+	again := ap.frame(txCommit, statusChallengeFailure, slices.Concat([]byte{group, 0}, ap.side.own.bytes()))
+	for _, c := range [][]byte{commit, commit, again} {
+		if _, _, err := sta.Handle(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sta.TimedOut(); !errors.Is(err, ErrPassword) {
+		t.Errorf("TimedOut() after the AP's commit, three times = %v, want ErrPassword", err)
+	}
+}
+
+// TestSecondCommit checks that any commit after the AP's first is ignored,
+// also a request for a token, and that the exchange goes on.
+func TestSecondCommit(t *testing.T) {
+	other, _ := newPair(t, testPassword, false)
+	for _, tt := range []struct {
+		name   string
+		second []byte
+	}{
+		{"Retransmission", nil},
+		{"OtherCommit", other.frame(txCommit, statusSuccess, append([]byte{group, 0}, other.side.own.bytes()...))},
+		{"TokenRequest", other.frame(txCommit, statusTokenRequired, []byte{group, 0, 1})},
+		{"Rejection", other.frame(txCommit, 1, nil)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newPair(t, testPassword, false)
+			first := ap.receiveCommit(sta.Commit())
+			confirm, _, err := sta.Handle(first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.second == nil {
+				tt.second = first
+			}
+			if reply, done, err := sta.Handle(tt.second); reply != nil || done || err != nil {
+				t.Fatalf("Handle(a second commit) = %x, %v, %v; want nothing", reply, done, err)
+			}
+			if _, done, err := sta.Handle(ap.receiveConfirm(confirm)); !done || err != nil {
+				t.Errorf("Handle(the AP's confirm) = %v, %v; want done", done, err)
+			}
+		})
+	}
+}
+
 func TestFailures(t *testing.T) {
 	for _, tt := range []struct {
 		name     string

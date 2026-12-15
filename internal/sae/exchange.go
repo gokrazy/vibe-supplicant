@@ -104,6 +104,9 @@ type Exchange struct {
 	ap  net.HardwareAddr
 	h2e bool
 
+	// twoCommits: a commit other than the one we answered came, too (see explained).
+	twoCommits bool
+
 	// state
 	side  *side
 	token []byte // anti-clogging token, sent with our commit
@@ -186,13 +189,23 @@ func (x *Exchange) Handle(frame []byte) (reply []byte, done bool, err error) {
 		return reply, false, err
 	case tx == txConfirm:
 		err := x.handleConfirm(st, body)
-		return nil, err == nil, err
+		return nil, err == nil, x.explained(err)
 	}
 	return nil, false, ignoref("SAE: authentication frame with transaction %d", tx)
 }
 
 func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
 	switch {
+	case x.committed():
+		// hostapd retransmits its commit, and a forged one
+		// must not replace the keys: only the first counts,
+		// whatever the status, as with wpa_supplicant (sme_sae_auth).
+		// A commit other than the first, though, we note:
+		// the one we answered may not have been the AP's.
+		if !x.answered(body) {
+			x.twoCommits = true
+		}
+		return nil, nil
 	case st == statusTokenRequired:
 		return x.retryWithToken(body)
 	case st == statusGroupNotSupported:
@@ -212,6 +225,28 @@ func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
 		return nil, &Ignored{err}
 	}
 	return x.confirm(), nil
+}
+
+// answered reports whether a commit from the AP's address
+// has the scalar and the element of the one we answered,
+// as when hostapd retransmits it.
+// The status does not count: these two are the commit,
+// and whoever sends them again with another status tells us nothing new.
+func (x *Exchange) answered(body []byte) bool {
+	first := append(binary.LittleEndian.AppendUint16(nil, group), x.side.peer.bytes()...)
+	return bytes.HasPrefix(body, first)
+}
+
+// explained returns err, unless it blames the password
+// after a second, different commit came in the AP's name:
+// we answered the first, and do not know which one is the AP's,
+// or whether both are. A commit takes no password to forge,
+// so the password explains nothing then.
+func (x *Exchange) explained(err error) error {
+	if !x.twoCommits || !errors.Is(err, ErrPassword) {
+		return err
+	}
+	return fmt.Errorf("SAE: %v did not confirm what we confirmed, and a second, different commit came in its name: we answered only the first, which may not have been the AP's", x.ap)
 }
 
 func nextElement(b []byte) (id byte, body, rest []byte, err error) {
@@ -267,7 +302,7 @@ func (x *Exchange) handleConfirm(st status, body []byte) error {
 func (x *Exchange) TimedOut() error {
 	if x.committed() {
 		// hostapd does not answer a confirm that does not verify.
-		return fmt.Errorf("SAE: %v did not confirm in time: %w", x.ap, ErrPassword)
+		return x.explained(fmt.Errorf("SAE: %v did not confirm in time: %w", x.ap, ErrPassword))
 	}
 	return fmt.Errorf("SAE authentication with %v did not complete in time", x.ap)
 }
