@@ -55,7 +55,7 @@ type sessionTest struct {
 // startSession runs a session with a fake driver in a goroutine.
 // It must be called within a synctest bubble.
 func startSession(t *testing.T, ctx context.Context) *sessionTest {
-	ap, _ := newTestPair(t)
+	ap, hs := newTestPair(t)
 	st := &sessionTest{
 		t:      t,
 		ap:     ap,
@@ -65,8 +65,8 @@ func startSession(t *testing.T, ctx context.Context) *sessionTest {
 	}
 	st.s = &session{
 		drv: st.drv,
-		pmk: ap.pmk,
-		own: ap.sta,
+		ap:  ap.addr,
+		hs:  hs,
 		send: func(_ net.HardwareAddr, frame []byte) error {
 			st.sent = append(st.sent, frame)
 			return st.drv.call("send")
@@ -80,10 +80,7 @@ func startSession(t *testing.T, ctx context.Context) *sessionTest {
 func u16(v uint16) []byte { return binary.NativeEndian.AppendUint16(nil, v) }
 
 func (st *sessionTest) connected() {
-	st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{
-		unix.NL80211_ATTR_STATUS_CODE: u16(0),
-		unix.NL80211_ATTR_MAC:         st.ap.addr,
-	}}
+	st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(0)}}
 }
 
 func (st *sessionTest) frame(b []byte) { st.events <- event{frame: b, from: st.ap.addr} }
@@ -252,7 +249,7 @@ func TestSessionFatal(t *testing.T) {
 		st.connected()
 		st.frame(st.ap.message1())
 		st.ap.receiveMessage2(st.lastSent())
-		st.frame(st.ap.message3With(rsne))
+		st.frame(st.ap.message3With(ownRSNE))
 		st.wantExit("no group key")
 		st.wantCalls("send", "disconnect 1")
 	})

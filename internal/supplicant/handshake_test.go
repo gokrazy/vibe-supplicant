@@ -48,7 +48,7 @@ func newTestPair(t testing.TB) (*testAP, *handshake) {
 		anonce: [nonceLen]byte{0xa},
 		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, 16), rsc: [6]byte{0x2a}},
 	}
-	return ap, newHandshake(ap.pmk, ap.addr, ap.sta, rsne)
+	return ap, newHandshake(ap.pmk, ap.addr, ap.sta, ownRSNE)
 }
 
 func (ap *testAP) message(info uint16) *keyFrame {
@@ -85,7 +85,7 @@ func (ap *testAP) receiveMessage2(frame []byte) {
 	if m.ReplayCounter != ap.counter {
 		ap.t.Fatalf("message 2/4: replay counter %d, want %d", m.ReplayCounter, ap.counter)
 	}
-	if !bytes.Equal(m.data, rsne) {
+	if !bytes.Equal(m.data, ownRSNE) {
 		ap.t.Fatalf("message 2/4: key data %x, want our RSN element", m.data)
 	}
 	ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, m.Nonce)
@@ -336,7 +336,7 @@ func TestFatal(t *testing.T) {
 		frame func(ap *testAP) []byte
 		want  string
 	}{
-		{"message 3/4 without a group key", func(ap *testAP) []byte { return ap.message3With(rsne) }, "no group key"},
+		{"message 3/4 without a group key", func(ap *testAP) []byte { return ap.message3With(ownRSNE) }, "no group key"},
 		{"message 3/4 with a group key of another length", func(ap *testAP) []byte {
 			return ap.message3With(gtkKDE(1, make([]byte, 5)))
 		}, "no group key"},
@@ -347,7 +347,7 @@ func TestFatal(t *testing.T) {
 		}, "integrity check failed"},
 		{"group message 1/2 without a group key", func(ap *testAP) []byte {
 			mustHandle(ap.t, ap.station, ap.message3())
-			return ap.groupMessage1With(rsne)
+			return ap.groupMessage1With(ownRSNE)
 		}, "no group key"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

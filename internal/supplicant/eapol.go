@@ -103,15 +103,13 @@ type groupKey struct {
 	rsc   [6]byte // receive sequence counter: the kernel drops older frames
 }
 
-// findGroupKey finds the group key in decrypted key data,
-// which is a list of elements (ID, length, body).
-// The GTK comes in a vendor-specific element (0xdd)
+// findGroupKey finds the group key in decrypted key data, a list of elements.
+// The GTK comes in a vendor-specific element
 // that starts with 00-0F-AC 1, the key's index and a reserved byte.
 func findGroupKey(keyData []byte) (*groupKey, error) {
-	for b := keyData; len(b) >= 2 && len(b) >= 2+int(b[1]); b = b[2+int(b[1]):] {
-		body := b[2 : 2+int(b[1])]
-		if b[0] == 0xdd && len(body) == 6+tkLen && bytes.Equal(body[:4], []byte{0x00, 0x0f, 0xac, 1}) {
-			return &groupKey{index: body[4] & 3, key: body[6:]}, nil
+	for e := range elements(keyData) {
+		if e.id == elemVendor && len(e.body) == 6+tkLen && bytes.Equal(e.body[:4], []byte{0x00, 0x0f, 0xac, 1}) {
+			return &groupKey{index: e.body[4] & 3, key: e.body[6:]}, nil
 		}
 	}
 	return nil, errors.New("no group key in the key data")

@@ -298,7 +298,9 @@ wpa_supplicant_conf() {
 start_station() {
 	case "$STATION" in
 	vibesup)
-		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" >> "$LOGS/station.log" 2>&1 &
+		hidden=
+		[ "$HIDDEN" = 1 ] && hidden=-hidden
+		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" $hidden >> "$LOGS/station.log" 2>&1 &
 		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"

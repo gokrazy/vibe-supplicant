@@ -1,7 +1,9 @@
 package supplicant
 
 import (
+	"errors"
 	"io"
+	"net"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -52,7 +54,8 @@ func commandOf(t *testing.T, cmd uint8, do func(nl *nl80211) error) attrs {
 // until we authorize the connection.
 func TestConnect(t *testing.T) {
 	a := commandOf(t, unix.NL80211_CMD_CONNECT, func(nl *nl80211) error {
-		return nl.connect([]byte("test"), nil)
+		ap := &bss{ssid: []byte("test"), bssid: net.HardwareAddr{2, 0, 0, 0, 0, 1}, freqMHz: 2437}
+		return nl.connect(ap, nil)
 	})
 	if diff := cmp.Diff([]byte{}, a[unix.NL80211_ATTR_CONTROL_PORT]); diff != "" {
 		t.Errorf("NL80211_ATTR_CONTROL_PORT mismatch (-want +got):\n%s", diff)
@@ -86,6 +89,44 @@ func TestEventFromMessage(t *testing.T) {
 			}
 			if tt.want && ev.cmd != tt.cmd {
 				t.Errorf("command %d, want %d", ev.cmd, tt.cmd)
+			}
+		})
+	}
+}
+
+// The kernel marks a dump of something that changed while it dumped:
+// entries can be missing.
+func TestCompleteDump(t *testing.T) {
+	whole := []netlink.Message{{}, {}}
+	interrupted := []netlink.Message{{}, {Header: netlink.Header{Flags: netlink.DumpInterrupted}}}
+	refused := errors.New("operation not permitted")
+	for _, tt := range []struct {
+		name    string
+		replies [][]netlink.Message // of one try after the other
+		err     error
+		want    int // the try whose result counts
+	}{
+		{name: "whole", replies: [][]netlink.Message{whole}, want: 1},
+		{name: "interrupted once", replies: [][]netlink.Message{interrupted, whole}, want: 2},
+		// An inconsistent result beats none.
+		{name: "interrupted every time", replies: [][]netlink.Message{interrupted, interrupted, interrupted}, want: 3},
+		{name: "refused", replies: [][]netlink.Message{nil}, err: refused},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			try := 0
+			msgs, err := completeDump(func() ([]genetlink.Message, []netlink.Message, error) {
+				try++
+				if try > len(tt.replies) {
+					t.Fatalf("try %d, want %d at most", try, len(tt.replies))
+				}
+				// The result says which try it is from.
+				return make([]genetlink.Message, try), tt.replies[try-1], tt.err
+			})
+			if err != tt.err {
+				t.Fatalf("completeDump() = %v, want %v", err, tt.err)
+			}
+			if len(msgs) != tt.want {
+				t.Errorf("the result is from try %d, want %d", len(msgs), tt.want)
 			}
 		})
 	}

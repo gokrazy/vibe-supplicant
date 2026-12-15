@@ -2,16 +2,13 @@ package supplicant
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
+	"slices"
 
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
-)
-
-const (
-	cipherCCMP = 0x000fac04 // suite selectors: OUI 00-0F-AC (IEEE 802.11) and a number
-	akmPSK     = 0x000fac02
 )
 
 // nl80211 talks to the kernel's WiFi configuration interface
@@ -42,16 +39,36 @@ func dialNL80211(ifindex int) (*nl80211, error) {
 	// With extended acknowledgements,
 	// the kernel says what it does not like about a command, not just EINVAL.
 	nl.commands.SetOption(netlink.ExtendedAcknowledge, true)
-	for _, g := range nl.family.Groups {
-		if g.Name != "mlme" { // connected, disconnected
-			continue
-		}
-		if err := nl.events.JoinGroup(g.ID); err != nil {
-			nl.close()
-			return nil, err
-		}
+	if err := nl.joinGroup("mlme"); err != nil { // connected, disconnected
+		nl.close()
+		return nil, err
 	}
 	return nl, nil
+}
+
+func (nl *nl80211) group(name string) (uint32, error) {
+	for _, g := range nl.family.Groups {
+		if g.Name == name {
+			return g.ID, nil
+		}
+	}
+	return 0, fmt.Errorf("nl80211 multicast group %q not found", name)
+}
+
+func (nl *nl80211) joinGroup(name string) error {
+	id, err := nl.group(name)
+	if err != nil {
+		return err
+	}
+	return nl.events.JoinGroup(id)
+}
+
+func (nl *nl80211) leaveGroup(name string) error {
+	id, err := nl.group(name)
+	if err != nil {
+		return err
+	}
+	return nl.events.LeaveGroup(id)
 }
 
 // close makes forwardEvents return.
@@ -60,21 +77,70 @@ func (nl *nl80211) close() {
 	nl.commands.Close()
 }
 
+func (nl *nl80211) message(cmd uint8, encode func(ae *netlink.AttributeEncoder)) (genetlink.Message, error) {
+	ae := netlink.NewAttributeEncoder()
+	ae.Uint32(unix.NL80211_ATTR_IFINDEX, nl.ifindex)
+	if encode != nil {
+		encode(ae)
+	}
+	data, err := ae.Encode()
+	return genetlink.Message{
+		Header: genetlink.Header{Command: cmd, Version: nl.family.Version},
+		Data:   data,
+	}, err
+}
+
 // command executes cmd for our interface
 // and waits for the kernel's acknowledgement.
 func (nl *nl80211) command(cmd uint8, encode func(ae *netlink.AttributeEncoder)) error {
-	ae := netlink.NewAttributeEncoder()
-	ae.Uint32(unix.NL80211_ATTR_IFINDEX, nl.ifindex)
-	encode(ae)
-	data, err := ae.Encode()
+	msg, err := nl.message(cmd, encode)
 	if err != nil {
 		return err
 	}
-	_, err = nl.commands.Execute(genetlink.Message{
-		Header: genetlink.Header{Command: cmd, Version: nl.family.Version},
-		Data:   data,
-	}, nl.family.ID, netlink.Request|netlink.Acknowledge)
+	_, err = nl.commands.Execute(msg, nl.family.ID, netlink.Request|netlink.Acknowledge)
 	return err
+}
+
+// dump executes cmd for our interface and returns all the kernel's answers.
+func (nl *nl80211) dump(cmd uint8) ([]genetlink.Message, error) {
+	msg, err := nl.message(cmd, nil)
+	if err != nil {
+		return nil, err
+	}
+	return completeDump(func() ([]genetlink.Message, []netlink.Message, error) {
+		req, err := nl.commands.Send(msg, nl.family.ID, netlink.Request|netlink.Dump)
+		if err != nil {
+			return nil, nil, err
+		}
+		msgs, replies, err := nl.commands.Receive()
+		if err != nil {
+			return nil, nil, err
+		}
+		return msgs, replies, netlink.Validate(req, replies)
+	})
+}
+
+const maxDumpTries = 3
+
+// completeDump asks for a dump again
+// when the kernel says that what it dumped changed meanwhile
+// (NLM_F_DUMP_INTR: the result can miss or repeat entries),
+// like wpa_supplicant.
+// Scan results change whenever a beacon arrives:
+// a dump without the AP we are looking for is a failed attempt.
+func completeDump(dump func() ([]genetlink.Message, []netlink.Message, error)) ([]genetlink.Message, error) {
+	for try := 1; ; try++ {
+		msgs, replies, err := dump()
+		if err != nil {
+			return nil, err
+		}
+		interrupted := slices.ContainsFunc(replies, func(m netlink.Message) bool {
+			return m.Header.Flags&netlink.DumpInterrupted != 0
+		})
+		if !interrupted || try == maxDumpTries {
+			return msgs, nil // an inconsistent result beats none
+		}
+	}
 }
 
 // attrs holds the top-level attributes of a netlink message, by type.
@@ -156,12 +222,14 @@ func eventFromMessage(m genetlink.Message, ifindex uint32) (event, bool) {
 	return event{cmd: m.Header.Command, attrs: a}, true
 }
 
-// connect asks the kernel (or the WiFi chip's firmware) to find an AP,
-// authenticate ("open system": a formality) and associate.
+// connect asks the kernel (or the WiFi chip's firmware)
+// to authenticate ("open system": a formality) and associate with ap.
 // The result is an NL80211_CMD_CONNECT event.
-func (nl *nl80211) connect(ssid []byte, rsne []byte) error {
+func (nl *nl80211) connect(ap *bss, rsne []byte) error {
 	return nl.command(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
-		ae.Bytes(unix.NL80211_ATTR_SSID, ssid)
+		ae.Bytes(unix.NL80211_ATTR_SSID, ap.ssid)
+		ae.Bytes(unix.NL80211_ATTR_MAC, ap.bssid)
+		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, ap.freqMHz)
 		ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
 		ae.Flag(unix.NL80211_ATTR_PRIVACY, true)
 		ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, unix.NL80211_WPA_VERSION_2)

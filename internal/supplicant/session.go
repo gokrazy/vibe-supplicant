@@ -29,14 +29,12 @@ type driver interface {
 type session struct {
 	// config
 	drv  driver
-	pmk  []byte
-	own  net.HardwareAddr
+	ap   net.HardwareAddr
+	hs   *handshake
 	send func(ap net.HardwareAddr, frame []byte) error
 	logf func(string, ...any)
 
 	// state
-	ap           net.HardwareAddr // once associated
-	hs           *handshake
 	authorizedAt time.Time // zero: not yet
 	ctx          context.Context
 	events       <-chan event
@@ -90,7 +88,7 @@ func (s *session) next(deadline time.Time) (event, error) {
 			return event{}, err
 		case ev.err != nil:
 			return event{}, ev.err
-		case ev.frame != nil && s.ap != nil && !bytes.Equal(ev.from, s.ap):
+		case ev.frame != nil && !bytes.Equal(ev.from, s.ap):
 			// Not from our AP.
 		case ev.cmd == unix.NL80211_CMD_DISCONNECT:
 			return event{}, s.disconnected(ev)
@@ -175,13 +173,7 @@ func (s *session) untilAssociated(deadline time.Time) (early *event, err error) 
 		case ev.frame != nil:
 			early = &ev
 		case ev.cmd == unix.NL80211_CMD_CONNECT:
-			if err := s.associated(ev); err != nil {
-				return nil, err
-			}
-			if early != nil && !bytes.Equal(early.from, s.ap) {
-				early = nil
-			}
-			return early, nil
+			return early, s.associated(ev)
 		}
 	}
 }
@@ -194,12 +186,6 @@ func (s *session) associated(ev event) error {
 	if status, _ := ev.attrs.uint16(unix.NL80211_ATTR_STATUS_CODE); status != statusSuccess {
 		return fmt.Errorf("could not associate (no AP in range?), status: %v", statusCode(status))
 	}
-	ap := net.HardwareAddr(ev.attrs[unix.NL80211_ATTR_MAC])
-	if len(ap) != 6 {
-		return leave(reasonUnspecified, errors.New("the kernel did not say which AP it associated with"))
-	}
-	s.ap = ap
-	s.hs = newHandshake(s.pmk, ap, s.own, rsne)
 	return nil
 }
 

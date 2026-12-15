@@ -24,6 +24,7 @@ import (
 func main() {
 	ifname := flag.String("interface", "wlan0", "WiFi interface")
 	ssid := flag.String("ssid", "", "network name")
+	hidden := flag.Bool("hidden", false, "the network does not announce its name: ask for it when scanning")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
@@ -32,5 +33,6 @@ func main() {
 		Interface:  *ifname,
 		SSID:       *ssid,
 		Passphrase: os.Getenv("PASSPHRASE"),
+		Hidden:     *hidden,
 	}))
 }

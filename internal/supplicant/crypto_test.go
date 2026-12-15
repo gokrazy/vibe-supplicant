@@ -182,7 +182,7 @@ func TestRecordedKeys(t *testing.T) {
 // and hence the MIC.
 func TestRecordedHandshake(t *testing.T) {
 	r := recording
-	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, rsne)
+	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, ownRSNE)
 	h.snonce = recorded(t, r.msg2).Nonce
 	kck := &ptk{kck: unhex(t, r.kck)}
 	check := func(name string, got []byte, wantHex string) {
