@@ -160,7 +160,7 @@ scenario pmf-saquery "MFP required; a spoofed deauthentication, then the AP forg
 	HOSTAPD_EXTRA="$PMF" WPAS_REFERENCE="$PMF_REFERENCE" SAQUERY=1 CANNOT=firmware-like
 scenario transition "WPA2/WPA3 transition mode (PSK and SAE, MFP optional)" \
 	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK SAE\nieee80211w=1')" WANT_AKM=SAE
-scenario transition-disable "WPA2/WPA3 transition mode, the AP disables transition mode; the AP restarts" \
+scenario transition-disable "WPA2/WPA3 transition mode, the AP disables transition mode; AP and station restart" \
 	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK SAE\nieee80211w=1\ntransition_disable=0x01')" RESTART_AP=1 \
 	TRANSITION_DISABLE=1 WANT_AKM=SAE
 scenario wpa3 "WPA3-Personal (SAE, hunting and pecking), MFP required" \

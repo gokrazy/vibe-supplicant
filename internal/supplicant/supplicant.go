@@ -21,11 +21,13 @@ package supplicant
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"maps"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -53,6 +55,12 @@ type Config struct {
 	// RequireMFP refuses APs with which
 	// we cannot use management frame protection.
 	RequireMFP bool
+
+	// StateFile, if not empty, is where we remember (as JSON)
+	// the networks that disabled WPA3 transition mode:
+	// that we must never use WPA2 with them again (see conn.saeOnly).
+	// Without it, we remember that only until Run returns.
+	StateFile string
 
 	// EAPOLTransport is how EAPOL frames are exchanged:
 	// "nl80211", "packet" (a packet socket on the interface),
@@ -138,6 +146,14 @@ func newConn(cfg Config) (*conn, error) {
 		// SAE takes passwords of any length.
 		c.logf("passphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", err)
 	}
+	st, err := readState(cfg.StateFile)
+	if err != nil {
+		c.logf("reading %s: %v", cfg.StateFile, err)
+	}
+	if slices.Contains(st.SAEOnly, hex.EncodeToString(c.ssid)) {
+		c.saeOnly, c.saeOnlySaved = true, true
+		c.logf("the network disabled WPA3 transition mode earlier: using only SAE (to allow WPA2 again, delete %s)", cfg.StateFile)
+	}
 	return c, nil
 }
 
@@ -158,7 +174,9 @@ type conn struct {
 	// the network's operator says that all its APs do SAE.
 	// From then on, we use only SAE with this network, never PSK,
 	// whatever an AP in range announces.
-	saeOnly bool
+	// We remember it in Config.StateFile;
+	// saeOnlySaved is whether that worked (or it comes from there).
+	saeOnly, saeOnlySaved bool
 	// saeFailures counts the attempts with SAE
 	// that failed before the connection was authorized,
 	// since the last connection with SAE that lasted.
@@ -496,11 +514,25 @@ func (c *conn) join(nl *nl80211, s *session) error {
 
 // disableTransition makes us use only SAE with the network from now on.
 func (c *conn) disableTransition() {
-	if c.saeOnly {
+	name := c.cfg.StateFile
+	if !c.saeOnly {
+		c.saeOnly = true
+		if name == "" {
+			c.logf("the network disabled WPA3 transition mode: using only SAE from now on")
+		} else {
+			c.logf("the network disabled WPA3 transition mode: using only SAE from now on (to allow WPA2 again, delete %s)", name)
+		}
+	}
+	if name == "" || c.saeOnlySaved {
 		return
 	}
-	c.saeOnly = true
-	c.logf("the network disabled WPA3 transition mode: using only SAE from now on")
+	// Also if an earlier attempt failed: the AP says so with every
+	// 4-way handshake, and the file may be readable by now.
+	if err := c.rememberSAEOnly(name); err != nil {
+		c.logf("remembering that in %s: %v (using only SAE until the process exits)", name, err)
+		return
+	}
+	c.saeOnlySaved = true
 }
 
 // capabilities is what we can do with the driver, the configuration

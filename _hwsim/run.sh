@@ -50,7 +50,8 @@
 #   RESTART_AP=1    restart hostapd, expect a reconnect
 #   TRANSITION_DISABLE=1  with RESTART_AP=1, STATION=vibesup and an AP
 #                   that disables WPA3 transition mode:
-#                   expect the station to notice
+#                   expect the station to remember that in its state file,
+#                   also after a restart of its own
 #   RFKILL=1        switch the station's radio off (rfkill) for 8 s,
 #                   expect a reconnect.
 #                   Not for wpa_supplicant, which does not find
@@ -316,7 +317,7 @@ start_station() {
 		[ "$HIDDEN" = 1 ] && flags="$flags -hidden"
 		[ "${NO_PTK_REKEY:-0}" = 1 ] && flags="$flags -no-ptk-rekey"
 		[ -n "${EAPOL:-}" ] && flags="$flags -eapol=$EAPOL"
-		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" $flags >> "$LOGS/station.log" 2>&1 &
+		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
 		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"
@@ -411,8 +412,18 @@ if [ "$OK" = 1 ] && [ "${RESTART_AP:-0}" = 1 ]; then
 	ping_both 3
 	CONNECTIONS=2
 	if [ "${TRANSITION_DISABLE:-0}" = 1 ] && [ "$STATION" = vibesup ]; then
+		echo "=== restarting the station: it must remember that the network disabled WPA3 transition mode"
 		grep -q 'disabled WPA3 transition mode: using only SAE' "$LOGS/station.log" ||
-			{ echo "the station did not notice that the network disabled WPA3 transition mode"; OK=0; }
+			{ echo "the station did not notice"; OK=0; }
+		sudo cat "$LOGS/state.json" || { echo "no state file"; OK=0; }
+		sudo ip netns pids vibesup | xargs -r sudo kill
+		sleep 2
+		start_station
+		wait_authorized 60
+		ping_both 3
+		grep -q 'disabled WPA3 transition mode earlier' "$LOGS/station.log" ||
+			{ echo "the station did not remember"; OK=0; }
+		CONNECTIONS=3
 	fi
 fi
 if [ "$OK" = 1 ] && [ "${RFKILL:-0}" = 1 ]; then
