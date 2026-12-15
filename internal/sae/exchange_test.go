@@ -338,10 +338,22 @@ func TestFailures(t *testing.T) {
 		{"EmptyToken", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			return ap.frame(txCommit, statusTokenRequired, []byte{group, 0})
 		}, "empty token", true},
+		{"LongToken", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(txCommit, statusTokenRequired, append([]byte{group, 0}, make([]byte, maxTokenLen+1)...))
+		}, "more than 254", true},
 		{"ShortConfirm", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			sta.Handle(ap.receiveCommit(sta.Commit()))
 			return ap.frame(txConfirm, statusSuccess, ap.confirm()[:33])
 		}, "33 bytes, want at least 34", false},
+		{"TooManyTokenRequests", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			request := ap.frame(txCommit, statusTokenRequired, []byte{group, 0, 1})
+			for range maxTokenRequests {
+				if _, _, err := sta.Handle(request); err != nil {
+					ap.t.Fatal(err)
+				}
+			}
+			return request
+		}, "keeps asking", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ap, sta := newPair(t, tt.password, false)

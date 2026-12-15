@@ -25,6 +25,11 @@ const (
 	groupLen       = 2
 	sendConfirm    = 1 // we send one confirm
 	sendConfirmLen = 2
+
+	maxTokenRequests = 3 // requests for an anti-clogging token that we answer
+	// A token container element holds 254 bytes; hostapd's tokens are 32.
+	// A longer one could make our commit too long for the driver.
+	maxTokenLen = 254
 )
 
 // Elements with an extension ID (9.4.2.1) in commits.
@@ -104,12 +109,11 @@ type Exchange struct {
 	ap  net.HardwareAddr
 	h2e bool
 
-	// twoCommits: a commit other than the one we answered came, too (see explained).
-	twoCommits bool
-
 	// state
-	side  *side
-	token []byte // anti-clogging token, sent with our commit
+	side       *side
+	token      []byte // anti-clogging token, sent with our commit
+	tokens     int    // token requests answered
+	twoCommits bool   // a commit other than the one we answered came, too (see explained)
 }
 
 // New derives the password element and computes our commit.
@@ -259,8 +263,11 @@ func nextElement(b []byte) (id byte, body, rest []byte, err error) {
 // retryWithToken returns our commit again,
 // with the anti-clogging token that the AP sent (12.4.6).
 func (x *Exchange) retryWithToken(body []byte) ([]byte, error) {
-	if len(body) < groupLen || binary.LittleEndian.Uint16(body) != group {
+	switch {
+	case len(body) < groupLen || binary.LittleEndian.Uint16(body) != group:
 		return nil, ignoref("SAE: anti-clogging token request not for group 19")
+	case x.tokens >= maxTokenRequests:
+		return nil, errors.New("SAE: the AP keeps asking for an anti-clogging token")
 	}
 	token := body[groupLen:]
 	if x.h2e {
@@ -270,9 +277,13 @@ func (x *Exchange) retryWithToken(body []byte) ([]byte, error) {
 		}
 		token = container[1:]
 	}
-	if len(token) == 0 {
+	switch {
+	case len(token) == 0:
 		return nil, ignoref("SAE: anti-clogging token request with an empty token")
+	case len(token) > maxTokenLen:
+		return nil, ignoref("SAE: anti-clogging token request with a token of %d bytes, more than %d", len(token), maxTokenLen)
 	}
+	x.tokens++
 	x.token = bytes.Clone(token)
 	return x.Commit(), nil
 }
