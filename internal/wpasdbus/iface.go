@@ -1,7 +1,9 @@
 package wpasdbus
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/prop"
@@ -11,12 +13,23 @@ import (
 // iface is one network interface (fi.w1.wpa_supplicant1.Interface).
 type iface struct {
 	// config
-	s     *server
-	name  string
-	path  dbus.ObjectPath
-	props *prop.Properties
+	s       *server
+	name    string
+	path    dbus.ObjectPath
+	props   *prop.Properties
+	scanner *supplicant.Scanner
 
+	// The context of everything that runs for the interface.
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 	closed sync.Once
+
+	// state
+	mu       sync.Mutex
+	bsses    map[string]*bss // by BSSID
+	nextBSS  int
+	scanning bool
 }
 
 func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
@@ -24,10 +37,21 @@ func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
 	if err != nil {
 		return nil, err
 	}
-	i := &iface{s: s, name: name, path: path}
-	if err := i.export(drv); err != nil {
+	scanner, err := supplicant.NewScanner(name)
+	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	i := &iface{
+		s: s, name: name, path: path, scanner: scanner,
+		ctx: ctx, cancel: cancel,
+		bsses: make(map[string]*bss),
+	}
+	if err := i.export(drv); err != nil {
+		scanner.Close()
+		return nil, err
+	}
+	i.wg.Go(i.refreshLoop)
 	return i, nil
 }
 
@@ -47,18 +71,20 @@ func (i *iface) export(drv *supplicant.Driver) error {
 	var err error
 	i.props, err = i.s.exportProps(i.path, prop.Map{ifaceIface: {
 		"Capabilities": {Value: map[string]dbus.Variant{
-			"Pairwise":  dbus.MakeVariant(ciphers),
-			"Group":     dbus.MakeVariant(ciphers),
-			"GroupMgmt": dbus.MakeVariant(groupMgmt),
-			"KeyMgmt":   dbus.MakeVariant(keyMgmt),
-			"Protocol":  dbus.MakeVariant([]string{"rsn"}),
-			"AuthAlg":   dbus.MakeVariant([]string{"open"}),
-			"Modes":     dbus.MakeVariant([]string{"infrastructure"}),
+			"Pairwise":    dbus.MakeVariant(ciphers),
+			"Group":       dbus.MakeVariant(ciphers),
+			"GroupMgmt":   dbus.MakeVariant(groupMgmt),
+			"KeyMgmt":     dbus.MakeVariant(keyMgmt),
+			"Protocol":    dbus.MakeVariant([]string{"rsn"}),
+			"AuthAlg":     dbus.MakeVariant([]string{"open"}),
+			"Scan":        dbus.MakeVariant([]string{"active", "passive", "ssid"}),
+			"Modes":       dbus.MakeVariant([]string{"infrastructure"}),
+			"MaxScanSSID": dbus.MakeVariant(int32(maxScanSSIDs)),
 		}},
 		"State":          ro("inactive"),
 		"Scanning":       ro(false),
 		"ApScan":         rw(uint32(1)),
-		"BSSExpireAge":   rw(uint32(180)),
+		"BSSExpireAge":   {Value: uint32(180), Writable: true, Emit: prop.EmitTrue, Callback: checkExpireAge},
 		"BSSExpireCount": rw(uint32(2)),
 		"Country":        rw("00"),
 		"Ifname":         ro(i.name),
@@ -85,10 +111,33 @@ func (i *iface) export(drv *supplicant.Driver) error {
 		"ApIsolate":                   rw("0"),
 		"MACAddressRandomizationMask": ro(map[string][]byte{}),
 	}})
-	return err
+	if err != nil {
+		return err
+	}
+	// The methods last: they use the properties.
+	return i.s.exportMethods(i.methods(), i.path, ifaceIface)
+}
+
+func (i *iface) methods() map[string]any {
+	return map[string]any{
+		"Scan":     i.scan,
+		"FlushBSS": i.flushBSS,
+	}
+}
+
+func (i *iface) logf(format string, v ...any) {
+	i.s.cfg.Logf("%s: "+format, append([]any{i.name}, v...)...)
 }
 
 func (i *iface) close() {
+	i.cancel()
+	i.wg.Wait()
+	i.scanner.Close()
+	i.mu.Lock()
+	for _, b := range i.bsses {
+		i.s.export(nil, b.path, propsIface)
+	}
+	i.mu.Unlock()
 	i.s.export(nil, i.path, ifaceIface)
 	i.s.export(nil, i.path, propsIface)
 }
@@ -96,3 +145,21 @@ func (i *iface) close() {
 // closeOnce is close for RemoveInterface, and for Serve as it returns:
 // whoever comes while the interface is being closed waits until it is.
 func (i *iface) closeOnce() { i.closed.Do(i.close) }
+
+// checkExpireAge only checks: the property keeps the value (see expire).
+// godbus calls it with the properties locked,
+// and we set properties with i.mu held:
+// taking i.mu here could wait forever for somebody who waits for us.
+func checkExpireAge(c *prop.Change) *dbus.Error {
+	if v, ok := c.Value.(uint32); !ok || v < 10 {
+		return dbusErr(errInvalidArgs, "invalid BSSExpireAge")
+	}
+	return nil
+}
+
+// expire is the age after which a scan result is not listed anymore.
+func (i *iface) expire() time.Duration {
+	return time.Duration(i.props.GetMust(ifaceIface, "BSSExpireAge").(uint32)) * time.Second
+}
+
+func (i *iface) set(name string, v any) { i.s.set(i.props, ifaceIface, name, v) }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync"
 
 	"github.com/gokrazy/vibe-supplicant/internal/sae"
 	"github.com/mdlayher/genetlink"
@@ -32,6 +33,10 @@ type nl80211 struct {
 	ifindex  uint32
 	events   *genetlink.Conn
 	commands *genetlink.Conn
+	// mu is held for a request on commands until its answer is read:
+	// several goroutines use a Scanner,
+	// and one that read another one's answer would fail both.
+	mu sync.Mutex
 
 	// Why the kernel does not pass us SA Query responses (nil: it does),
 	// and the AP's SAE frames where we do SAE for the firmware.
@@ -131,8 +136,15 @@ func (nl *nl80211) command(cmd uint8, encode func(ae *netlink.AttributeEncoder))
 	if err != nil {
 		return err
 	}
-	_, err = nl.commands.Execute(msg, nl.family.ID, netlink.Request|netlink.Acknowledge)
+	_, err = nl.execute(msg, netlink.Request|netlink.Acknowledge)
 	return err
+}
+
+// execute sends msg on the commands socket and returns the kernel's answer.
+func (nl *nl80211) execute(msg genetlink.Message, flags netlink.HeaderFlags) ([]genetlink.Message, error) {
+	nl.mu.Lock()
+	defer nl.mu.Unlock()
+	return nl.commands.Execute(msg, nl.family.ID, flags)
 }
 
 // ownerCommand sends cmd from the events socket,
@@ -157,6 +169,8 @@ func (nl *nl80211) dump(cmd uint8, encode func(ae *netlink.AttributeEncoder)) ([
 		return nil, err
 	}
 	return completeDump(func() ([]genetlink.Message, []netlink.Message, error) {
+		nl.mu.Lock()
+		defer nl.mu.Unlock()
 		req, err := nl.commands.Send(msg, nl.family.ID, netlink.Request|netlink.Dump)
 		if err != nil {
 			return nil, nil, err
@@ -589,7 +603,7 @@ func (nl *nl80211) associated(ap net.HardwareAddr) (bool, error) {
 	}
 	var msgs []genetlink.Message
 	for try := 1; ; try++ {
-		msgs, err = nl.commands.Execute(msg, nl.family.ID, netlink.Request)
+		msgs, err = nl.execute(msg, netlink.Request)
 		// brcmfmac waits for the firmware's answer interruptibly,
 		// and if a signal is pending, returns ERESTARTSYS,
 		// which the kernel cannot restart inside a netlink request

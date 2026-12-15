@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,11 +19,51 @@ import (
 )
 
 // testBus returns a connection to a bus that is only its other end:
-// it grants every name, and drops what we emit.
+// it grants every name, and keeps what we emit (see testPeer).
 // gone ends the connection, as when the bus goes away.
 func testBus(t *testing.T) (conn *dbus.Conn, gone func()) {
 	t.Helper()
+	conn, p := testPeer(t)
+	return conn, func() { p.conn.Close() }
+}
+
+// peer is the other end of a testBus.
+type peer struct {
+	conn net.Conn
+
+	mu      sync.Mutex
+	signals []*dbus.Message // what we emitted
+}
+
+// emitted returns how many signals member of iface went out for path.
+// Call syncBus first.
+func (p *peer) emitted(path dbus.ObjectPath, iface, member string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, sig := range p.signals {
+		if sig.Headers[dbus.FieldPath].Value() == path &&
+			sig.Headers[dbus.FieldInterface].Value() == iface &&
+			sig.Headers[dbus.FieldMember].Value() == member {
+			n++
+		}
+	}
+	return n
+}
+
+// syncBus returns once the peer has read what conn sent before:
+// it answers in order.
+func syncBus(t *testing.T, conn *dbus.Conn) {
+	t.Helper()
+	if _, err := conn.RequestName("test.sync", 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testPeer(t *testing.T) (*dbus.Conn, *peer) {
+	t.Helper()
 	ours, theirs := net.Pipe()
+	p := &peer{conn: theirs}
 	go func() {
 		defer theirs.Close()
 		r := bufio.NewReader(theirs)
@@ -37,6 +78,12 @@ func testBus(t *testing.T) (conn *dbus.Conn, gone func()) {
 			msg, err := dbus.DecodeMessage(r)
 			if err != nil {
 				return
+			}
+			if msg.Type == dbus.TypeSignal {
+				p.mu.Lock()
+				p.signals = append(p.signals, msg)
+				p.mu.Unlock()
+				continue
 			}
 			var body []any
 			switch msg.Headers[dbus.FieldMember].Value() {
@@ -67,7 +114,7 @@ func testBus(t *testing.T) (conn *dbus.Conn, gone func()) {
 	if err := conn.Hello(); err != nil {
 		t.Fatal(err)
 	}
-	return conn, func() { theirs.Close() }
+	return conn, p
 }
 
 // busIface returns an interface on a testBus, with no WiFi device behind it:
@@ -75,9 +122,13 @@ func testBus(t *testing.T) (conn *dbus.Conn, gone func()) {
 func busIface(t *testing.T) (i *iface, gone func()) {
 	t.Helper()
 	conn, gone := testBus(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	i = &iface{
 		s:    &server{cfg: Config{Logf: t.Logf}, conn: conn},
 		name: "wlan0", path: rootPath + "/Interfaces/0",
+		ctx: ctx, cancel: cancel,
+		bsses: make(map[string]*bss),
 	}
 	if err := i.export(&supplicant.Driver{SAE: true, MFP: true}); err != nil {
 		t.Fatal(err)
@@ -129,6 +180,30 @@ func TestSetBusGone(t *testing.T) {
 	i.s.set(i.props, ifaceIface, "Scanning", true) // must not panic
 	if got := i.props.GetMust(ifaceIface, "Scanning"); got != true {
 		t.Errorf("Scanning = %v after set, want true", got)
+	}
+}
+
+// NetworkManager sets BSSExpireAge whenever it takes up an interface.
+func TestExpireAgeWhileLocked(t *testing.T) {
+	i, _ := busIface(t)
+	// As in refresh, which then sets the property BSSs.
+	i.mu.Lock()
+	done := make(chan *dbus.Error, 1)
+	go func() { done <- i.props.Set(ifaceIface, "BSSExpireAge", dbus.MakeVariant(uint32(250))) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("setting BSSExpireAge waits for i.mu with the properties locked: a deadlock with whoever sets a property with i.mu held")
+	}
+	i.mu.Unlock()
+	if got, want := i.expire(), 250*time.Second; got != want {
+		t.Errorf("expire() = %v, want %v", got, want)
+	}
+	if err := i.props.Set(ifaceIface, "BSSExpireAge", dbus.MakeVariant(uint32(5))); err == nil {
+		t.Error("BSSExpireAge = 5 accepted, want an error")
 	}
 }
 

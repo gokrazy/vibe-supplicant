@@ -45,7 +45,7 @@ func (nl *nl80211) checkStation() (ssid []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := nl.commands.Execute(msg, nl.family.ID, netlink.Request)
+	msgs, err := nl.execute(msg, netlink.Request)
 	if err != nil {
 		return nil, err
 	}

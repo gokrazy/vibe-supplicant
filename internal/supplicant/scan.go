@@ -49,6 +49,12 @@ func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, eve
 			}
 			return 0, errors.New("scan did not complete in time")
 		case <-ctx.Done():
+			// Ours would run on, and the next scan would wait for it.
+			// Another program's (busy) is not ours to end.
+			// If aborting fails, the scan still ends by itself.
+			if !busy {
+				nl.abortScan()
+			}
 			return 0, ctx.Err()
 		}
 	}
@@ -184,6 +190,7 @@ type bss struct {
 	capability uint16
 	signal     int32 // mBm (dBm × 100); math.MinInt32: unknown
 	seenAgo    time.Duration
+	ies        []byte   // all elements, as received
 	ssid       []byte   // raw bytes: SSIDs need not be UTF-8
 	rsnes      [][]byte // RSN elements (normally one), as the AP sent them
 	rsnxe      []byte   // RSN extension element (nil: none)
@@ -229,7 +236,8 @@ func parseBSS(nested []byte) (*bss, error) {
 	ms, _ := a.uint32(unix.NL80211_BSS_SEEN_MS_AGO)
 	b.seenAgo = time.Duration(ms) * time.Millisecond
 	// From the probe response if there was one, from the beacon otherwise.
-	for e := range elements(a[unix.NL80211_BSS_INFORMATION_ELEMENTS]) {
+	b.ies = a[unix.NL80211_BSS_INFORMATION_ELEMENTS]
+	for e := range elements(b.ies) {
 		switch {
 		case e.id == elemSSID && b.ssid != nil:
 			return nil, fmt.Errorf("scan result for %v with more than one SSID", b.bssid)

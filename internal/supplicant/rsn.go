@@ -26,8 +26,9 @@ const (
 
 	pmkidLen = 16
 
-	// capabilityPrivacy in an AP's Capability Information field
-	// says that the AP requires encryption.
+	// In the Capability Information field of a scan result:
+	// an ad hoc network, not an AP; and the AP requires encryption.
+	capabilityIBSS    = 1 << 1
 	capabilityPrivacy = 1 << 4
 )
 

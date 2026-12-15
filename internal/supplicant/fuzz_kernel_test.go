@@ -199,6 +199,44 @@ func FuzzAnsweredBy(f *testing.F) {
 	})
 }
 
+// A scan result is a beacon or probe response of anyone.
+// Whatever it has, looking at it as an AP of our network must not panic.
+func FuzzParseBSS(f *testing.F) {
+	ies := slices.Concat(ssidElement("test"), apRSNE)
+	f.Add(encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_BSS_BSSID, []byte{2, 0, 0, 0, 0, 0})
+		ae.Uint32(unix.NL80211_BSS_FREQUENCY, 2437)
+		ae.Uint16(unix.NL80211_BSS_CAPABILITY, capabilityPrivacy)
+		ae.Uint32(unix.NL80211_BSS_SIGNAL_MBM, uint32(0xffffffff-4200))
+		ae.Uint32(unix.NL80211_BSS_SEEN_MS_AGO, 100)
+		ae.Bytes(unix.NL80211_BSS_INFORMATION_ELEMENTS, ies)
+	}))
+	f.Add(encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_BSS_BSSID, []byte{2, 0, 0, 0, 0, 0})
+		ae.Bytes(unix.NL80211_BSS_BEACON_IES, slices.Concat(ssidElement("test"), wifi7.rsne, wifi7.rsne2, wifi7.rsnxe))
+	}))
+	f.Fuzz(func(t *testing.T, nested []byte) {
+		b, err := parseBSS(nested)
+		if err != nil {
+			return
+		}
+		if len(b.bssid) != 6 {
+			t.Fatalf("parseBSS(%x): BSSID %x", nested, []byte(b.bssid))
+		}
+		for _, can := range []capabilities{
+			{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs, rsnOverriding: true},
+			{ciphers: withBIP, mfpOptional: true, eap: true},
+			{open: true},
+		} {
+			n, err := negotiateWith(b, can)
+			if err == nil && can.open != (n.akm == akmOpen) {
+				t.Errorf("parseBSS(%x): %v for capabilities %+v", nested, n, can)
+			}
+		}
+		scanResultsFrom([]*bss{b})
+	})
+}
+
 // The frames in the kernel's notifications
 // (authentication, deauthentication and action frames,
 // which anyone in range can send) and its other attributes

@@ -13,8 +13,10 @@
 #                                        The machine's system bus is not touched.
 #
 # Every scenario starts the AP, the supplicant and NetworkManager,
-# and waits until NetworkManager offers the station's interface
-# ("disconnected": without a supplicant, it stays "unavailable").
+# waits until NetworkManager offers the station's interface
+# ("disconnected": without a supplicant, it stays "unavailable"),
+# and but for MODE=offer, checks that "nmcli dev wifi list" shows the AP:
+# the supplicant's scan results.
 #
 # NetworkManager runs in a mount namespace of its own (ip netns exec makes it),
 # in which
@@ -37,7 +39,8 @@
 #
 # The scenario is in the environment:
 #
-#   MODE=           offer        only until NetworkManager offers the interface (default)
+#   MODE=           offer        only until NetworkManager offers the interface
+#                   list         only up to the list of networks (default)
 #   SUPPLICANT=     vibesup (default), or wpa_supplicant as the reference
 #   SSID=, PASSPHRASE=  network name and passphrase
 #   HOSTAPD_EXTRA=  more lines for hostapd.conf (later lines win)
@@ -46,9 +49,9 @@ set -eu
 . "$(dirname "$0")/lock.sh"
 
 here=$(cd "$(dirname "$0")" && pwd)
-MODE=${MODE:-offer}
+MODE=${MODE:-list}
 case "$MODE" in
-offer) ;;
+offer | list) ;;
 *)
 	echo "unknown MODE=$MODE"
 	exit 1
@@ -178,7 +181,7 @@ channel=6
 ctrl_interface=$LOGS/hostapd-ctrl
 END
 case "$MODE" in
-offer)
+offer | list)
 	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' "$PASSPHRASE"
 	;;
 esac >> "$LOGS/hostapd.conf"
@@ -305,6 +308,20 @@ if ! nmcli -t -f DEVICE,STATE dev | grep -qx "$STA_DEV:disconnected"; then
 	nmcli dev show "$STA_DEV" || true
 	tail -30 "$LOGS/NetworkManager.log"
 	exit 1
+fi
+
+if [ "$MODE" != offer ]; then
+	echo "=== nmcli dev wifi list: the supplicant's scan results must have $SSID"
+	seen=0
+	for _ in $(seq 10); do
+		if nmcli -t -f SSID dev wifi list ifname "$STA_DEV" --rescan yes | grep -qx "$SSID"; then
+			seen=1
+			break
+		fi
+		sleep 1
+	done
+	nmcli dev wifi list ifname "$STA_DEV" --rescan no
+	[ "$seen" = 1 ] || { echo "NetworkManager does not list $SSID"; exit 1; }
 fi
 
 # Let the last signals arrive.

@@ -1,17 +1,23 @@
 package supplicant
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -37,7 +43,8 @@ func TestParseBSS(t *testing.T) {
 	}
 	rates := []byte{1, 2, 0x82, 0x84}
 
-	got, err := parseBSS(marshal(append(append(ssidElement("vibe"), rates...), apRSNE...)))
+	ies := slices.Concat(ssidElement("vibe"), rates, apRSNE)
+	got, err := parseBSS(marshal(ies))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +53,7 @@ func TestParseBSS(t *testing.T) {
 		freqMHz: 2437,
 		signal:  -4200,
 		seenAgo: 1500 * time.Millisecond,
+		ies:     ies,
 		ssid:    []byte("vibe"),
 		rsnes:   [][]byte{apRSNE},
 	}
@@ -65,7 +73,7 @@ func TestParseBSS(t *testing.T) {
 	// A Wi-Fi 7 AP, and vendor elements that are none of ours.
 	wmm := []byte{elemVendor, 7, 0x00, 0x50, 0xf2, 2, 1, 1, 0}
 	short := []byte{elemVendor, 3, 0x50, 0x6f, 0x9a}
-	ies := slices.Concat(ssidElement("vibe"), apRSNE, wmm, wifi7.rsne, short, wifi7.rsne2, wifi7.rsnxe)
+	ies = slices.Concat(ssidElement("vibe"), apRSNE, wmm, wifi7.rsne, short, wifi7.rsne2, wifi7.rsnxe)
 	got, err = parseBSS(marshal(ies))
 	if err != nil {
 		t.Fatal(err)
@@ -351,6 +359,239 @@ func TestScanWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What programs that list networks get: the scan results, less raw.
+func TestScanResults(t *testing.T) {
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	ies := slices.Concat(ssidElement("vibe"), apRSNE)
+	got := scanResultsFrom([]*bss{
+		{bssid: ap, freqMHz: 2437, signal: -4250, seenAgo: time.Second, capability: capabilityPrivacy, ies: ies, ssid: []byte("vibe"), rsnes: [][]byte{apRSNE}},
+		// An open network, from a driver that reports no signal.
+		{bssid: otherAP, freqMHz: 5180, signal: math.MinInt32, ssid: []byte("café")},
+		// Two RSN elements: which one counts?
+		{bssid: otherAP, signal: -3000, capability: capabilityPrivacy | capabilityIBSS, rsnes: [][]byte{apRSNE, apRSNE}},
+	})
+	want := []ScanResult{
+		{
+			BSSID: ap, SSID: []byte("vibe"), FreqMHz: 2437, Signal: -42, SeenAgo: time.Second, Capability: capabilityPrivacy, IEs: ies,
+			RSN: &RSN{AKMs: []uint32{akmPSK.suite}, Pairwise: []uint32{cipherCCMP}, Group: cipherCCMP},
+		},
+		{BSSID: otherAP, SSID: []byte("café"), FreqMHz: 5180},
+		{BSSID: otherAP, Signal: -30, Capability: capabilityPrivacy | capabilityIBSS},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scanResultsFrom() mismatch (-want +got):\n%s", diff)
+	}
+	if !got[0].Privacy() || got[1].Privacy() {
+		t.Errorf("Privacy() = %v, %v, want true, false", got[0].Privacy(), got[1].Privacy())
+	}
+	if got[0].IBSS() || !got[2].IBSS() {
+		t.Errorf("IBSS() = %v, %v, want false, true", got[0].IBSS(), got[2].IBSS())
+	}
+}
+
+// exchangeSocket is a netlink socket that answers every request,
+// and notes a request that comes before the answer to the last one was read.
+type exchangeSocket struct {
+	mu          sync.Mutex
+	answer      func(req netlink.Message) []netlink.Message
+	answers     []netlink.Message // to the last request, until read
+	unread      bool
+	interleaved bool
+}
+
+func (s *exchangeSocket) Close() error                         { return nil }
+func (s *exchangeSocket) SendMessages([]netlink.Message) error { return errors.ErrUnsupported }
+
+func (s *exchangeSocket) Send(m netlink.Message) error {
+	s.mu.Lock()
+	s.interleaved = s.interleaved || s.unread
+	s.answers, s.unread = s.answer(m), true
+	s.mu.Unlock()
+	// Time for the next request to come before this one's answer is read.
+	time.Sleep(50 * time.Microsecond)
+	return nil
+}
+
+func (s *exchangeSocket) Receive() ([]netlink.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unread = false
+	return s.answers, nil
+}
+
+func (s *exchangeSocket) ReceiveIter() iter.Seq2[netlink.Message, error] {
+	return func(yield func(netlink.Message, error) bool) {
+		msgs, _ := s.Receive()
+		for _, m := range msgs {
+			if !yield(m, nil) {
+				return
+			}
+		}
+	}
+}
+
+// Programs that list networks read the scan results from several goroutines,
+// and while a scan starts (internal/wpasdbus does):
+// each request must get its own answer.
+func TestScannerConcurrent(t *testing.T) {
+	result := func(last byte) []byte {
+		return encodeAttrs(t, func(ae *netlink.AttributeEncoder) {
+			ae.Nested(unix.NL80211_ATTR_BSS, func(ae *netlink.AttributeEncoder) error {
+				ae.Bytes(unix.NL80211_BSS_BSSID, []byte{2, 0, 0, 0, 0, last})
+				return nil
+			})
+		})
+	}
+	sock := &exchangeSocket{answer: func(req netlink.Message) []netlink.Message {
+		var greq genetlink.Message
+		if err := greq.UnmarshalBinary(req.Data); err != nil || greq.Header.Command != unix.NL80211_CMD_GET_SCAN {
+			return nil // a command: nothing to say
+		}
+		var answers []netlink.Message
+		for _, data := range [][]byte{result(1), result(2)} {
+			b, err := genetlink.Message{Data: data}.MarshalBinary()
+			if err != nil {
+				t.Error(err)
+			}
+			answers = append(answers, netlink.Message{Header: netlink.Header{Sequence: req.Header.Sequence, PID: req.Header.PID}, Data: b})
+		}
+		return answers
+	}}
+	s := &Scanner{nl: &nl80211{commands: genetlink.NewConn(netlink.NewConn(sock, 1))}}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 5 {
+				if got, err := s.Results(); err != nil || len(got) != 2 {
+					t.Errorf("Results() = %d results, %v, want 2", len(got), err)
+				}
+			}
+		})
+	}
+	// What Scan sends on the same socket.
+	wg.Go(func() {
+		for range 5 {
+			if err := s.nl.command(unix.NL80211_CMD_TRIGGER_SCAN, nil); err != nil {
+				t.Errorf("starting a scan: %v", err)
+			}
+		}
+	})
+	wg.Wait()
+	if sock.interleaved {
+		t.Error("a request was sent before the answer to the last one was read")
+	}
+}
+
+// groupSocket is the events socket of a test: it joins and leaves groups,
+// and receives nothing (the test hands the Scanner its events).
+type groupSocket struct{}
+
+func (groupSocket) Close() error                         { return nil }
+func (groupSocket) Send(netlink.Message) error           { return errors.ErrUnsupported }
+func (groupSocket) SendMessages([]netlink.Message) error { return errors.ErrUnsupported }
+func (groupSocket) Receive() ([]netlink.Message, error)  { return nil, errors.ErrUnsupported }
+func (groupSocket) ReceiveIter() iter.Seq2[netlink.Message, error] {
+	return func(func(netlink.Message, error) bool) {}
+}
+func (groupSocket) JoinGroup(uint32) error  { return nil }
+func (groupSocket) LeaveGroup(uint32) error { return nil }
+
+// Scan waits for its own scan:
+// the events of an earlier one (one whose context ended, say) do not end it.
+// When its context ends, it aborts its scan in the kernel,
+// which would otherwise keep the next one waiting,
+// but not another program's scan that it found running.
+func TestScannerScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var cmds []uint8
+		busy := false // another program scans: the kernel refuses ours
+		sock := &exchangeSocket{answer: func(req netlink.Message) []netlink.Message {
+			var greq genetlink.Message
+			if err := greq.UnmarshalBinary(req.Data); err != nil {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			cmds = append(cmds, greq.Header.Command)
+			if !busy || greq.Header.Command != unix.NL80211_CMD_TRIGGER_SCAN {
+				return nil
+			}
+			// An error message: the negated errno, and the request's header.
+			data := make([]byte, 4+16)
+			errno := -int32(unix.EBUSY)
+			binary.NativeEndian.PutUint32(data, uint32(errno))
+			return []netlink.Message{{Header: netlink.Header{Type: netlink.Error, Sequence: req.Header.Sequence, PID: req.Header.PID}, Data: data}}
+		}}
+		s := &Scanner{
+			nl: &nl80211{
+				family:   genetlink.Family{Groups: []genetlink.MulticastGroup{{Name: "scan", ID: 1}}},
+				commands: genetlink.NewConn(netlink.NewConn(sock, 1)),
+				events:   genetlink.NewConn(netlink.NewConn(groupSocket{}, 2)),
+			},
+			maxSSIDs: 4,
+			events:   make(chan event, 16),
+		}
+		lastCmd := func() uint8 {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(cmds) == 0 {
+				return 0
+			}
+			return cmds[len(cmds)-1]
+		}
+		ended := func() {
+			s.events <- event{cmd: unix.NL80211_CMD_TRIGGER_SCAN}
+			s.events <- event{cmd: unix.NL80211_CMD_NEW_SCAN_RESULTS}
+		}
+
+		ended() // what is left of an earlier scan
+		done := make(chan error, 1)
+		go func() { done <- s.Scan(t.Context(), nil, nil) }()
+		time.Sleep(time.Second) // past the socket's pauses, not to the scan's timeout
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("Scan returned (%v) on the events of an earlier scan", err)
+		default:
+		}
+		if got := lastCmd(); got != unix.NL80211_CMD_TRIGGER_SCAN {
+			t.Fatalf("last command %d, want NL80211_CMD_TRIGGER_SCAN", got)
+		}
+		ended()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { done <- s.Scan(ctx, nil, nil) }()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Scan with its context ended = %v, want context.Canceled", err)
+		}
+		if got := lastCmd(); got != unix.NL80211_CMD_ABORT_SCAN {
+			t.Errorf("last command %d, want NL80211_CMD_ABORT_SCAN", got)
+		}
+
+		mu.Lock()
+		busy = true
+		mu.Unlock()
+		ctx, cancel = context.WithCancel(t.Context())
+		go func() { done <- s.Scan(ctx, nil, nil) }()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Scan of a busy interface with its context ended = %v, want context.Canceled", err)
+		}
+		if got := lastCmd(); got != unix.NL80211_CMD_TRIGGER_SCAN {
+			t.Errorf("last command %d, want NL80211_CMD_TRIGGER_SCAN: the scan that runs is another program's", got)
+		}
+	})
 }
 
 func encodeAttrs(t testing.TB, fn func(ae *netlink.AttributeEncoder)) []byte {

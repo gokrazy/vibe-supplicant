@@ -4,9 +4,9 @@
 // with its usual configuration (wifi.backend=wpa_supplicant),
 // its UI, its profiles and its secret agents.
 //
-// It implements what NetworkManager uses to take up an interface
+// It implements what NetworkManager uses to list networks
 // (see NetworkManager's src/core/supplicant/):
-// the supplicant's object and its interfaces.
+// interfaces, scans and their results.
 // Not WPS, P2P, mesh, AP mode or the rest of wpa_supplicant's API.
 package wpasdbus
 
@@ -30,6 +30,7 @@ const (
 
 	rootIface  = "fi.w1.wpa_supplicant1"
 	ifaceIface = "fi.w1.wpa_supplicant1.Interface"
+	bssIface   = "fi.w1.wpa_supplicant1.BSS"
 	propsIface = "org.freedesktop.DBus.Properties"
 
 	errUnknownIface = "fi.w1.wpa_supplicant1.InterfaceUnknown"
