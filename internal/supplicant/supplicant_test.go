@@ -127,6 +127,10 @@ func TestNewConn(t *testing.T) {
 		{name: "the PSK", cfg: Config{SSID: "test", Passphrase: psk}, psk: true},
 		{name: "a PSK of zeros", cfg: Config{SSID: "test", Passphrase: strings.Repeat("0", 64)}, wantErr: "PSK of all zeros"},
 		{name: "the PSK, but we require SAE", cfg: Config{SSID: "test", Passphrase: psk, RequireSAE: true}, wantErr: "needs the passphrase, not the PSK"},
+		{name: "an SAE password that looks like the PSK", cfg: Config{Networks: []Network{{SSID: "test", SAEPassword: psk, RequireSAE: true}}}, sae: true},
+		{name: "the PSK, and an SAE password", cfg: Config{Networks: []Network{{SSID: "test", Passphrase: psk, SAEPassword: "pass"}}}, psk: true, sae: true},
+		{name: "an open network with an SAE password", cfg: Config{Networks: []Network{{SSID: "test", Open: true, SAEPassword: "password"}}}, wantErr: "an open network goes without a passphrase"},
+		{name: "EAP and an SAE password", cfg: Config{Networks: []Network{{SSID: "test", SAEPassword: "password", EAP: &eap.Config{Method: "tls"}}}}, wantErr: "EAP (WPA2/WPA3-Enterprise) goes without a passphrase"},
 		{name: "EAP and a passphrase", cfg: Config{SSID: "test", Passphrase: "password", EAP: &eap.Config{Method: "tls"}}, wantErr: "EAP (WPA2/WPA3-Enterprise) goes without a passphrase"},
 		{name: "EAP with a method we do not know", cfg: Config{SSID: "test", EAP: &eap.Config{Method: "md5"}}, wantErr: `EAP method "md5"`},
 		{name: "EAP whose files are not there", cfg: Config{SSID: "test", EAP: &eap.Config{Method: "tls", Identity: "alice", CAFile: "/nonexistent/ca.pem", ServerNames: []string{"radius.example"}, ClientCertFile: "/nonexistent/cert.pem", ClientKeyFile: "/nonexistent/key.pem"}}, wantErr: "/nonexistent/"},
@@ -346,6 +350,41 @@ func TestConfigString(t *testing.T) {
 				}
 			}
 			// %#v is for debugging, and shows everything: nothing we use.
+		})
+	}
+}
+
+func TestEnded(t *testing.T) {
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	lost := errors.New("disconnected by the AP")
+	for _, tt := range []struct {
+		name string
+		res  result
+		want Status
+	}{
+		{
+			name: "no AP found",
+			res:  result{cause: causeNoAP},
+			want: Status{State: StateDisconnected, Err: lost},
+		},
+		{
+			name: "a wrong passphrase",
+			res:  result{ap: ap, cause: causeCredentials},
+			want: Status{State: StateDisconnected, BSSID: ap, Err: lost, Credentials: true},
+		},
+		{
+			name: "a connection that was authorized",
+			res:  result{ap: ap, authorized: true, lasted: true},
+			want: Status{State: StateDisconnected, BSSID: ap, Err: lost},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []Status
+			c := &conn{cfg: Config{Status: func(st Status) { got = append(got, st) }}}
+			c.ended(tt.res, lost)
+			if diff := cmp.Diff([]Status{tt.want}, got, cmp.Comparer(func(a, b error) bool { return a == b })); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
+			}
 		})
 	}
 }

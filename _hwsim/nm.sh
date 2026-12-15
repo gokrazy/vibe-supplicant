@@ -17,6 +17,9 @@
 # ("disconnected": without a supplicant, it stays "unavailable"),
 # and but for MODE=offer, checks that "nmcli dev wifi list" shows the AP:
 # the supplicant's scan results.
+# The scenarios that connect then wait for "connected"
+# with an address from DHCP, ping the AP, disconnect with nmcli,
+# and check that NetworkManager and the AP agree that we left.
 #
 # NetworkManager runs in a mount namespace of its own (ip netns exec makes it),
 # in which
@@ -41,7 +44,32 @@
 #
 #   MODE=           offer        only until NetworkManager offers the interface
 #                   list         only up to the list of networks (default)
+#                   wpa2         WPA2-Personal, nmcli dev wifi connect
+#                   wpa2-wrong   the same with a wrong passphrase:
+#                                no connection, and the supplicant
+#                                must have sent the PskMismatch signal,
+#                                for which NetworkManager asks for the passphrase
+#                   sae          WPA3-Personal
+#                   open         no encryption
+#                   pmf          WPA2-Personal, management frame protection
+#                                required in the profile (wifi-sec.pmf required)
+#                                and at the AP.
+#                                Once connected, somebody sends
+#                                an unprotected deauthentication:
+#                                the station must ask the AP (SA query),
+#                                get its answer and stay.
+#                                The D-Bus front end's scanner has
+#                                nl80211 sockets of its own open meanwhile.
+#                   pmf-unprotected  the same profile,
+#                                an AP without management frame protection:
+#                                no connection, and the supplicant's log
+#                                must say that it skipped the AP for that
 #   SUPPLICANT=     vibesup (default), or wpa_supplicant as the reference
+#   SWAP=1          with MODE=wpa2: what a laptop's owner does to try vibesup.
+#                   Connect with wpa_supplicant behind NetworkManager,
+#                   start vibesup -dbus, which waits for the bus name,
+#                   then stop wpa_supplicant:
+#                   NetworkManager must reconnect through vibesup by itself
 #   SSID=, PASSPHRASE=  network name and passphrase
 #   HOSTAPD_EXTRA=  more lines for hostapd.conf (later lines win)
 #   NIXPKGS=        see run.sh
@@ -52,18 +80,26 @@ here=$(cd "$(dirname "$0")" && pwd)
 MODE=${MODE:-list}
 case "$MODE" in
 offer | list) ;;
+wpa2 | wpa2-wrong | sae | open | pmf | pmf-unprotected) ;;
 *)
 	echo "unknown MODE=$MODE"
 	exit 1
 	;;
 esac
 SUPPLICANT=${SUPPLICANT:-vibesup}
+SWAP=${SWAP:-0}
+if [ "$SWAP" = 1 ] && { [ "$MODE" != wpa2 ] || [ "$SUPPLICANT" != vibesup ]; }; then
+	echo "SWAP=1 needs MODE=wpa2 and SUPPLICANT=vibesup"
+	exit 1
+fi
 # Test the code in this checkout, not whatever binary is installed.
 (cd "$here/.." && go install ./cmd/vibesup)
 GOBIN=$(go env GOBIN)
 GOBIN=${GOBIN:-$(go env GOPATH)/bin}
 SSID=${SSID:-vibe-hwsim}
 PASSPHRASE=${PASSPHRASE:-correct-horse-battery}
+TRY_PASSPHRASE=$PASSPHRASE
+[ "$MODE" = wpa2-wrong ] && TRY_PASSPHRASE=wrong-horse-battery
 LOGS=$(mktemp -d)
 TRACE=$LOGS/supplicant.dbus.txt
 NMSTATE=$LOGS/nm-state
@@ -78,7 +114,7 @@ DBUS=$(nixpkg dbus)/bin
 NM=$(nixpkg networkmanager)/bin
 WPA_SUPPLICANT=$(nixpkg wpa_supplicant)/bin/wpa_supplicant
 
-mkdir "$NMSTATE" "$NMSTATE/var-lib" "$NMSTATE/system-connections" "$LOGS/nm" "$LOGS/nm/conf.d" "$LOGS/nm/system-conf.d"
+mkdir "$NMSTATE" "$NMSTATE/var-lib" "$NMSTATE/system-connections" "$LOGS/nm" "$LOGS/nm/conf.d" "$LOGS/nm/system-conf.d" "$LOGS/vibesup-state"
 
 ap_ns() { sudo ip netns exec nm-ap "$@"; }
 sta_ns() { sudo ip netns exec nm-sta "$@"; }
@@ -184,6 +220,19 @@ case "$MODE" in
 offer | list)
 	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' "$PASSPHRASE"
 	;;
+wpa2 | wpa2-wrong)
+	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' "$PASSPHRASE"
+	;;
+pmf)
+	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK WPA-PSK-SHA256\nrsn_pairwise=CCMP\nieee80211w=2\nwpa_passphrase=%s\n' "$PASSPHRASE"
+	;;
+pmf-unprotected)
+	# PSK-SHA256 too: only management frame protection is missing.
+	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK WPA-PSK-SHA256\nrsn_pairwise=CCMP\nieee80211w=0\nwpa_passphrase=%s\n' "$PASSPHRASE"
+	;;
+sae)
+	printf 'wpa=2\nwpa_key_mgmt=SAE\nrsn_pairwise=CCMP\nieee80211w=2\nsae_pwe=2\nwpa_passphrase=%s\n' "$PASSPHRASE"
+	;;
 esac >> "$LOGS/hostapd.conf"
 printf '%s\n' "${HOSTAPD_EXTRA:-}" >> "$LOGS/hostapd.conf"
 
@@ -209,13 +258,14 @@ ap_ns "$DNSMASQ" --keep-in-foreground --conf-file=/dev/null --user=root --port=0
 # --- The supplicant
 
 start_vibesup() { # <log file>
-	sta_ns env DBUS_SYSTEM_BUS_ADDRESS="$BUS_ADDRESS" "$GOBIN/vibesup" -dbus > "$1" 2>&1 &
+	sta_ns env DBUS_SYSTEM_BUS_ADDRESS="$BUS_ADDRESS" "$GOBIN/vibesup" -dbus -dbus-state-dir="$LOGS/vibesup-state" > "$1" 2>&1 &
 }
 start_wpa_supplicant() {
 	# -u: the D-Bus API, and no interfaces of its own.
 	sta_ns env DBUS_SYSTEM_BUS_ADDRESS="$BUS_ADDRESS" "$WPA_SUPPLICANT" -u -dd -t > "$LOGS/supplicant.log" 2>&1 &
 }
 first=$SUPPLICANT
+[ "$SWAP" = 1 ] && first=wpa_supplicant
 case "$first" in
 vibesup) start_vibesup "$LOGS/supplicant.log" ;;
 wpa_supplicant) start_wpa_supplicant ;;
@@ -287,6 +337,13 @@ END
 sta_ns sh "$LOGS/nm/nm-ns.sh" > "$LOGS/NetworkManager.log" 2>&1 &
 NM_PID=$!
 
+current_auth_mode() {
+	path=$(on_bus "$DBUS/dbus-send" --system --print-reply --dest=fi.w1.wpa_supplicant1 /fi/w1/wpa_supplicant1 \
+		fi.w1.wpa_supplicant1.GetInterface "string:$STA_DEV" | sed -n 's/.*object path "\(.*\)"/\1/p')
+	on_bus "$DBUS/dbus-send" --system --print-reply --dest=fi.w1.wpa_supplicant1 "$path" \
+		org.freedesktop.DBus.Properties.Get string:fi.w1.wpa_supplicant1.Interface string:CurrentAuthMode |
+		sed -n 's/.*string "\(.*\)"/\1/p'
+}
 dev_state() { nmcli -g GENERAL.STATE dev show "$STA_DEV"; }
 wait_state() { # <seconds> <state, e.g. "30 (disconnected)">
 	for _ in $(seq $(($1 * 5))); do
@@ -324,11 +381,135 @@ if [ "$MODE" != offer ]; then
 	[ "$seen" = 1 ] || { echo "NetworkManager does not list $SSID"; exit 1; }
 fi
 
+CONNECT=0
+case "$MODE" in
+open)
+	echo "=== connecting"
+	nmcli -w 60 dev wifi connect "$SSID" ifname "$STA_DEV" || CONNECT=$?
+	;;
+wpa2 | wpa2-wrong | sae)
+	echo "=== connecting"
+	nmcli -w 60 dev wifi connect "$SSID" password "$TRY_PASSPHRASE" ifname "$STA_DEV" || CONNECT=$?
+	;;
+pmf | pmf-unprotected)
+	echo "=== connecting"
+	# autoconnect no: one activation, that of nmcli con up.
+	nmcli con add type wifi con-name "$SSID" ifname "$STA_DEV" ssid "$SSID" \
+		connection.autoconnect no \
+		wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$TRY_PASSPHRASE" wifi-sec.pmf required
+	nmcli -w 60 con up "$SSID" ifname "$STA_DEV" || CONNECT=$?
+	;;
+esac
+[ "$MODE" = offer ] || [ "$MODE" = list ] || nmcli -f GENERAL.STATE,GENERAL.REASON,GENERAL.CONNECTION,IP4.ADDRESS dev show "$STA_DEV" || true
+
+# Every ping must be answered:
+# ping exits with 0 as long as one is.
+ping_ap() {
+	sta_ns ping -c 3 -W 2 10.77.0.1 > "$LOGS/ping.txt" 2>&1 || true
+	cat "$LOGS/ping.txt"
+	grep -q '^3 packets transmitted, 3 received' "$LOGS/ping.txt"
+}
+unprotected_deauth() {
+	echo "=== an unprotected deauthentication (as anyone could send)"
+	sta=$(ap_ns "$IW" dev "$AP_DEV" station dump | awk '/^Station/ { print $2 }')
+	ap=$(ap_ns cat "/sys/class/net/$AP_DEV/address")
+	# A radiotap header and the frame (IEEE 802.11-2020, 9.3.3.12),
+	# on a monitor interface of the AP's radio.
+	ap_ns "$IW" phy "$AP_PHY" interface add spoof0 type monitor
+	ap_ns ip link set spoof0 up
+	ap_ns "$(nixpkg python3)/bin/python3" -I -c '
+import socket, sys
+mac = lambda s: bytes.fromhex(s.replace(":", ""))
+dst, src = mac(sys.argv[1]), mac(sys.argv[2])
+radiotap = bytes([0, 0, 8, 0, 0, 0, 0, 0])
+reason = (7).to_bytes(2, "little") # class 3 frame from a station the AP does not know
+deauth = bytes([0xc0, 0, 0, 0]) + dst + src + src + bytes(2) + reason
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(("spoof0", 0))
+s.send(radiotap + deauth)
+' "$sta" "$ap"
+	sleep 2
+	grep -q 'Received SA Query Request' "$LOGS/hostapd.log" || fail "the station did not send an SA query"
+	if [ "$SUPPLICANT" = vibesup ]; then
+		grep -q 'the AP answered our SA query' "$LOGS/supplicant.log" || fail "the station did not get the AP's SA query response"
+	fi
+	[ "$(grep -c AP-STA-CONNECTED "$LOGS/hostapd.log")" = 1 ] || fail "the station reconnected after an unprotected deauthentication"
+	[ "$(dev_state)" = "100 (connected)" ] || fail "NetworkManager does not report connected after the deauthentication: $(dev_state)"
+	ping_ap || fail "pings were lost after the deauthentication"
+}
+swap() {
+	echo "=== starting vibesup, then stopping wpa_supplicant"
+	start_vibesup "$LOGS/vibesup.log"
+	swap_pid=$!
+	sleep 1
+	sudo kill -0 "$swap_pid" || { echo "vibesup exited:"; cat "$LOGS/vibesup.log"; exit 1; }
+	# wpa_supplicant itself: $SUPPLICANT_PID is sudo's.
+	for pid in $(sudo ip netns pids nm-sta); do
+		[ "$(cat "/proc/$pid/comm")" = wpa_supplicant ] && sudo kill "$pid"
+	done
+	for _ in $(seq 50); do
+		grep -q 'serving fi.w1.wpa_supplicant1' "$LOGS/vibesup.log" && break
+		sleep 0.1
+	done
+	grep -q 'serving fi.w1.wpa_supplicant1' "$LOGS/vibesup.log" || { echo "vibesup did not get the name:"; cat "$LOGS/vibesup.log"; exit 1; }
+	echo "=== waiting for NetworkManager to reconnect through vibesup"
+	wait_state 60 "100 (connected)" || fail "NetworkManager did not reconnect: $(dev_state)"
+	nmcli -f GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS dev show "$STA_DEV" || true
+	grep -q 'connection authorized' "$LOGS/vibesup.log" || fail "vibesup did not connect"
+	if [ "$OK" = 1 ]; then
+		echo "=== pinging the AP through vibesup"
+		ping_ap || fail "pings were lost"
+	fi
+}
+
+case "$MODE" in
+offer | list) ;;
+wpa2-wrong | pmf-unprotected)
+	[ "$CONNECT" != 0 ] || fail "nmcli connected"
+	sleep 2
+	[ "$(dev_state)" != "100 (connected)" ] || fail "NetworkManager reports connected"
+	if [ "$MODE" = wpa2-wrong ]; then
+		grep -q 'member=PskMismatch' "$TRACE" || fail "no PskMismatch signal from the supplicant"
+	else
+		# vibesup's reason to skip the AP, and wpa_supplicant's.
+		grep -qE 'does not offer management frame protection, which the configuration requires|skip RSN IE - no mgmt frame protection' "$LOGS/supplicant.log" ||
+			fail "the supplicant's log does not say that it skipped the AP for want of management frame protection"
+	fi
+	! grep -q AP-STA-CONNECTED "$LOGS/hostapd.log" || fail "hostapd let the station in"
+	;;
+*)
+	[ "$CONNECT" = 0 ] || fail "nmcli could not connect (exit status $CONNECT)"
+	wait_state 30 "100 (connected)" || fail "NetworkManager does not report connected"
+	# What the connection negotiated, in wpa_supplicant's words.
+	case "$MODE" in
+	open) want=NONE ;;
+	sae) want=SAE ;;
+	pmf) want=WPA2-PSK-SHA256 ;;
+	# The profiles do not restrict wifi-sec.proto: WPA and RSN.
+	*) want=WPA2-PSK+WPA-PSK ;;
+	esac
+	mode=$(current_auth_mode)
+	[ "$mode" = "$want" ] || fail "CurrentAuthMode is \"$mode\", want \"$want\""
+	if [ "$OK" = 1 ]; then
+		echo "=== pinging the AP"
+		ping_ap || fail "pings were lost"
+	fi
+	[ "$MODE" = pmf ] && [ "$OK" = 1 ] && unprotected_deauth
+	[ "$SWAP" = 1 ] && [ "$OK" = 1 ] && swap
+	echo "=== disconnecting"
+	nmcli dev disconnect "$STA_DEV" || fail "nmcli dev disconnect failed"
+	wait_state 10 "30 (disconnected)" || fail "NetworkManager does not report disconnected: $(dev_state)"
+	! ap_ns "$IW" dev "$AP_DEV" station dump | grep -q Station || fail "the AP still has the station"
+	;;
+esac
 # Let the last signals arrive.
 sleep 1
 
 echo "=== D-Bus method calls to the supplicant"
 grep '^method call' "$TRACE" | grep -v 'destination=org.freedesktop.DBus ' | sed -n 's/.*interface=\([^;]*\); member=\(.*\)/\1.\2/p' | uniq -c || true
+echo "=== the supplicant's State, in order"
+awk '/string "State"/ { getline; if (match($0, /string "[^"]*"/)) print substr($0, RSTART + 8, RLENGTH - 9) }' "$TRACE" | uniq | tr '\n' ' '
+echo
 echo "=== supplicant log"
 tail -40 "$LOGS"/supplicant.log
 echo "=== hostapd log (excerpt)"

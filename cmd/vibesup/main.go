@@ -46,6 +46,7 @@ func main() {
 	roamThreshold := flag.Int("roam-threshold", 0, "look for a better AP when the signal is below this many dBm (default: -70; for testing)")
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
 	onDBus := flag.Bool("dbus", false, "serve wpa_supplicant's D-Bus API (fi.w1.wpa_supplicant1) on the system bus, for NetworkManager, instead of joining a network")
+	stateDir := flag.String("dbus-state-dir", "/var/lib/vibe-supplicant", "with -dbus: where the state files go, one per interface")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
@@ -60,6 +61,8 @@ func main() {
 		}
 		defer conn.Close()
 		err = wpasdbus.Serve(ctx, conn, wpasdbus.Config{
+			StateDir:      *stateDir,
+			RoamThreshold: *roamThreshold,
 			// Wait for wpa_supplicant to stop, if it runs.
 			Queue: true,
 		})
@@ -113,7 +116,7 @@ func main() {
 }
 
 // dbusFlags are the flags that -dbus uses.
-var dbusFlags = []string{"dbus"}
+var dbusFlags = []string{"dbus", "dbus-state-dir", "roam-threshold"}
 
 // ignoredWithDBus returns the flags set in fs that -dbus does not use,
 // and PASSPHRASE if passphrase is set.

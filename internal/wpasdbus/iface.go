@@ -18,6 +18,8 @@ type iface struct {
 	path    dbus.ObjectPath
 	props   *prop.Properties
 	scanner *supplicant.Scanner
+	// run is supplicant.Run, or what a test puts in its place.
+	run func(context.Context, supplicant.Config) error
 
 	// The context of everything that runs for the interface.
 	ctx    context.Context
@@ -25,11 +27,23 @@ type iface struct {
 	wg     sync.WaitGroup
 	closed sync.Once
 
+	// one is held while the supplicant is started or stopped:
+	// only one runs for the interface (see join and stopLocked).
+	one sync.Mutex
+
 	// state
 	mu       sync.Mutex
 	bsses    map[string]*bss // by BSSID
 	nextBSS  int
 	scanning bool
+	networks map[dbus.ObjectPath]*network
+	nextNet  int
+	// The selected network, and the supplicant that joins it (see start).
+	current    *network
+	stop       context.CancelFunc
+	running    chan struct{} // closed when the supplicant has returned
+	state      string
+	lastStatus supplicant.Status
 }
 
 func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
@@ -45,7 +59,10 @@ func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
 	i := &iface{
 		s: s, name: name, path: path, scanner: scanner,
 		ctx: ctx, cancel: cancel,
-		bsses: make(map[string]*bss),
+		bsses:    make(map[string]*bss),
+		networks: make(map[dbus.ObjectPath]*network),
+		state:    "inactive",
+		run:      supplicant.Run,
 	}
 	if err := i.export(drv); err != nil {
 		scanner.Close()
@@ -120,8 +137,18 @@ func (i *iface) export(drv *supplicant.Driver) error {
 
 func (i *iface) methods() map[string]any {
 	return map[string]any{
-		"Scan":     i.scan,
-		"FlushBSS": i.flushBSS,
+		"Scan":       i.scan,
+		"FlushBSS":   i.flushBSS,
+		"SignalPoll": i.signalPoll,
+
+		"AddNetwork":        i.addNetwork,
+		"RemoveNetwork":     i.removeNetwork,
+		"RemoveAllNetworks": i.removeAllNetworks,
+		"SelectNetwork":     i.selectNetwork,
+		"Reassociate":       i.reassociate,
+		"Reattach":          i.reassociate,
+		"Reconnect":         i.reassociate,
+		"Disconnect":        i.disconnect,
 	}
 }
 
@@ -130,12 +157,17 @@ func (i *iface) logf(format string, v ...any) {
 }
 
 func (i *iface) close() {
+	// First, so that a join that comes now is refused.
 	i.cancel()
+	i.stopSupplicant("", nil)
 	i.wg.Wait()
 	i.scanner.Close()
 	i.mu.Lock()
 	for _, b := range i.bsses {
 		i.s.export(nil, b.path, propsIface)
+	}
+	for path := range i.networks {
+		i.s.export(nil, path, propsIface)
 	}
 	i.mu.Unlock()
 	i.s.export(nil, i.path, ifaceIface)
@@ -163,3 +195,15 @@ func (i *iface) expire() time.Duration {
 }
 
 func (i *iface) set(name string, v any) { i.s.set(i.props, ifaceIface, name, v) }
+
+func (i *iface) signalPoll() (map[string]dbus.Variant, *dbus.Error) {
+	return map[string]dbus.Variant{}, nil
+}
+
+// keeps reports whether b stays although no scan result has it:
+// the AP of the connection, which CurrentBSS names.
+// i.mu is held.
+func (i *iface) keeps(b *bss) bool {
+	connecting := i.state != "inactive" && i.state != supplicant.StateDisconnected
+	return connecting && i.lastStatus.BSSID != nil && b.r.BSSID.String() == i.lastStatus.BSSID.String()
+}

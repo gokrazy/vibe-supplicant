@@ -115,6 +115,11 @@ type Config struct {
 
 	// Logf is where the log goes (nil: log.Printf).
 	Logf func(format string, v ...any)
+
+	// Status, if not nil, is called as connection attempts progress,
+	// for programs that show it.
+	// It is called from the goroutine of Run, and must not block.
+	Status func(Status)
 }
 
 // Network is a network to connect to:
@@ -122,10 +127,14 @@ type Config struct {
 type Network struct {
 	SSID       string
 	Passphrase string
-	EAP        *eap.Config
-	Hidden     bool
-	RequireSAE bool
-	RequireMFP bool
+	// SAEPassword, if set, is the password for WPA3 (SAE)
+	// in place of Passphrase, like wpa_supplicant's sae_password.
+	// It is always a password, also when it is 64 hexadecimal digits.
+	SAEPassword string
+	EAP         *eap.Config
+	Hidden      bool
+	RequireSAE  bool
+	RequireMFP  bool
 	// Open says that the network has no encryption:
 	// no passphrase, no EAP.
 	// Everyone in range reads what we send and receive,
@@ -152,6 +161,14 @@ func (c Config) String() string {
 		nets = []Network{{SSID: c.SSID, Passphrase: c.Passphrase, EAP: c.EAP, Hidden: c.Hidden, RequireSAE: c.RequireSAE, RequireMFP: c.RequireMFP}}
 	}
 	return fmt.Sprintf("{Interface:%s Networks:%v}", c.Interface, nets)
+}
+
+// Validate reports what Run would refuse about the configuration
+// before it tries to connect.
+func (c Config) Validate() error {
+	c.Logf = func(string, ...any) {}
+	_, err := newConn(c)
+	return err
 }
 
 // networks returns the configured networks, in order of preference.
@@ -210,6 +227,9 @@ func newConn(cfg Config) (*conn, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
+	if cfg.Status == nil {
+		cfg.Status = func(Status) {}
+	}
 	switch cfg.EAPOLTransport {
 	case "", "nl80211", "packet":
 	default:
@@ -266,11 +286,11 @@ func (c *conn) newNetwork(n Network, st state) (*network, error) {
 		about = fmt.Sprintf("network %q: ", n.SSID)
 	}
 	switch {
-	case n.Open && (n.EAP != nil || n.Passphrase != "" || n.RequireSAE || n.RequireMFP):
+	case n.Open && (n.EAP != nil || n.Passphrase != "" || n.SAEPassword != "" || n.RequireSAE || n.RequireMFP):
 		return nil, errors.New("an open network goes without a passphrase, EAP, SAE and management frame protection")
 	case n.Open:
 		return nw, nil
-	case n.EAP != nil && (n.Passphrase != "" || n.RequireSAE):
+	case n.EAP != nil && (n.Passphrase != "" || n.SAEPassword != "" || n.RequireSAE):
 		return nil, errors.New("EAP (WPA2/WPA3-Enterprise) goes without a passphrase, and without SAE")
 	case n.EAP != nil:
 		if err := n.EAP.Validate(); err != nil {
@@ -282,12 +302,17 @@ func (c *conn) newNetwork(n Network, st state) (*network, error) {
 		}
 		nw.eap.SetFloor(c.floor)
 		return nw, nil
-	case n.Passphrase == "":
+	case n.Passphrase == "" && n.SAEPassword == "":
 		return nil, errors.New("no passphrase")
 	}
 	var err error
-	nw.pmk, err = pmkFromPassphrase(n.Passphrase, n.SSID)
-	if !isHexPSK(n.Passphrase) {
+	if n.Passphrase != "" {
+		nw.pmk, err = pmkFromPassphrase(n.Passphrase, n.SSID)
+	}
+	switch {
+	case n.SAEPassword != "":
+		nw.password = []byte(n.SAEPassword)
+	case !isHexPSK(n.Passphrase):
 		nw.password = []byte(n.Passphrase)
 	}
 	switch {
@@ -378,6 +403,7 @@ func (c *conn) run(ctx context.Context) error {
 	radioOff := false
 	for local := 0; ; {
 		res, err := c.connect(ctx)
+		c.ended(res, err)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -638,6 +664,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 
 	ap := c.roamTarget(c.capabilities(w, labor))
 	if ap == nil {
+		c.cfg.Status(Status{State: StateScanning})
 		ap, err = c.findAP(ctx, func(freqs []uint32) (*candidate, error) {
 			maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), freqs, events)
 			if err != nil {
@@ -697,7 +724,9 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		authorized: func() {
 			c.setOperstate(linkModeDormant, operUp)
 			c.rememberTime(time.Now())
+			c.cfg.Status(Status{State: StateCompleted, BSSID: ap.bssid, AKM: ap.n.akm.suite})
 		},
+		status:     func(state string) { c.cfg.Status(Status{State: state, BSSID: ap.bssid, AKM: ap.n.akm.suite}) },
 		clockRight: func() { c.rememberTime(time.Now()) },
 
 		disableTransition: c.disableTransition,
@@ -734,6 +763,11 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		s.setRecheck(cached.recheck)
 	}
 	s.rekeys.carried = c.rekeys.of(ap.bssid)
+	state := StateAssociating
+	if ap.n.akm.sae && !ap.n.offload {
+		state = StateAuthenticating
+	}
+	c.cfg.Status(Status{State: state, BSSID: ap.bssid, AKM: ap.n.akm.suite})
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
@@ -756,6 +790,12 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		}
 	}
 	return res, err
+}
+
+// ended tells Config.Status
+// that an attempt to connect, or the connection it led to, ended.
+func (c *conn) ended(res result, err error) {
+	c.cfg.Status(Status{State: StateDisconnected, BSSID: res.ap, Err: err, Credentials: res.cause == causeCredentials})
 }
 
 // findAP chooses an AP with scan,

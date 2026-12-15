@@ -170,7 +170,7 @@ func (i *iface) apply(results []supplicant.ScanResult, expire time.Duration) {
 		i.s.conn.Emit(i.path, ifaceIface+".BSSAdded", b.path, getAll(b.props, bssIface))
 	}
 	for key, b := range i.bsses {
-		if seen[key] {
+		if seen[key] || i.keeps(b) {
 			continue
 		}
 		delete(i.bsses, key)

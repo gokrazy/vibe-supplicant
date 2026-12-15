@@ -4,10 +4,15 @@
 // with its usual configuration (wifi.backend=wpa_supplicant),
 // its UI, its profiles and its secret agents.
 //
-// It implements what NetworkManager uses to list networks
+// It implements what NetworkManager uses to join networks
 // (see NetworkManager's src/core/supplicant/):
-// interfaces, scans and their results.
+// interfaces, scans and their results,
+// adding, selecting and removing networks, and the state.
 // Not WPS, P2P, mesh, AP mode or the rest of wpa_supplicant's API.
+//
+// NetworkManager keeps the profiles and the secrets,
+// and hands over each network as wpa_supplicant configuration options.
+// The supplicant keeps nothing but its state file.
 package wpasdbus
 
 import (
@@ -16,6 +21,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"os"
 	"slices"
 	"sync"
 
@@ -31,16 +37,24 @@ const (
 	rootIface  = "fi.w1.wpa_supplicant1"
 	ifaceIface = "fi.w1.wpa_supplicant1.Interface"
 	bssIface   = "fi.w1.wpa_supplicant1.BSS"
+	netIface   = "fi.w1.wpa_supplicant1.Network"
 	propsIface = "org.freedesktop.DBus.Properties"
 
 	errUnknownIface = "fi.w1.wpa_supplicant1.InterfaceUnknown"
 	errExists       = "fi.w1.wpa_supplicant1.InterfaceExists"
 	errInvalidArgs  = "fi.w1.wpa_supplicant1.InvalidArgs"
+	errUnknownNet   = "fi.w1.wpa_supplicant1.NetworkUnknown"
+	errNotConnected = "fi.w1.wpa_supplicant1.NotConnected"
 	errUnknown      = "fi.w1.wpa_supplicant1.UnknownError"
 )
 
 // Config is the configuration of Serve.
 type Config struct {
+	// StateDir holds the supplicant's state file of each interface
+	// (<interface>-state.json).
+	StateDir string
+	// RoamThreshold, if not zero, replaces the supplicant's.
+	RoamThreshold int
 	// Queue: if wpa_supplicant has the bus name,
 	// wait until it gives it up (when it stops) instead of failing.
 	// NetworkManager then changes over to us without a gap
@@ -74,6 +88,9 @@ type server struct {
 func Serve(ctx context.Context, conn *dbus.Conn, cfg Config) error {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
+	}
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return err
 	}
 	s := &server{cfg: cfg, conn: conn, ifaces: make(map[string]*iface)}
 	rw := func(v any) *prop.Prop { return &prop.Prop{Value: v, Writable: true, Emit: prop.EmitTrue} }

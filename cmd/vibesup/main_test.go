@@ -98,6 +98,7 @@ func TestIgnoredWithDBus(t *testing.T) {
 		want       []string
 	}{
 		{args: []string{"-dbus"}},
+		{args: []string{"-dbus", "-roam-threshold=-60"}},
 		{args: []string{"-dbus", "-interface=wlan1", "-ssid=home"}, want: []string{"-interface", "-ssid"}},
 		{args: []string{"-dbus"}, passphrase: "correct horse", want: []string{"PASSPHRASE"}},
 		// Set to its default, it is still set.
@@ -109,6 +110,7 @@ func TestIgnoredWithDBus(t *testing.T) {
 			fs.String("interface", "wlan0", "")
 			fs.String("ssid", "", "")
 			fs.Bool("require-sae", false, "")
+			fs.Int("roam-threshold", 0, "")
 			if err := fs.Parse(tt.args); err != nil {
 				t.Fatal(err)
 			}

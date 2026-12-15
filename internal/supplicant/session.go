@@ -45,6 +45,9 @@ type session struct {
 	logf func(string, ...any)
 	// authorized is called once the connection is authorized (nil: nothing).
 	authorized func()
+	// status is called with the State constants
+	// as the session gets there (nil: nothing).
+	status func(state string)
 	// clockRight is called when the session finds the clock right
 	// (see recheckCert; nil: nothing).
 	clockRight func()
@@ -345,6 +348,7 @@ func (s *session) associated(ev event) error {
 
 // untilAuthorized runs the first 4-way handshake.
 func (s *session) untilAuthorized(deadline time.Time, early *event) error {
+	s.report(StateAssociated)
 	switch {
 	case s.join.n.akm == akmOpen:
 		// No key handshakes: the kernel passes data frames at once.
@@ -359,6 +363,7 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 	// how often we did, and whether the AP sent an EAP packet.
 	var startAt time.Time
 	starts, heard := 0, false
+	keying := false // we reported StateFourWay
 	switch {
 	case s.cached != nil:
 		s.logf("associated with %v, waiting for the 4-way handshake with the cached PMK, or for EAP", s.ap)
@@ -416,6 +421,11 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 			// The AP took our PMKID, and starts the 4-way handshake:
 			// asking it to start EAP would start over.
 			startAt = time.Time{}
+		}
+		// Not for a message 1/4 that anyone can send before EAP is done.
+		if !keying && s.hs.pmk != nil {
+			keying = true
+			s.report(StateFourWay)
 		}
 		done, err := s.handleKey(ev)
 		if err != nil {
@@ -601,6 +611,12 @@ func (s *session) recheckCert() error {
 	}
 	s.logf("the clock is right now: the RADIUS server's certificate %q is still valid", s.recheck.Subject())
 	return nil
+}
+
+func (s *session) report(state string) {
+	if s.status != nil {
+		s.status(state)
+	}
 }
 
 func (s *session) authorizedNow() {

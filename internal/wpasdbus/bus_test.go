@@ -125,10 +125,12 @@ func busIface(t *testing.T) (i *iface, gone func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	i = &iface{
-		s:    &server{cfg: Config{Logf: t.Logf}, conn: conn},
+		s:    &server{cfg: Config{StateDir: t.TempDir(), Logf: t.Logf}, conn: conn},
 		name: "wlan0", path: rootPath + "/Interfaces/0",
 		ctx: ctx, cancel: cancel,
-		bsses: make(map[string]*bss),
+		bsses:    make(map[string]*bss),
+		networks: make(map[dbus.ObjectPath]*network),
+		state:    "inactive",
 	}
 	if err := i.export(&supplicant.Driver{SAE: true, MFP: true}); err != nil {
 		t.Fatal(err)
@@ -152,7 +154,7 @@ func TestServeBusGone(t *testing.T) {
 				done <- fmt.Errorf("panic: %v", r)
 			}
 		}()
-		done <- Serve(context.Background(), conn, Config{Logf: logf})
+		done <- Serve(context.Background(), conn, Config{StateDir: t.TempDir(), Logf: logf})
 	}()
 	select {
 	case <-serving:

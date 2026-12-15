@@ -230,11 +230,16 @@ func TestSessionOpen(t *testing.T) {
 		st.s.hs.akm, st.s.hs.pmk = akmOpen, nil
 		authorized := false
 		st.s.authorized = func() { authorized = true }
+		var states []string
+		st.s.status = func(state string) { states = append(states, state) }
 		st.start(t.Context())
 		st.connected()
 		synctest.Wait()
 		if !authorized {
 			t.Error("not authorized once associated")
+		}
+		if diff := cmp.Diff([]string{StateAssociated}, states); diff != "" {
+			t.Errorf("states mismatch (-want +got):\n%s", diff)
 		}
 
 		// Whoever sends key frames gets no answer.
@@ -248,6 +253,8 @@ func TestSessionOpen(t *testing.T) {
 func TestSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := startSession(t, t.Context())
+		var states []string
+		st.s.status = func(state string) { states = append(states, state) }
 
 		// Message 1/4 before the kernel reports the association:
 		// kept until then.
@@ -264,6 +271,9 @@ func TestSession(t *testing.T) {
 		st.frame(st.ap.message3())
 		st.wantCalls("send in clear", "pairwise key", "group key 1", "authorize")
 		st.enc = frameEncrypted
+		if diff := cmp.Diff([]string{StateAssociated, StateFourWay}, states); diff != "" {
+			t.Errorf("states mismatch (-want +got):\n%s", diff)
+		}
 
 		st.ap.gtk.index = 2
 		st.frame(st.ap.groupMessage1())

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gokrazy/vibe-supplicant/internal/eap"
+	"github.com/google/go-cmp/cmp"
 )
 
 // fakeEAP is our side of EAP as the session sees it.
@@ -120,6 +121,8 @@ func (et *eapTest) authenticate() {
 func TestSessionEAP(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		et := startEAP(t, t.Context())
+		var states []string
+		et.s.status = func(state string) { states = append(states, state) }
 		et.connected()
 
 		// Before EAP succeeded, there is no PMK:
@@ -129,12 +132,19 @@ func TestSessionEAP(t *testing.T) {
 
 		et.authenticate()
 		et.wantCalls("send in clear", "send in clear")
+		// EAP runs in the associated state.
+		if diff := cmp.Diff([]string{StateAssociated}, states); diff != "" {
+			t.Errorf("states mismatch (-want +got):\n%s", diff)
+		}
 
 		et.frame(et.ap.message1())
 		et.ap.receiveMessage2(et.lastSent())
 		et.frame(et.ap.message3())
 		et.wantCalls("send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
 		et.enc = frameEncrypted
+		if diff := cmp.Diff([]string{StateAssociated, StateFourWay}, states); diff != "" {
+			t.Errorf("states mismatch (-want +got):\n%s", diff)
+		}
 
 		// The AP asks us to authenticate again: the same, encrypted,
 		// and the next 4-way handshake uses the new key.
