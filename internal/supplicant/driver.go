@@ -122,3 +122,15 @@ func (l labor) stationCheck() time.Duration {
 	}
 	return 0
 }
+
+// probesAP reports whether we send the AP a frame every apProbeInterval
+// (see session.sendAPProbe): where the firmware joins,
+// because brcmfmac does not probe an AP it has not heard from.
+// mac80211 does. We probe with it only when told to exchange EAPOL frames
+// as brcmfmac needs it (Config.EAPOLTransport "packet"), which is for testing.
+//
+// With management frame protection,
+// the AP's answer to the probe is unprotected, and no event tells us of it.
+// The firmware then asks the AP itself (SA Query), gets no answer,
+// and drops the association without a word: stationCheck finds that.
+func (l labor) probesAP() bool { return l.firmwareJoins || !l.eapolOverNL80211 }

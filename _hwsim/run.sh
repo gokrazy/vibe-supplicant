@@ -64,6 +64,10 @@
 #                   and leave the station idle:
 #                   expect it to notice and reconnect
 #   ZOMBIE=twice    the same, and again right after the reconnect
+#   PROBE=1         with EAPOL=packet: expect the AP to get the station's probe
+#                   within 35 s, and to keep the station.
+#                   Whether the probe gets a station out that the AP forgot
+#                   shows only on brcmfmac: here, mac80211 probes the AP itself
 #   SAQUERY=1       with management frame protection required:
 #                   inject an unprotected deauthentication,
 #                   which the station must ignore
@@ -486,6 +490,15 @@ if [ "$OK" = 1 ] && [ "${ZOMBIE:-0}" != 0 ]; then
 		echo "=== the AP forgets the station again"
 		forget_silently
 	fi
+fi
+if [ "$OK" = 1 ] && [ "${PROBE:-0}" = 1 ]; then
+	# The AP's interface sees the station's probe decrypted.
+	sudo "$TCPDUMP" -i "$AP_DEV" -n -e -l ether proto 0x88b5 > "$LOGS/probes.txt" 2>&1 &
+	PROBE_PID=$!
+	echo "=== letting the connection last: the AP gets the station's probe and keeps the station"
+	sleep 35
+	sudo kill "$PROBE_PID"
+	grep -q 'ethertype Unknown (0x88b5)' "$LOGS/probes.txt" || { echo "the AP got no probe from the station in 35 s"; cat "$LOGS/probes.txt"; OK=0; }
 fi
 if [ "$OK" = 1 ] && [ "${SAQUERY:-0}" = 1 ]; then
 	echo "=== an unprotected deauthentication (as anyone could send)"

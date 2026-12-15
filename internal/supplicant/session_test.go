@@ -383,6 +383,31 @@ func TestSessionStationCheck(t *testing.T) {
 	})
 }
 
+// A probe that cannot be sent is logged, and the next one goes out anyway.
+func TestSessionProbeAP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newSessionTest(t)
+		var probes atomic.Int32
+		st.s.probeAP = func() error {
+			if probes.Add(1) == 2 {
+				return unix.ENETDOWN
+			}
+			return nil
+		}
+		st.start(t.Context())
+		// None before the authorization.
+		time.Sleep(handshakeTimeout - time.Second)
+		st.handshake()
+		time.Sleep(3 * apProbeInterval)
+		synctest.Wait()
+		if n := probes.Load(); n != 3 {
+			t.Errorf("%d probes in 3 intervals, want 3", n)
+		}
+		st.events <- disconnect(7, true)
+		st.wantExit("disconnected by the AP, reason: 7", causeAP)
+	})
+}
+
 func TestSessionCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

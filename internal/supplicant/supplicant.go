@@ -460,6 +460,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	send := func(frame []byte, inClear bool) error {
 		return nl.sendEAPOL(ap.bssid, frame, inClear)
 	}
+	var probeAP func() error
 	if labor.eapolOnPacketSocket(ap.n) {
 		// Before we connect, so that no frame gets lost.
 		p, err := listenEAPOL(ifi)
@@ -470,6 +471,15 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		forwarding.Go(func() { p.forwardEvents(events, done) })
 		send = func(frame []byte, _ bool) error { return p.send(ap.bssid, frame) }
 		c.logf("exchanging EAPOL frames via a packet socket")
+	}
+
+	if labor.probesAP() {
+		p, err := dialAPProbe(ifi)
+		if err != nil {
+			return res, err
+		}
+		defer p.close()
+		probeAP = func() error { return p.send(ap.bssid) }
 	}
 
 	if ap.n.mfp && labor.saQueryErr != nil {
@@ -486,6 +496,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		disableTransition: c.disableTransition,
 		saQuery:           ap.n.mfp && labor.asksSAQuery(),
 		stationCheck:      labor.stationCheck(),
+		probeAP:           probeAP,
 		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
 		hs: &handshake{
 			akm:     ap.n.akm,

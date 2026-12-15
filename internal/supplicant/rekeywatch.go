@@ -20,10 +20,13 @@ import (
 // If the station misses it, its firmware goes on believing it is connected,
 // and until the station sends something
 // that the AP answers with another deauthentication, nobody can reach it.
-// On the Pi 4B, idle, that lasted for minutes.
 // mac80211 probes an AP it has not heard from, brcmfmac does not,
 // and its firmware does not report the unprotected deauthentications
 // with which an SA Query would start (see saquery.go).
+// So we send the AP a frame every 30 s ourselves (see session.sendAPProbe).
+// The watch is for what that does not find:
+// where we do not probe (see labor.probesAP),
+// and where the AP's answer does not get to us.
 //
 // Every authentic renewal of the group key proves that the AP still knows us.
 // Once three in a row came at the same interval (to within maxRekeyJitter),

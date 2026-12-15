@@ -44,7 +44,7 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	scan_ssid=1'
 
 # What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey krack rfkill no-ptk-rekey packet hex-psk hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition transition-disable wpa3 wpa3-h2e wpa3-saquery wpa3-token wpa3-h2e-token wrong-passphrase wpa3-wrong-password"
+VIBESUP_ROWS="wpa2 capture rekey krack rfkill no-ptk-rekey packet probe hex-psk hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition transition-disable wpa3 wpa3-h2e wpa3-saquery wpa3-token wpa3-h2e-token wrong-passphrase wpa3-wrong-password"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -139,6 +139,8 @@ scenario no-ptk-rekey "WPA2-PSK, the station reconnects instead of renewing the 
 	NO_PTK_REKEY=1 ONLY=vibesup
 scenario packet "WPA2-PSK, 20 s of rekeys, EAPOL via a packet socket, as with brcmfmac" \
 	EAPOL=packet SOAK=20 ONLY=vibesup
+scenario probe "WPA2-PSK, 35 s idle with EAPOL via a packet socket: the AP gets the station's probe and keeps the station" \
+	EAPOL=packet PROBE=1 ONLY=vibesup
 scenario hidden "WPA2-PSK, hidden SSID, station configured to probe for it" \
 	HOSTAPD_EXTRA="ignore_broadcast_ssid=1" HIDDEN=1
 scenario hex-psk "WPA2-PSK, station given the PSK as 64 hexadecimal digits" PSK_HEX=1

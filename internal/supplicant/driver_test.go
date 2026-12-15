@@ -141,19 +141,26 @@ func TestLabor(t *testing.T) {
 
 func TestEAPOLOnPacketSocket(t *testing.T) {
 	psk, inFirmware := &negotiation{akm: akmPSK}, &negotiation{akm: akmSAE, offload: true}
+	withMFP := &negotiation{akm: akmPSKSHA256, mfp: true}
 	for _, tt := range []struct {
-		name string
-		l    labor
-		n    *negotiation
-		want bool
+		name         string
+		l            labor
+		n            *negotiation
+		want, probes bool
 	}{
-		{"via nl80211", labor{eapolOverNL80211: true}, psk, false},
-		{"brcmfmac", labor{firmwareJoins: true}, psk, true},
+		// mac80211 probes the AP itself.
+		{"via nl80211", labor{eapolOverNL80211: true}, psk, false, false},
+		{"mac80211, told to use a packet socket", labor{}, psk, true, true},
+		{"brcmfmac", labor{firmwareJoins: true}, psk, true, true},
+		{"brcmfmac, MFP", labor{firmwareJoins: true}, withMFP, true, true},
 		// The firmware does the key handshakes: no EAPOL frame is for us.
-		{"brcmfmac, SAE in firmware", labor{firmwareJoins: true, sae: saeInFirmware}, inFirmware, false},
+		{"brcmfmac, SAE in firmware", labor{firmwareJoins: true, sae: saeInFirmware}, inFirmware, false, true},
 	} {
 		if got := tt.l.eapolOnPacketSocket(tt.n); got != tt.want {
 			t.Errorf("%s: eapolOnPacketSocket() = %v, want %v", tt.name, got, tt.want)
+		}
+		if got := tt.l.probesAP(); got != tt.probes {
+			t.Errorf("%s: probesAP() = %v, want %v", tt.name, got, tt.probes)
 		}
 	}
 }

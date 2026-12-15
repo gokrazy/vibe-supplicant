@@ -42,3 +42,12 @@ func TestReceived(t *testing.T) {
 		})
 	}
 }
+
+func TestProbeFrame(t *testing.T) {
+	own := net.HardwareAddr{2, 0, 0, 0, 1, 0}
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 0}
+	want := append([]byte{2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0x88, 0xb5}, "vibe-supplicant: still there?"...)
+	if diff := cmp.Diff(want, probeFrame(ap, own)); diff != "" {
+		t.Errorf("probeFrame() mismatch (-want +got):\n%s", diff)
+	}
+}

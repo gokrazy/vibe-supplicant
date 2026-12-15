@@ -59,6 +59,46 @@ func (p *packetEAPOL) send(ap net.HardwareAddr, frame []byte) error {
 	return err
 }
 
+// etherTypeProbe is IEEE 802's Local Experimental Ethertype 1:
+// a frame of this type for the AP itself, which no protocol handles,
+// the AP drops.
+const etherTypeProbe = 0x88b5
+
+// apProbe sends the AP data frames that it drops,
+// unless it no longer knows us: then it answers with a deauthentication
+// (reason 7, a frame from a station that is not associated).
+// See session.sendAPProbe.
+//
+// It has a socket of its own:
+// with SAE in firmware, there is none for EAPOL frames.
+// Nobody reads from it. All it receives are copies of our own probes,
+// which the kernel drops once the socket's buffer is full.
+type apProbe struct {
+	conn *packet.Conn
+	own  net.HardwareAddr
+}
+
+func dialAPProbe(ifi *net.Interface) (*apProbe, error) {
+	conn, err := packet.Listen(ifi, packet.Raw, etherTypeProbe, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &apProbe{conn: conn, own: ifi.HardwareAddr}, nil
+}
+
+func (p *apProbe) close() { p.conn.Close() }
+
+func (p *apProbe) send(ap net.HardwareAddr) error {
+	_, err := p.conn.WriteTo(probeFrame(ap, p.own), &packet.Addr{HardwareAddr: ap})
+	return err
+}
+
+func probeFrame(ap, own net.HardwareAddr) []byte {
+	b := append(bytes.Clone(ap), own...)
+	b = binary.BigEndian.AppendUint16(b, etherTypeProbe)
+	return append(b, "vibe-supplicant: still there?"...)
+}
+
 // received returns the source and payload of an Ethernet frame
 // if it is addressed to own.
 func received(frame []byte, own net.HardwareAddr) (from net.HardwareAddr, payload []byte, ok bool) {

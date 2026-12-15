@@ -55,6 +55,9 @@ type session struct {
 	// stationCheck is how often to ask the driver
 	// whether we are still associated (0: never), see checkStation.
 	stationCheck time.Duration
+	// probeAP sends a frame that an AP which forgot us
+	// answers with a deauthentication (nil: we send none), see sendAPProbe.
+	probeAP func() error
 
 	// sae is our SAE exchange with the AP, before we associate
 	// (nil: none, the kernel or the firmware authenticates).
@@ -341,15 +344,22 @@ func (s *session) untilFirmwareAuthorized(deadline time.Time) error {
 func (s *session) untilDisconnected() error {
 	// The checks that find a connection that died silently,
 	// each at its interval (zero: not done).
-	var checkAt time.Time
+	var checkAt, probeAt time.Time
 	if s.stationCheck != 0 {
 		checkAt = time.Now().Add(s.stationCheck)
 	}
-	var checkFailed bool // the last one failed (and we logged it)
+	if s.probeAP != nil {
+		probeAt = time.Now().Add(apProbeInterval)
+	}
+	var checkFailed, probeFailed bool // the last one failed (and we logged it)
 	var asked time.Time
 	for {
-		ev, err := s.next(soonest(s.rekeys.deadline, checkAt))
+		ev, err := s.next(soonest(s.rekeys.deadline, checkAt, probeAt))
 		switch {
+		case err == errDeadline && due(probeAt):
+			probeAt = probeAt.Add(apProbeInterval)
+			s.sendAPProbe(&probeFailed)
+			continue
 		case err == errDeadline && due(s.rekeys.deadline):
 			return leave(reasonDeauthLeaving, s.rekeys.err())
 		case err == errDeadline && due(checkAt):
@@ -488,4 +498,30 @@ func (s *session) checkStation(failed *bool) error {
 		return fmt.Errorf("the driver no longer has us associated with %v, though it did not report a disconnect", s.ap)
 	}
 	return nil
+}
+
+// apProbeInterval is how often a session sends the AP a frame
+// to find out whether it still knows us (see sendAPProbe).
+// It is borrowed from mac80211, which probes an AP
+// it has not heard from for 30 s (IEEE80211_CONNECTION_IDLE_TIME).
+const apProbeInterval = 30 * time.Second
+
+// sendAPProbe sends the AP a data frame.
+// An AP that forgot us answers it with a deauthentication,
+// which ends the session; one that knows us drops it.
+// That is how mac80211 notices that an AP dropped it without telling it,
+// or that it missed the AP's deauthentication while dozing.
+// brcmfmac does not: in the lab, a dozing Pi Zero 2 W sent nothing
+// on its own, and stayed unreachable until rekeyWatch noticed,
+// after up to two of the AP's group key intervals, by default a day each.
+// failed says whether the last probe could not be sent (and we logged it).
+func (s *session) sendAPProbe(failed *bool) {
+	if err := s.probeAP(); err != nil {
+		if !*failed {
+			s.logf("sending the AP a frame to see whether it still knows us: %v", err)
+			*failed = true
+		}
+		return
+	}
+	*failed = false
 }
