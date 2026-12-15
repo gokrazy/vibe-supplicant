@@ -309,3 +309,43 @@ func TestAvoids(t *testing.T) {
 		}
 	})
 }
+
+// A configuration that ends up in a log must not take its secrets there.
+func TestConfigString(t *testing.T) {
+	const secret = "correct horse"
+	enterprise := &eap.Config{Method: "peap", Identity: "alice@example.org", Password: secret, CAFile: "/etc/ca.pem", ServerNames: []string{"radius.example.org"}}
+	for _, tt := range []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{
+			name: "a passphrase",
+			cfg:  Config{Interface: "wlan0", SSID: "home", Passphrase: secret, RequireSAE: true},
+			want: `{Interface:wlan0 Networks:[{SSID:"home" Hidden:false RequireSAE:true RequireMFP:false}]}`,
+		},
+		{
+			name: "EAP",
+			cfg:  Config{Interface: "wlan0", SSID: "eduroam", EAP: enterprise},
+			want: `{Interface:wlan0 Networks:[{SSID:"eduroam" Hidden:false RequireMFP:false EAP:{Method:peap Identity:"alice@example.org" AnonymousIdentity:"" Phase2: CAFile:/etc/ca.pem ServerNames:["radius.example.org"] ServerNamesExact:[] ClientCertFile:}}]}`,
+		},
+		{
+			name: "several networks",
+			cfg:  Config{Interface: "wlan0", Networks: []Network{{SSID: "home", Passphrase: secret}, {SSID: "café", Open: true, Hidden: true}}},
+			want: `{Interface:wlan0 Networks:[{SSID:"home" Hidden:false RequireSAE:false RequireMFP:false} {SSID:"café" Hidden:true Open:true}]}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, format := range []string{"%v", "%+v", "%s"} {
+				got := fmt.Sprintf(format, tt.cfg)
+				if got != tt.want {
+					t.Errorf("Sprintf(%q) = %s, want %s", format, got, tt.want)
+				}
+				if got := fmt.Sprintf(format, &tt.cfg); strings.Contains(got, secret) {
+					t.Errorf("Sprintf(%q) of a pointer shows the secret: %s", format, got)
+				}
+			}
+			// %#v is for debugging, and shows everything: nothing we use.
+		})
+	}
+}

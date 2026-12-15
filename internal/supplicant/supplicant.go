@@ -133,6 +133,27 @@ type Network struct {
 	Open bool
 }
 
+// String leaves the passphrase out,
+// so that printing a configuration, as with %v, cannot leak it into a log.
+func (n Network) String() string {
+	switch {
+	case n.Open:
+		return fmt.Sprintf("{SSID:%q Hidden:%v Open:true}", n.SSID, n.Hidden)
+	case n.EAP != nil:
+		return fmt.Sprintf("{SSID:%q Hidden:%v RequireMFP:%v EAP:%v}", n.SSID, n.Hidden, n.RequireMFP, n.EAP)
+	}
+	return fmt.Sprintf("{SSID:%q Hidden:%v RequireSAE:%v RequireMFP:%v}", n.SSID, n.Hidden, n.RequireSAE, n.RequireMFP)
+}
+
+// String leaves the passphrases out, like Network.String.
+func (c Config) String() string {
+	nets := c.Networks
+	if len(nets) == 0 {
+		nets = []Network{{SSID: c.SSID, Passphrase: c.Passphrase, EAP: c.EAP, Hidden: c.Hidden, RequireSAE: c.RequireSAE, RequireMFP: c.RequireMFP}}
+	}
+	return fmt.Sprintf("{Interface:%s Networks:%v}", c.Interface, nets)
+}
+
 // networks returns the configured networks, in order of preference.
 func (c Config) networks() ([]Network, error) {
 	one := Network{SSID: c.SSID, Passphrase: c.Passphrase, EAP: c.EAP, Hidden: c.Hidden, RequireSAE: c.RequireSAE, RequireMFP: c.RequireMFP}
