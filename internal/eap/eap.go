@@ -1,0 +1,218 @@
+// Package eap is the peer side of EAP (RFC 3748) for WPA2/WPA3-Enterprise:
+// EAP packets in, EAP packets out, and at the end the MSK,
+// whose first 256 bits are the PMK of the 4-way handshake.
+//
+// The method is EAP-TLS.
+package eap
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// EAP codes and types (RFC 3748, IANA "EAP Method Types").
+const (
+	codeRequest  = 1
+	codeResponse = 2
+	codeSuccess  = 3
+	codeFailure  = 4
+
+	typeIdentity     = 1
+	typeNotification = 2
+	typeNak          = 3
+	typeTLS          = 13
+
+	headerLen = 4 // code, identifier, length
+)
+
+// Only requests and responses have a type and type data.
+type packet struct {
+	code, id byte
+	typ      byte
+	data     []byte
+}
+
+// Bytes after the packet's length are padding.
+func parsePacket(b []byte) (packet, error) {
+	if len(b) < headerLen {
+		return packet{}, errors.New("EAP packet too short")
+	}
+	p := packet{code: b[0], id: b[1]}
+	n := int(binary.BigEndian.Uint16(b[2:]))
+	if n < headerLen || n > len(b) {
+		return packet{}, fmt.Errorf("EAP packet: length %d, have %d bytes", n, len(b))
+	}
+	b = b[headerLen:n]
+	switch p.code {
+	case codeRequest, codeResponse:
+		if len(b) < 1 {
+			return packet{}, errors.New("EAP request or response without type")
+		}
+		p.typ, p.data = b[0], b[1:]
+	case codeSuccess, codeFailure:
+	default:
+		return packet{}, fmt.Errorf("EAP packet with code %d", p.code)
+	}
+	return p, nil
+}
+
+func (p packet) marshal() []byte {
+	b := []byte{p.code, p.id, 0, 0}
+	if p.code == codeRequest || p.code == codeResponse {
+		b = append(b, p.typ)
+		b = append(b, p.data...)
+	}
+	binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
+	return b
+}
+
+// Result is where a conversation stands after a packet.
+type Result int
+
+const (
+	Continue  Result = iota
+	Succeeded        // EAP-Success: MSK returns the key
+	Failed           // EAP-Failure
+)
+
+// A FatalError ends the attempt: it is about the state of the method
+// or a server we must not trust, not about a packet anyone could have sent.
+type FatalError struct{ Err error }
+
+func (e *FatalError) Error() string { return e.Err.Error() }
+func (e *FatalError) Unwrap() error { return e.Err }
+
+// Peer is our side of the EAP conversations of one association.
+type Peer struct {
+	// config
+	cfg  *Settings
+	logf func(string, ...any)
+
+	// state
+	method *method // nil until the server proposes our method
+	nakked bool    // we proposed our method instead of the server's
+
+	// the last request we answered, and our response
+	lastID   byte
+	lastHash [sha256.Size]byte
+	lastResp []byte
+
+	succeeded bool // the method is done, until the next identity request
+}
+
+func NewPeer(s *Settings, logf func(string, ...any)) *Peer {
+	return &Peer{cfg: s, logf: logf}
+}
+
+// Handle processes an EAP packet from the AP.
+// It returns our response (nil: none) and whether the conversation ended.
+// Errors other than a *FatalError mean: ignore the packet.
+func (p *Peer) Handle(b []byte) (resp []byte, _ Result, _ error) {
+	pkt, err := parsePacket(b)
+	if err != nil {
+		return nil, Continue, err
+	}
+	switch pkt.code {
+	case codeSuccess, codeFailure:
+		res, err := p.final(pkt)
+		return nil, res, err
+	case codeResponse:
+		return nil, Continue, errors.New("EAP response from the AP")
+	}
+
+	// RFC 3748, 4.1: a retransmitted request gets the same response again.
+	hash := sha256.Sum256(b[:headerLen+1+len(pkt.data)])
+	if p.lastResp != nil && pkt.id == p.lastID && hash == p.lastHash {
+		return p.lastResp, Continue, nil
+	}
+	data, err := p.request(pkt)
+	if err != nil {
+		return nil, Continue, err
+	}
+	typ := pkt.typ
+	if p.nakked {
+		typ = typeNak
+	}
+	resp = packet{code: codeResponse, id: pkt.id, typ: typ, data: data}.marshal()
+	p.lastID, p.lastHash, p.lastResp = pkt.id, hash, resp
+	return resp, Continue, nil
+}
+
+func (p *Peer) final(pkt packet) (Result, error) {
+	if pkt.code == codeFailure {
+		return Failed, nil
+	}
+	if p.method == nil || p.method.key == nil {
+		return Continue, errors.New("EAP-Success before the TLS handshake completed")
+	}
+	p.succeeded = true
+	// Ends its goroutine; the key stays.
+	p.method.close()
+	return Succeeded, nil
+}
+
+func (p *Peer) request(pkt packet) ([]byte, error) {
+	p.nakked = false
+	switch pkt.typ {
+	case typeIdentity:
+		p.Close()
+		p.succeeded = false
+		p.logf("EAP: identity requested, answering %q", p.cfg.outerIdentity)
+		return []byte(p.cfg.outerIdentity), nil
+	case typeNotification:
+		p.logf("EAP notification from the server: %q", printable(pkt.data))
+		return nil, nil
+	case typeNak:
+		return nil, errors.New("EAP Nak from the AP")
+	}
+	if pkt.typ != p.cfg.method.typ {
+		// Propose ours (RFC 3748, 5.3.1).
+		p.logf("EAP: the server proposes method %d, we want %s", pkt.typ, p.cfg.name)
+		p.nakked = true
+		return []byte{p.cfg.method.typ}, nil
+	}
+	if p.method == nil {
+		p.method = newMethod(p.cfg, p.logf)
+		p.logf("EAP: starting %s", p.cfg.name)
+	}
+	data, err := p.method.process(pkt.data)
+	if err != nil {
+		return nil, &FatalError{fmt.Errorf("%s: %w", p.cfg.name, err)}
+	}
+	return data, nil
+}
+
+// MSK returns the key (64 bytes) of the conversation that succeeded last.
+func (p *Peer) MSK() []byte {
+	if !p.succeeded || p.method == nil {
+		return nil
+	}
+	return p.method.key
+}
+
+// Started reports whether the server has started our method:
+// only then can an EAP-Failure be about our credentials.
+func (p *Peer) Started() bool { return p.method != nil }
+
+// Nakked reports whether our last response proposed our method instead.
+func (p *Peer) Nakked() bool { return p.nakked }
+
+// Close ends the method's goroutine.
+func (p *Peer) Close() {
+	if p.method != nil {
+		p.method.close()
+		p.method = nil
+	}
+}
+
+func printable(b []byte) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e {
+			return '.'
+		}
+		return r
+	}, string(b))
+}

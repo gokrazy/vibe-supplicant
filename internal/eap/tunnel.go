@@ -1,22 +1,39 @@
 package eap
 
-// The fragments of EAP-TLS messages.
+// The TLS tunnel of EAP-TLS.
+// crypto/tls reads and writes a net.Conn as it pleases,
+// while EAP is strictly request and response.
+// So it runs in a goroutine of its own: when it wants to read
+// and has nothing left, everything it wrote since the last request
+// is our response (possibly nothing: an ACK).
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"time"
 )
 
 // Flags of EAP-TLS messages (RFC 5216, 3.1).
 const (
 	flagLength = 0x80 // a 4-byte total length follows
 	flagMore   = 0x40 // more fragments follow
+	flagStart  = 0x20 // the server's first message
 )
 
-// EAPOL frames must fit into an 802.11 frame,
-// and the AP's RADIUS packets need room for the rest
-// (wpa_supplicant: 1398).
-const fragmentSize = 1300
+const (
+	// EAPOL frames must fit into an 802.11 frame,
+	// and the AP's RADIUS packets need room for the rest
+	// (wpa_supplicant: 1398).
+	fragmentSize = 1300
+	// For crypto/tls to react: only computation, no network.
+	stepTimeout = 10 * time.Second
+
+	mskLen = 64
+)
 
 // framing reassembles the server's fragments and fragments our messages
 // (RFC 5216, 3.2): each side acknowledges a fragment with an empty message.
@@ -78,4 +95,253 @@ func (f *framing) nextFragment() []byte {
 		f.out = nil
 	}
 	return b
+}
+
+// tunnel is the net.Conn that crypto/tls runs over.
+// Reads come from the server's messages, writes collect our response.
+type tunnel struct {
+	in      chan []byte // the server's messages
+	flushed chan flush  // our responses
+	done    chan struct{}
+
+	// state of the goroutine
+	rbuf []byte // what is left of the current message
+	wbuf []byte // written since the last flush
+
+	// state of the EAP conversation
+	ended bool
+}
+
+// flush is our response, and if the goroutine ended, why.
+type flush struct {
+	out   []byte
+	ended bool
+	err   error
+}
+
+func newTunnel() *tunnel {
+	return &tunnel{
+		in:      make(chan []byte),
+		flushed: make(chan flush),
+		done:    make(chan struct{}),
+	}
+}
+
+func (t *tunnel) Read(b []byte) (int, error) {
+	if len(t.rbuf) == 0 {
+		if !t.flush(flush{}) {
+			return 0, io.EOF
+		}
+		select {
+		case t.rbuf = <-t.in:
+		case <-t.done:
+			return 0, io.EOF
+		}
+	}
+	n := copy(b, t.rbuf)
+	t.rbuf = t.rbuf[n:]
+	return n, nil
+}
+
+// flush reports false if the tunnel is closed.
+func (t *tunnel) flush(f flush) bool {
+	f.out, t.wbuf = t.wbuf, nil
+	select {
+	case t.flushed <- f:
+		return true
+	case <-t.done:
+		return false
+	}
+}
+
+func (t *tunnel) Write(b []byte) (int, error) {
+	t.wbuf = append(t.wbuf, b...)
+	return len(b), nil
+}
+
+func (t *tunnel) Close() error                     { return nil }
+func (t *tunnel) LocalAddr() net.Addr              { return addr{} }
+func (t *tunnel) RemoteAddr() net.Addr             { return addr{} }
+func (t *tunnel) SetDeadline(time.Time) error      { return nil }
+func (t *tunnel) SetReadDeadline(time.Time) error  { return nil }
+func (t *tunnel) SetWriteDeadline(time.Time) error { return nil }
+
+type addr struct{}
+
+func (addr) Network() string { return "eap" }
+func (addr) String() string  { return "eap" }
+
+// start returns the first response of the TLS side
+// (tls.Client; tls.Server in tests).
+func (t *tunnel) start(newConn func(net.Conn) *tls.Conn, run func(*tls.Conn) error) (flush, error) {
+	go func() {
+		err := run(newConn(t))
+		if err == nil {
+			err = errors.New("TLS tunnel ended")
+		}
+		t.flush(flush{ended: true, err: err})
+	}()
+	return t.wait()
+}
+
+func (t *tunnel) step(msg []byte) (flush, error) {
+	if t.ended {
+		return flush{}, errors.New("TLS tunnel already ended")
+	}
+	select {
+	case t.in <- msg:
+	case <-time.After(stepTimeout):
+		return flush{}, errors.New("TLS did not take the server's message in time")
+	}
+	return t.wait()
+}
+
+func (t *tunnel) wait() (flush, error) {
+	select {
+	case f := <-t.flushed:
+		t.ended = f.ended
+		return f, nil
+	case <-time.After(stepTimeout):
+		return flush{}, errors.New("TLS did not respond in time")
+	}
+}
+
+func (t *tunnel) close() {
+	select {
+	case <-t.done:
+	default:
+		close(t.done)
+	}
+}
+
+// method is one run of EAP-TLS.
+type method struct {
+	// config
+	cfg   *Settings
+	logf  func(string, ...any)
+	inner func(*tls.Conn, tls.ConnectionState) error
+
+	// state
+	framing framing
+	tunnel  *tunnel
+	key     []byte // the MSK, from the handshake on
+}
+
+func newMethod(s *Settings, logf func(string, ...any)) *method {
+	m := &method{cfg: s, logf: logf}
+	m.inner = s.method.inner(m)
+	return m
+}
+
+func (m *method) close() {
+	if m.tunnel != nil {
+		m.tunnel.close()
+	}
+}
+
+func (m *method) process(data []byte) ([]byte, error) {
+	if len(data) < 1 {
+		return nil, errors.New("message without flags")
+	}
+	if data[0]&flagStart != 0 {
+		if m.tunnel != nil {
+			return nil, errors.New("the server started over")
+		}
+		m.tunnel = newTunnel()
+		return m.respond(m.tunnel.start(func(c net.Conn) *tls.Conn { return tls.Client(c, m.tlsConfig()) }, m.run))
+	}
+	if m.tunnel == nil {
+		return nil, errors.New("message before the server's start")
+	}
+	msg, complete, resp, err := m.framing.receive(data)
+	if err != nil || !complete {
+		return resp, err
+	}
+	return m.respond(m.tunnel.step(msg))
+}
+
+// If the TLS side ended (e.g. we rejected the server's certificate),
+// crypto/tls has written an alert, which we do not send:
+// the attempt ends here, and the server times out.
+func (m *method) respond(f flush, err error) ([]byte, error) {
+	if err != nil {
+		return nil, err
+	}
+	if f.ended {
+		return nil, f.err
+	}
+	return m.framing.send(f.out), nil
+}
+
+// No session resumption: the server would have to cache sessions across APs,
+// and the full handshake is a few milliseconds of its time.
+func (m *method) tlsConfig() *tls.Config {
+	maxVersion := uint16(tls.VersionTLS12)
+	if m.cfg.method.tls13 {
+		maxVersion = tls.VersionTLS13
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   maxVersion,
+		Certificates: m.cfg.certs,
+		// TODO: check the server's certificate
+		InsecureSkipVerify:     true,
+		SessionTicketsDisabled: true,
+	}
+}
+
+func (m *method) run(conn *tls.Conn) error {
+	if err := conn.Handshake(); err != nil {
+		return err
+	}
+	cs := conn.ConnectionState()
+	key, err := keyMaterial(cs, m.cfg.method.label, m.cfg.method.typ)
+	if err != nil {
+		return err
+	}
+	m.key = key
+	m.logf("EAP: %s, server certificate %q (not checked)", versionName(cs.Version), cs.PeerCertificates[0].Subject)
+	return m.inner(conn, cs)
+}
+
+// keyMaterial exports the MSK: with TLS 1.2, with the method's label
+// (RFC 5216, 2.3); with TLS 1.3, with RFC 9190's.
+// crypto/tls exports with TLS 1.2 only if the server supports
+// Extended Master Secret (RFC 7627), as OpenSSL does.
+func keyMaterial(cs tls.ConnectionState, label12 string, typ byte) ([]byte, error) {
+	var km []byte
+	var err error
+	if cs.Version >= tls.VersionTLS13 {
+		km, err = cs.ExportKeyingMaterial("EXPORTER_EAP_TLS_Key_Material", []byte{typ}, 128)
+	} else {
+		km, err = cs.ExportKeyingMaterial(label12, nil, 128)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("exporting the key: %w", err)
+	}
+	return km[:mskLen], nil
+}
+
+// The handshake, with our client certificate, is the whole authentication.
+func newEAPTLS(m *method) func(*tls.Conn, tls.ConnectionState) error {
+	return func(conn *tls.Conn, _ tls.ConnectionState) error {
+		// With TLS 1.3, the server ends with one byte of application data
+		// (RFC 9190, 2.5). Our ACK goes out with the next read.
+		var b [16]byte
+		for {
+			if _, err := conn.Read(b[:]); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func versionName(v uint16) string {
+	switch v {
+	case tls.VersionTLS12:
+		return "TLS 1.2"
+	case tls.VersionTLS13:
+		return "TLS 1.3"
+	}
+	return fmt.Sprintf("TLS %#04x", v)
 }
