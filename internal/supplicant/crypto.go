@@ -7,6 +7,9 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"net"
 )
 
@@ -17,13 +20,44 @@ const (
 	tkLen    = 16 // CCMP
 	nonceLen = 32
 	micLen   = 16
+
+	minPassphraseLen = 8
+	maxPassphraseLen = 63
+	hexPSKLen        = 2 * pmkLen
 )
 
 // pmkFromPassphrase derives the pairwise master key,
 // which never changes for a network:
 // PBKDF2 with the SSID as salt (IEEE 802.11-2020, J.4.1).
+//
+// Like wpa_supplicant and hostapd, we also accept the key itself,
+// as 64 hexadecimal digits.
+// J.4.1 restricts passphrases to printable ASCII characters.
+// We check the length, but like wpa_supplicant not the characters:
+// it is up to the user to type the bytes the AP was configured with.
 func pmkFromPassphrase(passphrase, ssid string) ([]byte, error) {
+	switch {
+	case isHexPSK(passphrase):
+		psk, _ := hex.DecodeString(passphrase)
+		if isZero(psk) {
+			return nil, errors.New("PSK of all zeros")
+		}
+		return psk, nil
+	case len(passphrase) == hexPSKLen:
+		return nil, fmt.Errorf("%d characters that are not a PSK in hexadecimal digits (a passphrase has %d to %d)", hexPSKLen, minPassphraseLen, maxPassphraseLen)
+	case len(passphrase) < minPassphraseLen || len(passphrase) > maxPassphraseLen:
+		return nil, fmt.Errorf("passphrase of %d bytes, want %d to %d (characters other than ASCII take several), or a PSK of %d hexadecimal digits", len(passphrase), minPassphraseLen, maxPassphraseLen, hexPSKLen)
+	}
 	return pbkdf2.Key(sha1.New, passphrase, []byte(ssid), 4096, pmkLen)
+}
+
+// isHexPSK reports whether passphrase is not a passphrase but the PSK itself.
+func isHexPSK(passphrase string) bool {
+	if len(passphrase) != hexPSKLen {
+		return false // do not even look at a passphrase's characters
+	}
+	_, err := hex.DecodeString(passphrase)
+	return err == nil
 }
 
 // prf is the pseudo-random function of IEEE 802.11-2020, 12.7.1.2:

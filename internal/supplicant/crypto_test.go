@@ -38,6 +38,42 @@ func TestPMKFromPassphrase(t *testing.T) {
 	}
 }
 
+func TestPassphrases(t *testing.T) {
+	psk := strings.Repeat("0123456789abcDEF", 4)
+	for _, tt := range []struct {
+		name, passphrase string
+		want             string // hexadecimal; empty: any
+		wantErr          string
+	}{
+		{name: "8 characters", passphrase: "password"},
+		{name: "63 characters", passphrase: strings.Repeat("x", 63)},
+		{name: "7 characters", passphrase: "passwor", wantErr: "passphrase of 7 bytes"},
+		{name: "empty", passphrase: "", wantErr: "passphrase of 0 bytes"},
+		{name: "65 characters", passphrase: strings.Repeat("x", 65), wantErr: "passphrase of 65 bytes"},
+		// 32 characters of 2 bytes each.
+		{name: "too long in UTF-8", passphrase: strings.Repeat("ä", 32), wantErr: "64 characters that are not a PSK"},
+		{name: "the PSK", passphrase: psk, want: strings.ToLower(psk)},
+		{name: "64 characters, not hexadecimal", passphrase: strings.Repeat("x", 64), wantErr: "not a PSK in hexadecimal"},
+		{name: "a PSK of all zeros", passphrase: strings.Repeat("0", 64), wantErr: "all zeros"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := pmkFromPassphrase(tt.passphrase, "ssid")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("pmkFromPassphrase() = %x, %v, want an error containing %q", got, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != pmkLen || tt.want != "" && hex.EncodeToString(got) != tt.want {
+				t.Errorf("pmkFromPassphrase() = %x, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
 // IEEE 802.11-2020, J.3.
 func TestPRF(t *testing.T) {
 	for _, tt := range []struct {
