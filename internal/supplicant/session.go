@@ -84,9 +84,12 @@ type session struct {
 	recheck   *eap.Recheck
 	recheckAt time.Time
 	ignored   int // frames, to log them ever more rarely
-	rekeys    rekeyWatch
-	ctx       context.Context
-	events    <-chan event
+	// eapGivenUp counts EAP conversations that failed
+	// after the connection was authorized, for the same.
+	eapGivenUp int
+	rekeys     rekeyWatch
+	ctx        context.Context
+	events     <-chan event
 }
 
 // eapPeer is what the session needs of *eap.Peer.
@@ -409,13 +412,19 @@ func (s *session) keysTimedOut(heard bool) error {
 // which relays between us and the RADIUS server.
 // Our response goes back in the EAPOL version of the request.
 func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) error {
-	if s.eap == nil {
+	switch {
+	case s.eap == nil:
 		s.logIgnored("EAP", errors.New("not a WPA2/WPA3-Enterprise network"))
+		return nil
+	case s.hs.installedTK != nil && enc == frameUnencrypted:
+		// The AP encrypts what it sends us once the keys are in place,
+		// like message 1/4 when it renews the pairwise key.
+		s.logIgnored("EAP", errors.New("unencrypted EAP packet although a pairwise key is installed"))
 		return nil
 	}
 	resp, res, err := s.eap.Handle(packet)
 	if _, fatal := errors.AsType[*eap.FatalError](err); fatal {
-		return leave(reason8021XAuthFailed, fmt.Errorf("EAP: %w", err))
+		return s.eapFailed(fmt.Errorf("EAP: %w", err))
 	}
 	if err != nil {
 		s.logIgnored("EAP", err)
@@ -434,14 +443,35 @@ func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) er
 		// before, the server has seen nothing but the outer identity.
 		switch {
 		case !s.eap.Started() && s.eap.Nakked():
-			return leave(reason8021XAuthFailed, fmt.Errorf("EAP-Failure after we asked for %s instead of the server's method: does the RADIUS server offer it?", s.eapMethod))
+			return s.eapFailed(fmt.Errorf("EAP-Failure after we asked for %s instead of the server's method: does the RADIUS server offer it?", s.eapMethod))
 		case !s.eap.Started():
-			return leave(reason8021XAuthFailed, fmt.Errorf("EAP-Failure before any method: did the RADIUS server reject the outer identity %q?", s.eapIdentity))
+			return s.eapFailed(fmt.Errorf("EAP-Failure before any method: did the RADIUS server reject the outer identity %q?", s.eapIdentity))
 		case !s.authorizedAt.IsZero():
-			return leave(reason8021XAuthFailed, fmt.Errorf("the RADIUS server rejected our reauthentication (%s)", s.eapMethod))
+			return s.eapFailed(fmt.Errorf("the RADIUS server rejected our reauthentication (%s)", s.eapMethod))
 		}
 		return leave(reason8021XAuthFailed, withCause(causeCredentials, fmt.Errorf("the RADIUS server rejected us (%s): wrong identity, password or certificate?", s.eapMethod)))
 	}
+	return nil
+}
+
+// eapFailed ends the EAP conversation that failed with err.
+// Before the connection is authorized, that ends the attempt.
+// After, the connection stays, with the keys it has:
+// where the kernel does not tell us whether a frame was encrypted
+// (see packetEAPOL), anyone in range can send in the AP's name
+// what makes a conversation fail.
+// An AP that means it disconnects us.
+func (s *session) eapFailed(err error) error {
+	if s.authorizedAt.IsZero() {
+		return leave(reason8021XAuthFailed, err)
+	}
+	// Ever more rarely: anyone in range may be able to cause this.
+	if s.eapGivenUp++; s.eapGivenUp&(s.eapGivenUp-1) == 0 {
+		s.logf("%v: giving up this EAP conversation (%d so far), the connection stays", err, s.eapGivenUp)
+	}
+	// The peer ignores an identity request while its method runs:
+	// the AP's next one has to start a new conversation.
+	s.eap.Close()
 	return nil
 }
 

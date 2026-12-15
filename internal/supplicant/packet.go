@@ -22,7 +22,15 @@ const etherTypeEAPOL = 0x888e
 // And nothing that tells a frame from the AP
 // from one that a host on the AP's wired network sent to us
 // with the AP's address as its source.
-// Without the PTK, such a host gets no further than message 1/4.
+// Without the PTK, such a host gets no further than message 1/4
+// and, with EAP, the start of a conversation.
+// Neither ends a connection that is authorized by itself:
+// an EAP conversation that fails is given up (see session.eapFailed).
+// But while such a conversation runs,
+// the peer does not answer the AP's own identity request,
+// and a forged EAP-Failure ends the AP's conversation:
+// whoever keeps that up through a reauthentication
+// gets the AP to disconnect us.
 //
 // The socket works with whole Ethernet frames,
 // so that we see where a frame was going:

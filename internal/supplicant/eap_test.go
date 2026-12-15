@@ -8,8 +8,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -72,8 +77,14 @@ type eapTest struct {
 }
 
 // startEAP runs a session on a WPA2-Enterprise network.
-// The AP's PMK is the first half of the MSK.
 func startEAP(t *testing.T, ctx context.Context) *eapTest {
+	et := newEAPTest(t)
+	et.start(ctx)
+	return et
+}
+
+// The AP's PMK is the first half of the MSK.
+func newEAPTest(t *testing.T) *eapTest {
 	st := newSessionTest(t)
 	msk := bytes.Repeat([]byte{0x4d}, 64)
 	peer := &fakeEAP{msk: msk}
@@ -81,7 +92,6 @@ func startEAP(t *testing.T, ctx context.Context) *eapTest {
 	st.s.hs.akm, st.s.hs.pmk = akm8021X, nil
 	st.s.join.n = &negotiation{akm: akm8021X}
 	st.s.eap, st.s.eapMethod, st.s.eapIdentity = peer, "EAP-TLS", "anonymous@example.org"
-	st.start(ctx)
 	return &eapTest{sessionTest: st, peer: peer}
 }
 
@@ -262,9 +272,114 @@ func TestSessionEAPFailures(t *testing.T) {
 	}
 }
 
-// A reauthentication that fails says nothing about the configuration:
-// the connection worked with it.
+// A reauthentication that fails does not end the connection.
+// Where EAPOL frames come over a packet socket,
+// anyone in range can send in the AP's name what makes one fail.
+// The keys in use stay, and the AP can ask again,
+// or disconnect us if it means it.
 func TestSessionEAPReauthenticationFails(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		requests []string
+		sends    int
+	}{
+		{"rejected", []string{"identity?", "our method", "failure"}, 2},
+		{"failure before the method", []string{"identity?", "failure"}, 1},
+		{"the server does not offer our method", []string{"identity?", "another method", "failure"}, 2},
+		{"a server we must not trust", []string{"identity?", "our method", "bad certificate"}, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				et := startEAP(t, t.Context())
+				et.connected()
+				et.authenticate()
+				et.frame(et.ap.message1())
+				et.ap.receiveMessage2(et.lastSent())
+				et.frame(et.ap.message3())
+				et.wantCalls("send in clear", "send in clear", "send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+				et.enc = encryptionUnknown
+				for _, r := range tt.requests {
+					et.request(r)
+				}
+				et.wantCalls(slices.Repeat([]string{"send"}, tt.sends)...)
+
+				et.ap.gtk.index = 2
+				et.frame(et.ap.groupMessage1())
+				et.wantCalls("send", "group key 2")
+
+				msk := bytes.Repeat([]byte{0x4e}, 64)
+				et.peer.msk, et.ap.pmk = msk, msk[:pmkLen]
+				et.authenticate()
+				et.frame(et.ap.message1())
+				et.ap.receiveMessage2(et.lastSent())
+				et.frame(et.ap.message3())
+				et.wantCalls("send", "send", "send", "send", "pairwise key")
+				et.leave()
+			})
+		})
+	}
+}
+
+// The real peer ignores an identity request while its method runs.
+// After a conversation that we gave up,
+// the AP's next identity request must start a new one.
+func TestSessionEAPAfterFailedReauthentication(t *testing.T) {
+	cert := testCert(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := (&eap.Config{Method: "peap", Identity: "alice@example.org", Password: "secret", CAFile: ca}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		et := newEAPTest(t)
+		et.s.eap = eap.NewPeer(settings, t.Logf)
+		givenUp := 0
+		et.s.logf = func(format string, v ...any) {
+			if strings.Contains(format, "giving up this EAP conversation") {
+				givenUp++
+			}
+			t.Logf(format, v...)
+		}
+		// As with a cached PMK: the 4-way handshake comes first.
+		et.s.hs.pmk = et.ap.pmk
+		et.enc = encryptionUnknown
+		et.start(t.Context())
+		et.connected()
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.wantCalls("send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+
+		const request, failure, identity, peap, start = 1, 4, 1, 25, 0x20
+		et.frame(eapolFrame(2, eapolEAP, []byte{request, 7, 0, 5, identity}))
+		et.frame(eapolFrame(2, eapolEAP, []byte{request, 8, 0, 6, peap, start}))
+		et.frame(eapolFrame(2, eapolEAP, []byte{failure, 8, 0, 4}))
+		et.wantCalls("send", "send")
+		et.frame(eapolFrame(2, eapolEAP, []byte{request, 9, 0, 5, identity}))
+		et.wantCalls("send")
+
+		// Whoever can make conversations fail must not fill the log:
+		// it says so the 1st, 2nd and 4th time.
+		for id := byte(10); id < 16; id += 2 {
+			et.frame(eapolFrame(2, eapolEAP, []byte{request, id, 0, 6, peap, start}))
+			et.frame(eapolFrame(2, eapolEAP, []byte{failure, id, 0, 4}))
+			et.frame(eapolFrame(2, eapolEAP, []byte{request, id + 1, 0, 5, identity}))
+			et.wantCalls("send", "send")
+		}
+		if givenUp != 3 {
+			t.Errorf("%d log lines about a failed conversation after 4 of them, want 3", givenUp)
+		}
+		et.leave()
+	})
+}
+
+// Once the pairwise key is installed, the AP's EAP packets come encrypted.
+// Anyone can send unencrypted ones, which must not reach the EAP peer:
+// they would start a conversation in the AP's name, and make it fail.
+func TestSessionEAPUnencrypted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		et := startEAP(t, t.Context())
 		et.connected()
@@ -272,11 +387,21 @@ func TestSessionEAPReauthenticationFails(t *testing.T) {
 		et.frame(et.ap.message1())
 		et.ap.receiveMessage2(et.lastSent())
 		et.frame(et.ap.message3())
+		et.wantCalls("send in clear", "send in clear", "send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+
+		for _, forged := range []string{"identity?", "another method", "failure"} {
+			et.request(forged)
+		}
+		et.wantCalls()
+		if et.peer.nakked {
+			t.Error("forged requests reached the EAP peer")
+		}
+
+		// The AP's own.
 		et.enc = frameEncrypted
-		et.request("identity?")
-		et.request("our method")
-		et.request("failure")
-		et.wantExit("the RADIUS server rejected our reauthentication (EAP-TLS)", causeAP)
+		et.authenticate()
+		et.wantCalls("send", "send")
+		et.leave()
 	})
 }
 

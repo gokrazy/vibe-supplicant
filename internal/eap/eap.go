@@ -231,7 +231,10 @@ func (p *Peer) request(pkt packet) ([]byte, error) {
 	}
 	if p.succeeded {
 		// A reauthentication starts with an identity request.
-		// A method error here would end a connection that has its keys.
+		// A method error here would end an attempt
+		// whose 4-way handshake has not completed,
+		// and later make the supplicant close this peer:
+		// the connection stays, the key of the conversation is gone.
 		return nil, fmt.Errorf("EAP request of type %d after %s succeeded, without an identity request", pkt.typ, p.cfg.name)
 	}
 	if pkt.typ != p.cfg.method.typ {

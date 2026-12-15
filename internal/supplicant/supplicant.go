@@ -27,6 +27,9 @@
 //     (OCSP, CRL).
 //   - PEAP's crypto binding is optional: a server can leave it out,
 //     and so can a man in the middle.
+//   - Where EAPOL frames come over a packet socket (brcmfmac),
+//     forged EAP packets can hold up or break a reauthentication,
+//     after which the AP disconnects us.
 //   - The last time we saw the clock right, which the state file keeps,
 //     has no upper bound: after a clock that ran ahead,
 //     every certificate is refused as expired until the file is corrected.
