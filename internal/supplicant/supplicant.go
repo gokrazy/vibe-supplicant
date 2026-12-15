@@ -21,7 +21,7 @@ import (
 )
 
 type Config struct {
-	Interface  string // must be up
+	Interface  string
 	SSID       string
 	Passphrase string
 
@@ -58,6 +58,8 @@ const (
 	// After this many attempts in a row that failed on our side, Run gives up:
 	// a restart of the process gets a fresh start.
 	maxLocalFailures = 10
+
+	radioOffPoll = 2 * time.Second // while the radio is switched off
 )
 
 // Run joins the network and stays connected until ctx is canceled.
@@ -102,10 +104,29 @@ type conn struct {
 
 func (c *conn) run(ctx context.Context) error {
 	b := newBackoff()
+	radioOff := false
 	for local := 0; ; {
 		res, err := c.connect(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, unix.ERFKILL) {
+			// Not a failure: someone switched the radio off,
+			// e.g. with a laptop's airplane mode.
+			if !radioOff {
+				c.logf("%v: waiting for it to be switched on", err)
+			}
+			radioOff = true
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(radioOffPoll):
+			}
+			continue
+		}
+		if radioOff {
+			c.logf("the radio is switched on again")
+			radioOff = false
 		}
 		c.finished(res)
 		if failedOnOurSide(res, err) {
@@ -239,6 +260,9 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
+	if err := linkUp(ifi.Name); err != nil {
+		return res, fmt.Errorf("bringing %s up: %w", ifi.Name, err)
+	}
 	nl, err := dialNL80211(ifi.Index)
 	if err != nil {
 		return res, err
@@ -253,6 +277,9 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	defer close(done)
 	forwarding.Go(func() { nl.forwardEvents(events, done) })
 
+	if err := nl.checkStation(); err != nil {
+		return res, fmt.Errorf("%s: %w", ifi.Name, err)
+	}
 	w, err := nl.wiphy()
 	if err != nil {
 		return res, err

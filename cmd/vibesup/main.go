@@ -1,6 +1,5 @@
 // Program vibesup joins a WPA2-PSK network and stays connected.
 //
-//	ip link set wlan0 up
 //	PASSPHRASE=… vibesup -interface wlan0 -ssid mynet
 package main
 

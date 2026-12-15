@@ -44,7 +44,7 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	scan_ssid=1'
 
 # What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey krack packet hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition wrong-passphrase"
+VIBESUP_ROWS="wpa2 capture rekey krack rfkill packet hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition wrong-passphrase"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -147,6 +147,7 @@ scenario unicode "UTF-8 SSID, 63-character passphrase with symbols" \
 scenario wpa1-wpa2 "WPA1+WPA2 mixed mode, TKIP group cipher" \
 	HOSTAPD_EXTRA="$(printf 'wpa=3\nwpa_pairwise=TKIP CCMP\nrsn_pairwise=CCMP')" EXPECT=no-AP
 scenario ap-restart "WPA2-PSK, AP restarts after connecting" RESTART_AP=1
+scenario rfkill "WPA2-PSK, the station's radio is switched off (rfkill) for 8 s" RFKILL=1 ONLY=vibesup
 scenario kick "WPA2-PSK, the AP drops the station after 35 s; it reconnects on the same channel" KICK=1
 scenario kick-move "WPA2-PSK, the AP restarts on another channel after 35 s" KICK=move
 scenario zombie "WPA2-PSK, the AP forgets the station after 35 s without telling it" ZOMBIE=1

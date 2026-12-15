@@ -42,6 +42,10 @@
 #                   (pairwise every 15 s, group every 10 s) to complete
 #   EAPOL=nl80211|packet  with STATION=vibesup: how to exchange EAPOL frames
 #   RESTART_AP=1    restart hostapd, expect a reconnect
+#   RFKILL=1        switch the station's radio off (rfkill) for 8 s,
+#                   expect a reconnect.
+#                   Not for wpa_supplicant, which does not find
+#                   its radio's rfkill switch in a network namespace
 #   KICK=1          let the connection last (35 s),
 #                   then make the AP drop the station: expect a reconnect
 #   KICK=move       the same, but the AP comes back on another channel
@@ -271,7 +275,7 @@ sudo ip addr add 10.77.0.1/24 dev "$AP_NET"
 
 # --- The station
 
-in_ns ip link set "$STA_DEV" up
+# The station brings the interface up itself.
 in_ns ip addr add 10.77.0.2/24 dev "$STA_DEV"
 wpa_supplicant_conf() {
 	WPAS_NETWORK=${WPAS_NETWORK:-${WPAS_REFERENCE:-}}
@@ -384,6 +388,22 @@ if [ "$OK" = 1 ] && [ "${RESTART_AP:-0}" = 1 ]; then
 	sleep 3
 	start_ap
 	wait_authorized 60
+	ping_both 3
+	CONNECTIONS=2
+fi
+if [ "$OK" = 1 ] && [ "${RFKILL:-0}" = 1 ]; then
+	echo "=== the station's radio is switched off (rfkill) for 8 s, as by a laptop's airplane mode"
+	rfkill() { in_ns sh -c "for f in /sys/class/ieee80211/$STA_PHY/rfkill*/soft; do echo $1 > \$f; done"; }
+	addr=$(sta_addr)
+	rfkill 1
+	# The AP may not have heard the station leave.
+	hostapd_cli deauthenticate "$addr" > /dev/null || true
+	# Longer than the station waits before it tries again (5 s).
+	sleep 8
+	[ -n "$(sudo ip netns pids vibesup)" ] || fail "the station gave up while the radio was off"
+	[ "$STATION" != vibesup ] || grep -q 'waiting for it to be switched on' "$LOGS/station.log" || fail "the station did not say that it waits for the radio"
+	rfkill 0
+	wait_authorized 30
 	ping_both 3
 	CONNECTIONS=2
 fi
