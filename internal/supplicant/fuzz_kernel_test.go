@@ -3,6 +3,7 @@ package supplicant
 import (
 	"bytes"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/mdlayher/genetlink"
@@ -13,6 +14,22 @@ import (
 // What comes from the kernel is often what an AP sent, or anyone in range:
 // scan results have the elements of beacons,
 // notifications have management frames.
+
+func FuzzReceived(f *testing.F) {
+	own := net.HardwareAddr{2, 0, 0, 0, 1, 0}
+	f.Add(slices.Concat([]byte(own), []byte{2, 0, 0, 0, 0, 0, 0x88, 0x8e, 1, 3, 0, 0}))
+	f.Add([]byte{2, 0, 0, 0, 1})
+	f.Fuzz(func(t *testing.T, frame []byte) {
+		from, payload, ok := received(frame, own)
+		if !ok {
+			return
+		}
+		if len(frame) < ethernetHeaderLen || !bytes.HasPrefix(frame, own) ||
+			!bytes.Equal(from, frame[6:12]) || !bytes.Equal(payload, frame[ethernetHeaderLen:]) {
+			t.Errorf("received(%x) = %v, %x", frame, from, payload)
+		}
+	})
+}
 
 func FuzzWiphy(f *testing.F) {
 	f.Add(encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
