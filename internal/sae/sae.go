@@ -27,12 +27,14 @@ func (c *commit) bytes() []byte {
 	return append(c.scalar.Bytes(modQ), c.element.Bytes()[1:]...) // without the 0x04 of SEC 1
 }
 
+// parseCommit checks the peer's commit (12.4.5.4):
+// a scalar greater than 1, and a point on the curve.
 func parseCommit(b []byte) (*commit, error) {
 	if len(b) != commitLen {
 		return nil, errors.New("SAE commit: wrong length")
 	}
 	scalar, err := bigmod.NewNat().SetBytes(b[:feLen], modQ)
-	if err != nil {
+	if err != nil || scalar.IsZero() == 1 || scalar.IsOne() == 1 {
 		return nil, errors.New("SAE commit: scalar out of range")
 	}
 	element, err := nistec.NewP256Point().SetBytes(append([]byte{4}, b[feLen:]...))
@@ -42,11 +44,13 @@ func parseCommit(b []byte) (*commit, error) {
 	return &commit{scalar: scalar, element: element}, nil
 }
 
+// randScalar returns a random scalar greater than 1.
 func randScalar() *bigmod.Nat {
 	b := make([]byte, feLen)
 	for {
 		rand.Read(b)
-		if n, err := bigmod.NewNat().SetBytes(b, modQ); err == nil {
+		n, err := bigmod.NewNat().SetBytes(b, modQ)
+		if err == nil && n.IsZero() == 0 && n.IsOne() == 0 {
 			return n
 		}
 	}
@@ -66,12 +70,20 @@ type side struct {
 }
 
 func newSide(pwe *nistec.P256Point) *side {
-	return newSideWith(pwe, randScalar(), randScalar())
+	for {
+		if s := newSideWith(pwe, randScalar(), randScalar()); s != nil {
+			return s
+		}
+	}
 }
 
-// newSideWith computes our commit (12.4.5.3).
+// newSideWith computes our commit (12.4.5.3),
+// or returns nil if private and mask do not make a valid one.
 func newSideWith(pwe *nistec.P256Point, private, mask *bigmod.Nat) *side {
 	scalar := bigmod.NewNat().Mod(private, modQ).Add(mask, modQ)
+	if scalar.IsZero() == 1 || scalar.IsOne() == 1 {
+		return nil
+	}
 	element, err := nistec.NewP256Point().ScalarMult(pwe, mask.Bytes(modQ))
 	if err != nil {
 		panic(err)

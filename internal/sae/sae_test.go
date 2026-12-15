@@ -253,6 +253,8 @@ func TestParseCommit(t *testing.T) {
 		want string
 	}{
 		{"Short", valid[1:], "length"},
+		{"ScalarZero", with(func(b []byte) { clear(b[:feLen]) }), "scalar"},
+		{"ScalarOne", with(func(b []byte) { clear(b[:feLen]); b[feLen-1] = 1 }), "scalar"},
 		{"ScalarQ", with(func(b []byte) { copy(b, modQ.Nat().Bytes(modQ)) }), "scalar"},
 		{"NotOnCurve", with(func(b []byte) { b[len(b)-1] ^= 1 }), "curve"},
 		{"XIsP", with(func(b []byte) { copy(b[feLen:], modP.Nat().Bytes(modP)) }), "curve"},
@@ -260,6 +262,29 @@ func TestParseCommit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := parseCommit(tt.b); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("parseCommit() = %v, want error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestOwnScalar checks that random numbers
+// which add up to a scalar of 0 or 1 are drawn again (12.4.5.3).
+func TestOwnScalar(t *testing.T) {
+	pwe := j10PWE(t)
+	n := func(v uint) *bigmod.Nat { return bigmod.NewNat().SetUint(v).ExpandFor(modQ) }
+	minus := func(v uint) *bigmod.Nat { return n(0).Sub(n(v), modQ) }
+	for _, tt := range []struct {
+		name          string
+		private, mask *bigmod.Nat
+		valid         bool
+	}{
+		{"Zero", n(5), minus(5), false},
+		{"One", n(5), minus(4), false},
+		{"Two", n(5), minus(3), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if valid := newSideWith(pwe, tt.private, tt.mask) != nil; valid != tt.valid {
+				t.Errorf("commit made: %v, want %v", valid, tt.valid)
 			}
 		})
 	}
