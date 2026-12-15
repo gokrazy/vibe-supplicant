@@ -31,6 +31,9 @@ type nl80211 struct {
 	ifindex  uint32
 	events   *genetlink.Conn
 	commands *genetlink.Conn
+
+	// Why the kernel does not pass us SA Query responses (nil: it does).
+	saQueryErr error
 }
 
 func dialNL80211(ifindex int) (*nl80211, error) {
@@ -56,6 +59,9 @@ func dialNL80211(ifindex int) (*nl80211, error) {
 	nl.events.SetReadBuffer(256 << 10)
 	nl.events.SetOption(netlink.ExtendedAcknowledge, true)
 	nl.commands.SetOption(netlink.ExtendedAcknowledge, true)
+	// Before the socket joins a group:
+	// until then, the kernel's acknowledgement is all it receives.
+	nl.saQueryErr = nl.registerFrames(frameControlAction, []byte{categorySAQuery, saQueryActionResponse})
 	if err := nl.joinGroup("mlme"); err != nil { // connected, disconnected
 		nl.close()
 		return nil, err
@@ -413,6 +419,32 @@ func (nl *nl80211) installGroupKey(g *groupKey) error {
 			ae.Bytes(unix.NL80211_KEY_SEQ, g.rsc[:])
 			return nil
 		})
+	})
+}
+
+// registerFrames asks the kernel to pass management frames of the type
+// frameControl whose body starts with match to the events socket,
+// as NL80211_CMD_FRAME events.
+// The kernel refuses if the driver cannot send management frames.
+func (nl *nl80211) registerFrames(frameControl uint16, match []byte) error {
+	msg, err := nl.message(unix.NL80211_CMD_REGISTER_FRAME, func(ae *netlink.AttributeEncoder) {
+		ae.Uint16(unix.NL80211_ATTR_FRAME_TYPE, frameControl)
+		ae.Bytes(unix.NL80211_ATTR_FRAME_MATCH, match)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = nl.events.Execute(msg, nl.family.ID, netlink.Request|netlink.Acknowledge)
+	return err
+}
+
+// sendFrame sends a management frame on the channel of the connection.
+// With management frame protection,
+// the kernel protects the ones that need it, e.g. an SA Query.
+func (nl *nl80211) sendFrame(frame []byte) error {
+	return nl.command(unix.NL80211_CMD_FRAME, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_FRAME, frame)
+		ae.Flag(unix.NL80211_ATTR_DONT_WAIT_FOR_ACK, true)
 	})
 }
 

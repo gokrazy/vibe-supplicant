@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"bytes"
+	"net"
 	"testing"
 
 	"github.com/mdlayher/genetlink"
@@ -32,6 +33,9 @@ func FuzzEventFromMessage(f *testing.F) {
 	f.Add(uint8(unix.NL80211_CMD_DISCONNECT), with(func(ae *netlink.AttributeEncoder) {
 		ae.Uint16(unix.NL80211_ATTR_REASON_CODE, 3)
 	}))
+	f.Add(uint8(unix.NL80211_CMD_FRAME), with(func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_FRAME, make([]byte, mgmtHeaderLen+4))
+	}))
 	f.Fuzz(func(t *testing.T, cmd uint8, data []byte) {
 		ev, ok := eventFromMessage(genetlink.Message{Header: genetlink.Header{Command: cmd}, Data: data}, ifindex)
 		if !ok {
@@ -46,6 +50,35 @@ func FuzzEventFromMessage(f *testing.F) {
 		}
 		if ev.frame != nil && (!bytes.Equal(ev.frame, a[unix.NL80211_ATTR_FRAME]) || !bytes.Equal(ev.from, a[unix.NL80211_ATTR_MAC])) {
 			t.Errorf("EAPOL frame %x from %x, the message has %x from %x", ev.frame, ev.from, a[unix.NL80211_ATTR_FRAME], a[unix.NL80211_ATTR_MAC])
+		}
+	})
+}
+
+// Only an SA Query response from the AP
+// with the transaction ID of one of our requests is an answer.
+func FuzzAnsweredBy(f *testing.F) {
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 0}
+	own := net.HardwareAddr{2, 0, 0, 0, 1, 0}
+	var q saQuery
+	req := q.request(ap, own)
+	id := req[len(req)-2:]
+	resp := bytes.Clone(req)
+	copy(resp[sourceAddrOffset:], ap)
+	resp[mgmtHeaderLen+1] = saQueryActionResponse
+	if !q.answeredBy(resp, ap) {
+		f.Fatalf("answeredBy(%x) = false for the AP's response", resp)
+	}
+	f.Add(resp)
+	f.Add(req)
+	f.Add(resp[:mgmtHeaderLen+3])
+	f.Fuzz(func(t *testing.T, frame []byte) {
+		if !q.answeredBy(frame, ap) {
+			return
+		}
+		if len(frame) < mgmtHeaderLen+4 ||
+			!bytes.Equal(frame[sourceAddrOffset:sourceAddrOffset+6], ap) ||
+			!bytes.Equal(frame[mgmtHeaderLen:mgmtHeaderLen+4], []byte{categorySAQuery, saQueryActionResponse, id[0], id[1]}) {
+			t.Errorf("answeredBy(%x) = true", frame)
 		}
 	})
 }

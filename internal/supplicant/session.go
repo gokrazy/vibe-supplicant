@@ -18,6 +18,7 @@ type driver interface {
 	installGroupKey(g *groupKey) error
 	authorize(ap net.HardwareAddr) error
 	disconnect(reason uint16) error
+	sendFrame(frame []byte) error // a management frame
 }
 
 // session is one connection, from the request to connect until it ends.
@@ -34,6 +35,11 @@ type session struct {
 	hs   *handshake
 	send func(frame []byte, inClear bool) error
 	logf func(string, ...any)
+	// saQuery: we use management frame protection,
+	// and the kernel passes us the AP's SA Query responses.
+	// Without them, every query would end the connection,
+	// and anyone could make us reconnect with one frame.
+	saQuery bool
 
 	// state
 	authorizedAt time.Time // zero: not yet
@@ -229,18 +235,33 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 
 // untilDisconnected keeps the connection's keys current.
 func (s *session) untilDisconnected() error {
+	var asked time.Time
 	for {
 		ev, err := s.next(time.Time{})
 		if err != nil {
 			return err
 		}
-		if ev.frame == nil {
-			continue
+		unprotected := ev.cmd == unix.NL80211_CMD_UNPROT_DEAUTHENTICATE || ev.cmd == unix.NL80211_CMD_UNPROT_DISASSOCIATE
+		if unprotected && s.saQuery && s.lostUs(ev) && time.Since(asked) >= saQueryMinInterval {
+			asked = time.Now()
+			err = s.askAP()
+		} else {
+			err = s.whileConnected(ev)
 		}
-		if _, err := s.handleKey(&ev); err != nil {
+		if err != nil {
 			return err
 		}
 	}
+}
+
+// whileConnected reacts to what happens to an authorized connection:
+// the AP renews keys.
+func (s *session) whileConnected(ev event) error {
+	if ev.frame == nil {
+		return nil
+	}
+	_, err := s.handleKey(&ev)
+	return err
 }
 
 // handleKey reacts to an EAPOL-Key frame from the AP.

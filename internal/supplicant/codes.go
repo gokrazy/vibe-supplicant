@@ -9,6 +9,8 @@ type reasonCode uint16
 const (
 	reasonUnspecified          = 1
 	reasonDeauthLeaving        = 3
+	reasonClass2FromNonauth    = 6
+	reasonClass3FromNonassoc   = 7
 	reason4WayHandshakeTimeout = 15
 	reasonIEIn4WayDiffers      = 17
 	reasonInvalidGroupCipher   = 18

@@ -298,16 +298,20 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		c.logf("exchanging EAPOL frames via a packet socket")
 	}
 
+	if ap.n.mfp && nl.saQueryErr != nil {
+		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", nl.saQueryErr)
+	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
 	if err := nl.connect(ap, overNL80211); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
 	res.ap = ap.bssid
 	s := &session{
-		drv:  nl,
-		ap:   ap.bssid,
-		send: send,
-		logf: c.logf,
+		drv:     nl,
+		ap:      ap.bssid,
+		send:    send,
+		logf:    c.logf,
+		saQuery: ap.n.mfp && nl.saQueryErr == nil,
 		hs: &handshake{
 			pmk:    c.pmk,
 			aa:     ap.bssid,

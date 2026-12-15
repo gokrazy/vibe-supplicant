@@ -1,8 +1,10 @@
 package supplicant
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -19,9 +21,10 @@ import (
 type fakeDriver struct {
 	// The fake clock of synctest does not order the test's accesses
 	// before a timer's in the session for the race detector.
-	mu    sync.Mutex
-	calls []string
-	fail  map[string]error // by call
+	mu     sync.Mutex
+	calls  []string
+	fail   map[string]error // by call
+	frames [][]byte         // management frames sent
 }
 
 func (d *fakeDriver) call(name string) error {
@@ -42,6 +45,12 @@ func (d *fakeDriver) disconnect(reason uint16) error {
 	return d.call(fmt.Sprintf("disconnect %d", reason))
 }
 
+func (d *fakeDriver) sendFrame(frame []byte) error {
+	err := d.call("frame")
+	d.frames = append(d.frames, frame) // after call: it locks
+	return err
+}
+
 type sessionTest struct {
 	t      *testing.T
 	ap     *testAP
@@ -57,8 +66,12 @@ type sessionTest struct {
 // It must be called within a synctest bubble.
 func startSession(t *testing.T, ctx context.Context) *sessionTest {
 	st := newSessionTest(t)
-	go func() { st.errc <- st.s.run(ctx, st.events) }()
+	st.start(ctx)
 	return st
+}
+
+func (st *sessionTest) start(ctx context.Context) {
+	go func() { st.errc <- st.s.run(ctx, st.events) }()
 }
 
 func newSessionTest(t *testing.T) *sessionTest {
@@ -133,6 +146,13 @@ func (st *sessionTest) wantExit(substr string, want cause) {
 	case <-time.After(time.Minute):
 		st.t.Fatal("run() did not return")
 	}
+}
+
+// leave ends the session.
+func (st *sessionTest) leave() {
+	st.t.Helper()
+	st.events <- disconnect(reasonDeauthLeaving, true)
+	st.wantExit("disconnected by the AP", causeAP)
 }
 
 // handshake gets the session authorized.
@@ -216,8 +236,7 @@ func TestSessionForgedMessage1(t *testing.T) {
 		st.frame(forged.marshal())
 		st.frame(st.ap.message3())
 		st.wantCalls("send in clear", "send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
-		st.events <- disconnect(reasonDeauthLeaving, true)
-		st.wantExit("disconnected by the AP", causeAP)
+		st.leave()
 	})
 }
 
@@ -360,5 +379,131 @@ func TestSessionDisconnectedByKernel(t *testing.T) {
 		st.events <- disconnect(4, false)
 		st.wantExit("disconnected by the kernel or the driver, reason: 4", causeAP)
 		st.wantCalls()
+	})
+}
+
+// mgmtFrame returns a management frame from src to the station.
+func (st *sessionTest) mgmtFrame(frameControl uint16, src net.HardwareAddr, body ...byte) []byte {
+	b := binary.LittleEndian.AppendUint16(nil, frameControl)
+	b = append(b, 0, 0)
+	b = append(append(append(b, st.ap.sta...), src...), st.ap.addr...)
+	return append(append(b, 0, 0), body...)
+}
+
+// unprotected delivers a deauthentication that the kernel ignored.
+func (st *sessionTest) unprotected(src net.HardwareAddr, reason byte) {
+	const deauth = 0x00c0
+	st.events <- event{cmd: unix.NL80211_CMD_UNPROT_DEAUTHENTICATE, attrs: attrs{
+		unix.NL80211_ATTR_FRAME: st.mgmtFrame(deauth, src, reason, 0),
+	}}
+}
+
+// lastQuery returns the transaction ID of the last SA Query request.
+func (st *sessionTest) lastQuery() []byte {
+	st.t.Helper()
+	synctest.Wait()
+	st.drv.mu.Lock()
+	defer st.drv.mu.Unlock()
+	if len(st.drv.frames) == 0 {
+		st.t.Fatal("no SA query sent")
+	}
+	f := st.drv.frames[len(st.drv.frames)-1]
+	want := []byte{0xd0, 0, 0, 0} // action frame
+	want = append(append(append(want, st.ap.addr...), st.ap.sta...), st.ap.addr...)
+	want = append(want, 0, 0, categorySAQuery, saQueryActionRequest)
+	if len(f) != len(want)+2 || !bytes.Equal(f[:len(want)], want) {
+		st.t.Fatalf("SA query = %x, want %x and a transaction ID", f, want)
+	}
+	return f[len(want):]
+}
+
+func (st *sessionTest) answer(src net.HardwareAddr, id []byte) {
+	st.events <- event{cmd: unix.NL80211_CMD_FRAME, attrs: attrs{
+		unix.NL80211_ATTR_FRAME: st.mgmtFrame(frameControlAction, src, categorySAQuery, saQueryActionResponse, id[0], id[1]),
+	}}
+}
+
+// With management frame protection, the kernel ignores an unprotected
+// deauthentication. We ask the AP whether it sent it.
+func TestSessionSAQuery(t *testing.T) {
+	attacker := net.HardwareAddr{2, 0, 0, 0, 0, 0x66}
+	begin := func(t *testing.T) *sessionTest {
+		st := newSessionTest(t)
+		st.s.saQuery = true
+		st.start(t.Context())
+		st.handshake()
+		return st
+	}
+	synctest.Test(t, func(t *testing.T) {
+		st := begin(t)
+		// Not what an AP sends that lost us, or not from the AP's address.
+		st.unprotected(st.ap.addr, reasonDeauthLeaving)
+		st.unprotected(attacker, reasonClass3FromNonassoc)
+		st.wantCalls()
+
+		st.unprotected(st.ap.addr, reasonClass3FromNonassoc)
+		first := st.lastQuery()
+		st.wantCalls("frame")
+		// Only the AP's answer counts, and only to our question.
+		st.answer(attacker, first)
+		st.answer(st.ap.addr, []byte{first[0] + 1, first[1]})
+		// The connection goes on meanwhile.
+		st.ap.gtk.index = 2
+		st.frame(st.ap.groupMessage1())
+		st.wantCalls("send", "group key 2")
+		time.Sleep(saQueryRetryTimeout)
+		second := st.lastQuery()
+		st.wantCalls("frame")
+		if bytes.Equal(first, second) {
+			t.Errorf("both SA queries have the transaction ID %x", first)
+		}
+		// An answer to any of our requests counts.
+		st.answer(st.ap.addr, first)
+		time.Sleep(time.Minute)
+		st.wantCalls()
+
+		// A flood of forged frames must not make us flood the AP.
+		st.unprotected(st.ap.addr, reasonClass2FromNonauth)
+		st.answer(st.ap.addr, st.lastQuery())
+		st.unprotected(st.ap.addr, reasonClass2FromNonauth)
+		time.Sleep(saQueryMinInterval - time.Second)
+		st.unprotected(st.ap.addr, reasonClass2FromNonauth)
+		st.wantCalls("frame")
+		time.Sleep(time.Second)
+		st.unprotected(st.ap.addr, reasonClass2FromNonauth)
+		st.answer(st.ap.addr, st.lastQuery())
+		st.wantCalls("frame")
+		st.leave()
+	})
+	t.Run("no answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := begin(t)
+			st.unprotected(st.ap.addr, reasonClass3FromNonassoc)
+			st.wantExit("did not answer our SA query", causeAP)
+			st.wantCalls("frame", "frame", "frame", "frame", "frame", "disconnect 3")
+		})
+	})
+	t.Run("sending fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := newSessionTest(t)
+			st.s.saQuery = true
+			st.drv.fail["frame"] = errors.New("no buffer space")
+			st.start(t.Context())
+			st.handshake()
+			st.unprotected(st.ap.addr, reasonClass3FromNonassoc)
+			st.wantExit("did not answer our SA query", causeAP)
+		})
+	})
+	// Without the AP's answers reaching us,
+	// every query would end the connection.
+	t.Run("cannot ask", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := startSession(t, t.Context())
+			st.handshake()
+			st.unprotected(st.ap.addr, reasonClass3FromNonassoc)
+			time.Sleep(time.Minute)
+			st.wantCalls()
+			st.leave()
+		})
 	})
 }
