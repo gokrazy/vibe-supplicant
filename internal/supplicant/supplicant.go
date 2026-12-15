@@ -289,8 +289,15 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	defer close(done)
 	forwarding.Go(func() { nl.forwardEvents(events, done) })
 
-	if err := nl.checkStation(); err != nil {
+	left, err := nl.checkStation()
+	if err != nil {
 		return res, fmt.Errorf("%s: %w", ifi.Name, err)
+	}
+	if left != nil {
+		c.logf("%s is connected to %q, by another program: disconnecting", ifi.Name, left)
+		if err := nl.takeOver(ctx); err != nil {
+			return res, err
+		}
 	}
 	w, err := nl.wiphy()
 	if err != nil {
