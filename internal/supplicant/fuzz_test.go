@@ -50,7 +50,8 @@ func FuzzParseKeyData(f *testing.F) {
 	})
 }
 
-// FuzzHandle feeds a frame to a handshake of each AKM
+// FuzzHandle feeds a frame to a handshake of each AKM,
+// those of WPA2/WPA3-Enterprise included,
 // in one of three states:
 // new, after message 1/4, and after a completed 4-way handshake.
 // Whatever the frame is, handle must not panic,
@@ -63,9 +64,10 @@ func FuzzHandle(f *testing.F) {
 	ap.receiveMessage2(mustHandle(f, sta, m1).reply)
 	f.Add(ap.message3())
 	f.Add(ap.groupMessage1())
+	all := slices.Concat(akms, akmsEAP)
 	f.Fuzz(func(t *testing.T, frame []byte) {
-		for i := range 3 * len(akms) {
-			state, akm := i%3, akms[i/3]
+		for i := range 3 * len(all) {
+			state, akm := i%3, all[i/3]
 			ap, sta := newTestPairWith(t, akm)
 			if state >= 1 {
 				ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)

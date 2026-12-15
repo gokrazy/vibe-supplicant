@@ -188,6 +188,11 @@ func (st *sessionTest) leave() {
 // handshake gets the session authorized.
 func (st *sessionTest) handshake() {
 	st.connected()
+	st.handshake2()
+}
+
+// handshake2 gets an associated session authorized.
+func (st *sessionTest) handshake2() {
 	st.frame(st.ap.message1())
 	st.ap.receiveMessage2(st.lastSent())
 	st.frame(st.ap.message3())

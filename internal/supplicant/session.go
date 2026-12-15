@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gokrazy/vibe-supplicant/internal/eap"
 	"github.com/gokrazy/vibe-supplicant/internal/sae"
 	"golang.org/x/sys/unix"
 )
@@ -59,6 +60,12 @@ type session struct {
 	// answers with a deauthentication (nil: we send none), see sendAPProbe.
 	probeAP func() error
 
+	// eap is our side of EAP with the network's RADIUS server
+	// (nil: not a WPA2/WPA3-Enterprise network).
+	// eapMethod and eapIdentity (the one sent in the clear) are for messages.
+	eap                    eapPeer
+	eapMethod, eapIdentity string
+
 	// sae is our SAE exchange with the AP, before we associate
 	// (nil: none, the kernel or the firmware authenticates).
 	// newSAE starts one each time the firmware asks us to do SAE for it.
@@ -74,10 +81,31 @@ type session struct {
 	events       <-chan event
 }
 
+// eapPeer is what the session needs of *eap.Peer.
+type eapPeer interface {
+	Handle(packet []byte) (resp []byte, _ eap.Result, _ error)
+	MSK() []byte
+	Started() bool
+	Nakked() bool
+	Close()
+}
+
 const (
 	// For the association and the first 4-way handshake,
 	// the AP's retransmissions included. Arbitrary.
 	handshakeTimeout = 15 * time.Second
+	// With EAP, that includes the conversation with the RADIUS server:
+	// a dozen round trips, with eduroam to the user's institution,
+	// and a server that may take its time to check a password.
+	// wpa_supplicant allows 70 s as well.
+	eapHandshakeTimeout = 70 * time.Second
+	// How long after the association we wait for the AP to start EAP
+	// before we ask it to with an EAPOL-Start (hostapd starts at once),
+	// and how long between those, of which we send up to maxEAPOLStarts.
+	// The count is 802.1X's (maxStart).
+	// Its interval of 30 s would not fit eapHandshakeTimeout three times.
+	eapolStartDelay = 2 * time.Second
+	maxEAPOLStarts  = 3
 	// For the kernel to confirm our disconnect. Arbitrary.
 	disconnectWait = time.Second
 )
@@ -85,7 +113,12 @@ const (
 // run follows the connection until it ends, or until ctx is canceled.
 func (s *session) run(ctx context.Context, events <-chan event) error {
 	s.ctx, s.events = ctx, events
-	deadline := time.Now().Add(handshakeTimeout)
+	timeout := handshakeTimeout
+	if s.eap != nil {
+		timeout = eapHandshakeTimeout
+		defer s.eap.Close()
+	}
+	deadline := time.Now().Add(timeout)
 	join := s.untilAssociated
 	switch {
 	case s.join.n.external:
@@ -177,7 +210,8 @@ func (s *session) receive(deadline time.Time) (event, error) {
 // disconnected says why the kernel disconnected us.
 func (s *session) disconnected(ev event) error {
 	reason, _ := ev.attrs.uint16(unix.NL80211_ATTR_REASON_CODE)
-	if reason == reason4WayHandshakeTimeout && s.authorizedAt.IsZero() {
+	// With EAP, the PMK is not ours to get wrong.
+	if reason == reason4WayHandshakeTimeout && s.authorizedAt.IsZero() && s.eap == nil {
 		// The AP could not verify the MIC of our message 2/4.
 		return withCause(causeCredentials, errors.New("the AP gave up on the 4-way handshake: wrong passphrase?"))
 	}
@@ -281,14 +315,37 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 	if s.join.n.offload {
 		return s.untilFirmwareAuthorized(deadline)
 	}
-	s.logf("associated with %v, waiting for the 4-way handshake", s.ap)
+	// With EAP: when to ask the AP to start it (zero: not),
+	// how often we did, and whether the AP sent an EAP packet.
+	var startAt time.Time
+	starts, heard := 0, false
+	if s.eap != nil {
+		s.logf("associated with %v, waiting for EAP", s.ap)
+		startAt = time.Now().Add(eapolStartDelay)
+	} else {
+		s.logf("associated with %v, waiting for the 4-way handshake", s.ap)
+	}
 	for {
 		ev := early
 		if ev == nil {
-			got, err := s.next(deadline)
+			got, err := s.next(soonest(deadline, startAt))
 			switch {
+			case err == errDeadline && due(startAt):
+				startAt = time.Time{}
+				if starts == maxEAPOLStarts {
+					continue
+				}
+				// EAPOL version 1, which every AP accepts
+				// (wpa_supplicant's default, too).
+				s.logf("the AP has not started EAP: sending EAPOL-Start")
+				if err := s.send(eapolFrame(1, eapolStart, nil), true); err != nil {
+					return leave(reasonUnspecified, local(fmt.Errorf("sending EAPOL-Start: %w", err)))
+				}
+				starts++
+				startAt = time.Now().Add(eapolStartDelay)
+				continue
 			case err == errDeadline:
-				return leave(reason4WayHandshakeTimeout, errors.New("the 4-way handshake did not complete in time"))
+				return leave(reason4WayHandshakeTimeout, s.keysTimedOut(heard))
 			case err != nil:
 				return err
 			}
@@ -296,6 +353,13 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 		}
 		early = nil
 		if ev.frame == nil {
+			continue
+		}
+		if version, typ, packet, err := parseEAPOL(ev.frame); err == nil && typ == eapolEAP {
+			heard, startAt = true, time.Time{}
+			if err := s.handleEAP(version, packet, ev.enc); err != nil {
+				return err
+			}
 			continue
 		}
 		done, err := s.handleKey(ev)
@@ -311,6 +375,66 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 			return nil
 		}
 	}
+}
+
+// keysTimedOut says how far we got
+// when the time for EAP and the 4-way handshake ran out.
+func (s *session) keysTimedOut(heard bool) error {
+	switch {
+	case s.eap != nil && !heard:
+		return errors.New("the AP did not start EAP in time")
+	case s.eap != nil && s.hs.pmk == nil && !s.eap.Started():
+		return errors.New("EAP did not complete in time (the RADIUS server did not answer?)")
+	case s.eap != nil && s.hs.pmk == nil:
+		return fmt.Errorf("%s did not complete in time (the RADIUS server did not answer?)", s.eapMethod)
+	}
+	return errors.New("the 4-way handshake did not complete in time")
+}
+
+// handleEAP reacts to an EAP packet from the AP,
+// which relays between us and the RADIUS server.
+// Our response goes back in the EAPOL version of the request.
+func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) error {
+	if s.eap == nil {
+		s.logIgnored("EAP", errors.New("not a WPA2/WPA3-Enterprise network"))
+		return nil
+	}
+	resp, res, err := s.eap.Handle(packet)
+	if _, fatal := errors.AsType[*eap.FatalError](err); fatal {
+		return leave(reason8021XAuthFailed, fmt.Errorf("EAP: %w", err))
+	}
+	if err != nil {
+		s.logIgnored("EAP", err)
+		return nil
+	}
+	if resp != nil {
+		if err := s.send(eapolFrame(version, eapolEAP, resp), s.hs.inClear(enc)); err != nil {
+			return leave(reasonUnspecified, local(fmt.Errorf("sending the EAP response: %w", err)))
+		}
+	}
+	switch res {
+	case eap.Succeeded:
+		// The first half of the MSK is the PMK (IEEE 802.11-2020, 12.7.1.3).
+		s.hs.pmk = s.eap.MSK()[:pmkLen]
+		if s.authorizedAt.IsZero() {
+			s.logf("EAP authentication (%s) succeeded, waiting for the 4-way handshake", s.eapMethod)
+		} else {
+			s.logf("EAP reauthentication (%s) succeeded", s.eapMethod)
+		}
+	case eap.Failed:
+		// Only once the method started can the failure be about our credentials:
+		// before, the server has seen nothing but the outer identity.
+		switch {
+		case !s.eap.Started() && s.eap.Nakked():
+			return leave(reason8021XAuthFailed, fmt.Errorf("EAP-Failure after we asked for %s instead of the server's method: does the RADIUS server offer it?", s.eapMethod))
+		case !s.eap.Started():
+			return leave(reason8021XAuthFailed, fmt.Errorf("EAP-Failure before any method: did the RADIUS server reject the outer identity %q?", s.eapIdentity))
+		case !s.authorizedAt.IsZero():
+			return leave(reason8021XAuthFailed, fmt.Errorf("the RADIUS server rejected our reauthentication (%s)", s.eapMethod))
+		}
+		return leave(reason8021XAuthFailed, withCause(causeCredentials, fmt.Errorf("the RADIUS server rejected us (%s): wrong identity, password or certificate?", s.eapMethod)))
+	}
+	return nil
 }
 
 func (s *session) authorizedNow() {
@@ -389,6 +513,10 @@ func (s *session) untilDisconnected() error {
 func (s *session) whileConnected(ev event) error {
 	if ev.frame == nil {
 		return nil
+	}
+	// The AP may ask us to authenticate again at any time.
+	if version, typ, packet, err := parseEAPOL(ev.frame); err == nil && typ == eapolEAP {
+		return s.handleEAP(version, packet, ev.enc)
 	}
 	_, err := s.handleKey(&ev)
 	return err

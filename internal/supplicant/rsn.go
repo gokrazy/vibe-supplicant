@@ -178,6 +178,7 @@ func (n *negotiation) String() string {
 // capabilities is what we can do, apart from what an AP offers.
 type capabilities struct {
 	ciphers     []uint32 // the driver's (see supports)
+	eap         bool     // the configuration is for WPA2/WPA3-Enterprise
 	mfpOptional bool     // see labor.mfpOptional
 	// rsnOverriding: we use an AP's RSN override elements
 	// (see labor.rsnOverriding).
@@ -260,6 +261,8 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 		switch {
 		case !slices.Contains(ri.akms, a.suite):
 			return false
+		case a.eap:
+			return true
 		case a.h2e:
 			return can.sae.hashToElement() && possible && offersH2E(apRSNXE)
 		case a.sae:
@@ -268,7 +271,10 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 		return can.psk
 	}
 	preference := akms
-	if can.pskFirst {
+	switch {
+	case can.eap:
+		preference = akmsEAP
+	case can.pskFirst:
 		preference = akmsPSKFirst
 	}
 	i := slices.IndexFunc(preference, usable)
@@ -307,7 +313,17 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 
 // whyNot says why we cannot use the AKMs that an AP offers and we implement.
 func whyNot(ri *rsnInfo, can capabilities, mfpPossible bool) string {
+	enterprise := slices.ContainsFunc(akmsEAP, func(a *akm) bool { return slices.Contains(ri.akms, a.suite) })
+	switch {
+	case can.eap && slices.Contains(ri.akms, akm8021XSuiteB192):
+		return " (WPA3-Enterprise 192-bit mode is not implemented)"
+	case can.eap:
+		return " (the configuration is for WPA2/WPA3-Enterprise, which the network does not offer)"
+	}
 	var why string
+	if enterprise {
+		why += "; 802.1X: WPA2/WPA3-Enterprise needs an EAP configuration"
+	}
 	sae, extKey := slices.Contains(ri.akms, akmSAE.suite), slices.Contains(ri.akms, akmSAEExtKey.suite)
 	switch {
 	case !sae && !extKey:

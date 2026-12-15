@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -187,7 +188,7 @@ func wantFatal(t *testing.T, sta *handshake, frame []byte, substr string) {
 var cmpResponse = cmp.AllowUnexported(response{}, groupKey{})
 
 func TestHandshakes(t *testing.T) {
-	for _, akm := range akms {
+	for _, akm := range slices.Concat(akms, akmsEAP) {
 		t.Run(akm.name, func(t *testing.T) { testHandshakes(t, akm) })
 	}
 }

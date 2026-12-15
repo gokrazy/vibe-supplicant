@@ -167,6 +167,8 @@ fi
 
 cleanup() {
 	set +e
+	# It has the password of the RADIUS server's user.
+	[ -n "${RADIUS_DIR:-}" ] && rm -f "$LOGS/eap.json"
 	sudo ip netns pids vibesup 2>/dev/null | xargs -r sudo kill
 	[ -n "${HOSTAPD_PID:-}" ] && sudo kill "$HOSTAPD_PID"
 	[ -n "${TCPDUMP_PID:-}" ] && sudo kill "$TCPDUMP_PID"
@@ -314,6 +316,14 @@ wpa_supplicant_conf() {
 	printf '\tidentity="%s"\n\tpassword="%s"\n\tca_cert="%s"\n\tdomain_suffix_match="%s"\n%s\n}\n' \
 		"$EAP_IDENTITY" "$TRY_PASSPHRASE" "$EAP_CERTS/ca.pem" "$EAP_SERVER_NAME" "$WPAS_NETWORK"
 }
+# vibesup_eap prints the EAP settings of vibesup (see eap.Config).
+vibesup_eap() {
+	case $EAP in
+	tls*) method=tls ;;
+	esac
+	printf '{"method": "%s", "identity": "%s",\n' "$method" "$EAP_IDENTITY"
+	printf ' "client_cert_file": "%s", "client_key_file": "%s"}\n' "$EAP_CERTS/alice.pem" "$EAP_CERTS/alice.key"
+}
 start_station() {
 	case "$STATION" in
 	vibesup)
@@ -321,7 +331,13 @@ start_station() {
 		[ "$HIDDEN" = 1 ] && flags="$flags -hidden"
 		[ "${NO_PTK_REKEY:-0}" = 1 ] && flags="$flags -no-ptk-rekey"
 		[ -n "${EAPOL:-}" ] && flags="$flags -eapol=$EAPOL"
-		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
+		passphrase=$TRY_PASSPHRASE
+		if [ -n "$EAP" ]; then
+			vibesup_eap > "$LOGS/eap.json"
+			flags="$flags -eap=$LOGS/eap.json"
+			passphrase=
+		fi
+		in_ns env PASSPHRASE="$passphrase" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
 		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"

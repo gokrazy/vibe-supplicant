@@ -43,10 +43,14 @@ type keyFrame struct {
 const (
 	maxEAPOLVersion = 3 // IEEE 802.1X-2010; hostapd sends 2
 
-	eapolKey      = 3
-	descriptorRSN = 2
-	keyHeaderLen  = 99 // binary.Size(keyHeader{})
-	micOffset     = 81
+	// EAPOL packet types (IEEE 802.1X-2010, table 11-3).
+	eapolEAP       = 0 // an EAP packet, to or from the RADIUS server through the AP
+	eapolStart     = 1 // asks the AP to start EAP
+	eapolKey       = 3
+	eapolHeaderLen = 4 // version, packet type, length of the body
+	descriptorRSN  = 2
+	keyHeaderLen   = 99 // binary.Size(keyHeader{})
+	micOffset      = 81
 
 	infoVersion   = 7       // the key descriptor version: which MIC (see akm)
 	infoPairwise  = 1 << 3  // 4-way handshake (not group key handshake)
@@ -57,6 +61,26 @@ const (
 	infoSecure    = 1 << 9  // the keys are in place (or about to be)
 	infoEncrypted = 1 << 12 // the key data is encrypted
 )
+
+// eapolFrame is an EAPOL frame other than an EAPOL-Key frame.
+func eapolFrame(version, typ byte, body []byte) []byte {
+	b := binary.BigEndian.AppendUint16([]byte{version, typ}, uint16(len(body)))
+	return append(b, body...)
+}
+
+// parseEAPOL splits an EAPOL frame into its header and its body.
+// More bytes may follow the body:
+// padding to the minimum size of an Ethernet frame.
+func parseEAPOL(b []byte) (version, typ byte, body []byte, err error) {
+	if len(b) < eapolHeaderLen {
+		return 0, 0, nil, fmt.Errorf("EAPOL frame too short (%d bytes)", len(b))
+	}
+	n := int(binary.BigEndian.Uint16(b[2:]))
+	if eapolHeaderLen+n > len(b) {
+		return 0, 0, nil, errors.New("EAPOL frame shorter than its body length")
+	}
+	return b[0], b[1], b[eapolHeaderLen : eapolHeaderLen+n], nil
+}
 
 func parseKeyFrame(b []byte) (*keyFrame, error) {
 	var f keyFrame

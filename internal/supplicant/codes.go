@@ -15,6 +15,7 @@ const (
 	reasonIEIn4WayDiffers      = 17
 	reasonInvalidGroupCipher   = 18
 	reasonInvalidPairwise      = 19
+	reason8021XAuthFailed      = 23
 )
 
 var reasonNames = map[uint16]string{
@@ -32,8 +33,8 @@ var reasonNames = map[uint16]string{
 	reasonIEIn4WayDiffers:      "element in the 4-way handshake differs from the one in the beacon",
 	reasonInvalidGroupCipher:   "invalid group cipher",
 	reasonInvalidPairwise:      "invalid pairwise cipher",
+	reason8021XAuthFailed:      "802.1X authentication failed",
 	20:                         "invalid AKM",
-	23:                         "802.1X authentication failed",
 	34:                         "too many frames not acknowledged",
 }
 

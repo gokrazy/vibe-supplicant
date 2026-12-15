@@ -105,6 +105,7 @@ func TestNegotiate(t *testing.T) {
 	fullMAC := capabilities{ciphers: withBIP, psk: true}
 	noMFP := capabilities{psk: true}
 	wpa3 := capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs}
+	enterprise := capabilities{ciphers: withBIP, mfpOptional: true, eap: true}
 	// A driver with all the ciphers we implement, like mac80211's.
 	wifi6 := capabilities{mfpOptional: true, psk: true, ciphers: []uint32{
 		cipherCCMP, cipherGCMP, cipherGCMP256, cipherCCMP256, cipherBIPCMAC, cipherBIPGMAC, cipherBIPGMAC256, cipherBIPCMAC256,
@@ -244,6 +245,29 @@ func TestNegotiate(t *testing.T) {
 			akm: akmPSKSHA256,
 			own: unhex(t, "30140100000fac040100000fac040100000fac060000"),
 		}},
+		{name: "WPA2-Enterprise", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akm8021X.suite} }), can: enterprise, want: &negotiation{
+			akm: akm8021X,
+			own: unhex(t, "30140100000fac040100000fac040100000fac010000"),
+		}},
+		{name: "WPA2-Enterprise with both AKMs", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akm8021X.suite, akm8021XSHA256.suite}, 0x0080 }), can: enterprise, want: &negotiation{
+			akm: akm8021XSHA256,
+			mfp: true,
+			own: unhex(t, "301a0100000fac040100000fac040100000fac0580000000000fac06"),
+		}},
+		{name: "WPA3-Enterprise only mode", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akm8021XSHA256.suite}, 0x00c0 }), can: enterprise, want: &negotiation{
+			akm: akm8021XSHA256,
+			mfp: true,
+			own: unhex(t, "301a0100000fac040100000fac040100000fac05c0000000000fac06"),
+		}},
+		{name: "WPA3-Enterprise 192-bit mode", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akm8021XSuiteB192}, 0x00c0 }), can: enterprise, wantErr: "authentication methods [000fac0c]: none we can use (WPA3-Enterprise 192-bit mode is not implemented)"},
+		{name: "an EAP configuration, a network with a passphrase", ri: ap(func(*rsnInfo) {}), can: enterprise, wantErr: "authentication methods [PSK]: none we can use (the configuration is for WPA2/WPA3-Enterprise, which the network does not offer)"},
+		{name: "a passphrase, an Enterprise network", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akm8021X.suite} }), can: driver, wantErr: "authentication methods [802.1X]: none we can use; 802.1X: WPA2/WPA3-Enterprise needs an EAP configuration"},
+		// An AP that offers both to one configuration: no such network, but an attacker's.
+		{name: "an EAP configuration, PSK and 802.1X", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akmPSK.suite, akm8021X.suite} }), can: enterprise, want: &negotiation{
+			akm: akm8021X,
+			own: unhex(t, "30140100000fac040100000fac040100000fac010000"),
+		}},
+		{name: "a passphrase, PSK and 802.1X", ri: ap(func(ri *rsnInfo) { ri.akms = []uint32{akmPSK.suite, akm8021X.suite} }), can: driver, want: plain},
 		{name: "PSK-SHA256 with MFP required", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSKSHA256.suite}, 0x00c0 }), can: driver, want: &negotiation{
 			akm: akmPSKSHA256,
 			mfp: true,

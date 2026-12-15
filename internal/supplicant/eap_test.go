@@ -1,0 +1,305 @@
+package supplicant
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gokrazy/vibe-supplicant/internal/eap"
+)
+
+// fakeEAP is our side of EAP as the session sees it.
+// The packets are words: the real thing is tested in internal/eap,
+// the session only relays, and takes the key.
+type fakeEAP struct {
+	msk             []byte
+	started, nakked bool
+	closed          bool
+}
+
+func (f *fakeEAP) Handle(packet []byte) ([]byte, eap.Result, error) {
+	switch string(packet) {
+	case "identity?":
+		f.started, f.nakked = false, false
+		return []byte("anonymous"), eap.Continue, nil
+	case "another method":
+		f.nakked = true
+		return []byte("nak"), eap.Continue, nil
+	case "our method":
+		f.started, f.nakked = true, false
+		return []byte("client hello"), eap.Continue, nil
+	case "success":
+		return nil, eap.Succeeded, nil
+	case "failure":
+		return nil, eap.Failed, nil
+	case "bad certificate":
+		return nil, eap.Continue, &eap.FatalError{Err: errors.New("the server's certificate is not valid")}
+	}
+	return nil, eap.Continue, errors.New("malformed EAP packet")
+}
+
+func (f *fakeEAP) MSK() []byte   { return f.msk }
+func (f *fakeEAP) Started() bool { return f.started }
+func (f *fakeEAP) Nakked() bool  { return f.nakked }
+func (f *fakeEAP) Close()        { f.closed = true }
+
+type eapTest struct {
+	*sessionTest
+	peer *fakeEAP
+}
+
+// startEAP runs a session on a WPA2-Enterprise network.
+// The AP's PMK is the first half of the MSK.
+func startEAP(t *testing.T, ctx context.Context) *eapTest {
+	st := newSessionTest(t)
+	msk := bytes.Repeat([]byte{0x4d}, 64)
+	peer := &fakeEAP{msk: msk}
+	st.ap.akm, st.ap.pmk = akm8021X, msk[:pmkLen]
+	st.s.hs.akm, st.s.hs.pmk = akm8021X, nil
+	st.s.join.n = &negotiation{akm: akm8021X}
+	st.s.eap, st.s.eapMethod, st.s.eapIdentity = peer, "EAP-TLS", "anonymous@example.org"
+	st.start(ctx)
+	return &eapTest{sessionTest: st, peer: peer}
+}
+
+// request delivers an EAP packet from the AP, in EAPOL version 2.
+func (et *eapTest) request(packet string) {
+	et.frame(eapolFrame(2, eapolEAP, []byte(packet)))
+}
+
+func (et *eapTest) wantResponse(want string) {
+	et.t.Helper()
+	if got, want := et.lastSent(), eapolFrame(2, eapolEAP, []byte(want)); !bytes.Equal(got, want) {
+		et.t.Fatalf("sent %x, want %x (EAP response %q)", got, want, want)
+	}
+}
+
+// authenticate runs EAP to its success.
+func (et *eapTest) authenticate() {
+	et.t.Helper()
+	et.request("identity?")
+	et.wantResponse("anonymous")
+	et.request("our method")
+	et.wantResponse("client hello")
+	et.request("success")
+}
+
+func TestSessionEAP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+
+		// Before EAP succeeded, there is no PMK:
+		// whoever sends a message 1/4 gets no reply.
+		et.frame(et.ap.message1())
+		et.wantCalls()
+
+		et.authenticate()
+		et.wantCalls("send in clear", "send in clear")
+
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.wantCalls("send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+		et.enc = frameEncrypted
+
+		// The AP asks us to authenticate again: the same, encrypted,
+		// and the next 4-way handshake uses the new key.
+		msk := bytes.Repeat([]byte{0x4e}, 64)
+		et.peer.msk, et.ap.pmk = msk, msk[:pmkLen]
+		et.authenticate()
+		et.wantCalls("send", "send")
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.wantCalls("send", "send", "pairwise key")
+
+		et.leave()
+		if !et.peer.closed {
+			t.Error("the session did not close the EAP peer")
+		}
+	})
+}
+
+// An AP that waits for the station to start gets up to three EAPOL-Starts.
+func TestSessionEAPOLStart(t *testing.T) {
+	start := eapolFrame(1, eapolStart, nil)
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+		for i := range maxEAPOLStarts {
+			time.Sleep(eapolStartDelay - time.Millisecond)
+			et.wantCalls()
+			time.Sleep(time.Millisecond)
+			if got := et.lastSent(); !bytes.Equal(got, start) {
+				t.Fatalf("after %d s: sent %x, want an EAPOL-Start (%x)", 2*(i+1), got, start)
+			}
+			et.wantCalls("send in clear")
+		}
+		// Once the AP talks, no more of them.
+		et.request("identity?")
+		et.wantCalls("send in clear")
+		time.Sleep(2 * eapolStartDelay)
+		et.wantCalls()
+		et.leave()
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+		began := time.Now()
+		time.Sleep(eapHandshakeTimeout)
+		et.wantExit("the AP did not start EAP in time", causeAP)
+		if got, want := time.Since(began), eapHandshakeTimeout+disconnectWait; got != want {
+			t.Errorf("gave up after %v, want %v", got, want)
+		}
+		et.wantCalls("send in clear", "send in clear", "send in clear", "disconnect 15")
+	})
+}
+
+func TestSessionEAPFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		requests []string
+		wait     time.Duration
+		want     string
+		cause    cause
+		reason   string
+	}{
+		{
+			name:     "rejected",
+			requests: []string{"identity?", "our method", "failure"},
+			want:     "the RADIUS server rejected us (EAP-TLS): wrong identity, password or certificate?",
+			cause:    causeCredentials,
+		},
+		{
+			// The server has seen nothing of our credentials yet.
+			name:     "failure before the method",
+			requests: []string{"identity?", "failure"},
+			want:     `EAP-Failure before any method: did the RADIUS server reject the outer identity "anonymous@example.org"?`,
+		},
+		{
+			name:     "the server does not offer our method",
+			requests: []string{"identity?", "another method", "failure"},
+			want:     "EAP-Failure after we asked for EAP-TLS instead of the server's method",
+		},
+		{
+			name:     "a server we must not trust",
+			requests: []string{"identity?", "our method", "bad certificate"},
+			want:     "EAP: the server's certificate is not valid",
+		},
+		{
+			name:     "the RADIUS server does not answer",
+			requests: []string{"identity?"},
+			wait:     eapHandshakeTimeout,
+			want:     "EAP did not complete in time (the RADIUS server did not answer?)",
+			reason:   "disconnect 15",
+		},
+		{
+			name:     "the method stalls",
+			requests: []string{"identity?", "our method"},
+			wait:     eapHandshakeTimeout,
+			want:     "EAP-TLS did not complete in time (the RADIUS server did not answer?)",
+			reason:   "disconnect 15",
+		},
+		{
+			name:     "no 4-way handshake after EAP",
+			requests: []string{"identity?", "our method", "success"},
+			wait:     eapHandshakeTimeout,
+			want:     "the 4-way handshake did not complete in time",
+			reason:   "disconnect 15",
+		},
+		{
+			// Anyone can send those: they must not end the connection.
+			name:     "packets that make no sense",
+			requests: []string{"identity?", "garbage", "our method", "garbage", "failure"},
+			want:     "the RADIUS server rejected us",
+			cause:    causeCredentials,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				et := startEAP(t, t.Context())
+				et.connected()
+				for _, r := range tt.requests {
+					et.request(r)
+				}
+				time.Sleep(tt.wait)
+				et.wantExit(tt.want, tt.cause)
+				reason := tt.reason
+				if reason == "" {
+					reason = "disconnect 23"
+				}
+				synctest.Wait()
+				if calls := et.drv.calls; len(calls) == 0 || calls[len(calls)-1] != reason {
+					t.Errorf("calls %q, want the last one to be %q", calls, reason)
+				}
+			})
+		})
+	}
+}
+
+// A reauthentication that fails says nothing about the configuration:
+// the connection worked with it.
+func TestSessionEAPReauthenticationFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		et := startEAP(t, t.Context())
+		et.connected()
+		et.authenticate()
+		et.frame(et.ap.message1())
+		et.ap.receiveMessage2(et.lastSent())
+		et.frame(et.ap.message3())
+		et.enc = frameEncrypted
+		et.request("identity?")
+		et.request("our method")
+		et.request("failure")
+		et.wantExit("the RADIUS server rejected our reauthentication (EAP-TLS)", causeAP)
+	})
+}
+
+// EAP packets on a network with a passphrase are somebody's attempt.
+func TestSessionEAPUnexpected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := startSession(t, t.Context())
+		st.connected()
+		st.frame(eapolFrame(2, eapolEAP, []byte("identity?")))
+		st.wantCalls()
+		st.handshake2()
+		st.frame(eapolFrame(2, eapolEAP, []byte("failure")))
+		st.wantCalls()
+		st.leave()
+	})
+}
+
+func TestParseEAPOL(t *testing.T) {
+	frame := eapolFrame(2, eapolEAP, []byte("packet"))
+	if want := []byte("\x02\x00\x00\x06packet"); !bytes.Equal(frame, want) {
+		t.Errorf("eapolFrame() = %x, want %x", frame, want)
+	}
+	for _, tt := range []struct {
+		name    string
+		frame   []byte
+		wantErr bool
+	}{
+		{name: "a frame", frame: frame},
+		{name: "with padding", frame: append(bytes.Clone(frame), 0, 0, 0)},
+		{name: "truncated", frame: frame[:len(frame)-1], wantErr: true},
+		{name: "too short", frame: frame[:3], wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			version, typ, body, err := parseEAPOL(tt.frame)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseEAPOL() = %d, %d, %x, want an error", version, typ, body)
+				}
+				return
+			}
+			if err != nil || version != 2 || typ != eapolEAP || string(body) != "packet" {
+				t.Errorf("parseEAPOL() = %d, %d, %q, %v, want 2, 0, \"packet\"", version, typ, body, err)
+			}
+		})
+	}
+}

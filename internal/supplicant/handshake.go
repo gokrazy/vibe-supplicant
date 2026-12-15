@@ -120,13 +120,19 @@ func (h *handshake) handle(frame []byte, enc frameEncryption) (*response, error)
 	// and could not decrypt our next reply if we encrypted it.
 	// If the transport does not tell,
 	// in the clear until the first 4-way handshake completed.
-	inClear := enc == frameUnencrypted || enc == encryptionUnknown && !h.authorized
+	inClear := h.inClear(enc)
 	resp, err := h.react(frame, enc)
 	if err != nil {
 		return nil, err
 	}
 	resp.replyInClear = inClear
 	return resp, nil
+}
+
+// inClear reports whether the reply to a frame that came with enc
+// goes out unencrypted even if a pairwise key is installed.
+func (h *handshake) inClear(enc frameEncryption) bool {
+	return enc == frameUnencrypted || enc == encryptionUnknown && !h.authorized
 }
 
 func (h *handshake) react(frame []byte, enc frameEncryption) (*response, error) {

@@ -16,8 +16,8 @@ import (
 )
 
 // The kernel says which frames of the control port came unencrypted,
-// which is what handshake.handle
-// and the check of message 1/4 after the pairwise key go by.
+// which is what the checks of handshake.inClear,
+// message 1/4 and EAP packets after the pairwise key go by.
 func TestEventFromMessageEncryption(t *testing.T) {
 	const ifindex = 3
 	for _, tt := range []struct {
@@ -129,9 +129,9 @@ func TestConnect(t *testing.T) {
 	}
 }
 
-// Messages 2/4 and 4/4 of the first handshake go out unencrypted;
-// once the AP uses the pairwise key, nothing does
-// (see handshake.handle).
+// Messages 2/4 and 4/4 of the first handshake, and EAP before it,
+// go out unencrypted; once the AP uses the pairwise key, nothing does
+// (see handshake.inClear).
 func TestSendEAPOLInClear(t *testing.T) {
 	ap := []byte{2, 0, 0, 0, 0, 1}
 	frame := []byte{2, 3, 0, 0}

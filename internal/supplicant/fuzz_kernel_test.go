@@ -16,6 +16,20 @@ import (
 // scan results have the elements of beacons,
 // notifications have management frames.
 
+func FuzzParseEAPOL(f *testing.F) {
+	f.Add([]byte{2, 3, 0, 2, 0xaa, 0xbb, 0, 0})
+	f.Add([]byte{2, 3, 0xff, 0xff})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		_, _, body, err := parseEAPOL(b)
+		if err != nil {
+			return
+		}
+		if want := int(binary.BigEndian.Uint16(b[2:])); len(body) != want || !bytes.HasPrefix(b[eapolHeaderLen:], body) {
+			t.Errorf("parseEAPOL(%x): body %x, want the %d bytes after the header", b, body, want)
+		}
+	})
+}
+
 // Whatever RSN element an AP announces,
 // what we tell the AP we chose is an RSN element
 // with one authentication method that the AP offers,

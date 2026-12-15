@@ -20,6 +20,9 @@
 //   - In transition mode, three failures of SAE in a row,
 //     which anyone in range can forge, make us try WPA2 as well,
 //     unless Config.RequireSAE.
+//   - Of Transition Disable, we honour only the bit for WPA3-Personal,
+//     not the one for WPA3-Enterprise.
+//   - EAP-TLS takes no encrypted client key.
 package supplicant
 
 import (
@@ -34,6 +37,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gokrazy/vibe-supplicant/internal/eap"
 	"github.com/gokrazy/vibe-supplicant/internal/sae"
 	"golang.org/x/sys/unix"
 )
@@ -45,6 +49,12 @@ type Config struct {
 	// or the PSK as 64 hexadecimal digits, which only WPA2 can use.
 	// WPA3 (SAE) takes a password of any length, WPA2 one of 8 to 63 bytes.
 	Passphrase string
+
+	// EAP, if not nil, makes the network one with WPA2/WPA3-Enterprise
+	// (IEEE 802.1X), like eduroam:
+	// we authenticate to the network's RADIUS server as it says,
+	// and there is no passphrase.
+	EAP *eap.Config
 
 	// Hidden says that the network does not announce its SSID:
 	// we then ask for it by name when scanning,
@@ -129,29 +139,14 @@ func newConn(cfg Config) (*conn, error) {
 	default:
 		return nil, fmt.Errorf("unknown EAPOL transport %q, want nl80211 or packet", cfg.EAPOLTransport)
 	}
-	if cfg.Passphrase == "" {
-		return nil, errors.New("no passphrase")
-	}
 	c := &conn{
 		cfg:    cfg,
 		ssid:   []byte(cfg.SSID),
 		logf:   cfg.Logf,
 		avoids: make(map[string]time.Time),
 	}
-	var err error
-	c.pmk, err = pmkFromPassphrase(cfg.Passphrase, cfg.SSID)
-	if !isHexPSK(cfg.Passphrase) {
-		c.password = []byte(cfg.Passphrase)
-	}
-	switch {
-	case c.pmk == nil && c.password == nil:
+	if err := c.credentials(); err != nil {
 		return nil, err
-	case cfg.RequireSAE && c.password == nil:
-		return nil, errors.New("SAE, which the configuration requires, needs the passphrase, not the PSK")
-	}
-	if err != nil && !cfg.RequireSAE {
-		// SAE takes passwords of any length.
-		c.logf("passphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", err)
 	}
 	st, err := readState(cfg.StateFile)
 	if err != nil {
@@ -164,13 +159,48 @@ func newConn(cfg Config) (*conn, error) {
 	return c, nil
 }
 
+// credentials takes the passphrase or the EAP configuration.
+func (c *conn) credentials() error {
+	cfg := c.cfg
+	switch {
+	case cfg.EAP != nil && (cfg.Passphrase != "" || cfg.RequireSAE):
+		return errors.New("EAP (WPA2/WPA3-Enterprise) goes without a passphrase, and without SAE")
+	case cfg.EAP != nil:
+		if err := cfg.EAP.Validate(); err != nil {
+			return err
+		}
+		var err error
+		c.eap, err = cfg.EAP.Load()
+		return err
+	case cfg.Passphrase == "":
+		return errors.New("no passphrase")
+	}
+	var err error
+	c.pmk, err = pmkFromPassphrase(cfg.Passphrase, cfg.SSID)
+	if !isHexPSK(cfg.Passphrase) {
+		c.password = []byte(cfg.Passphrase)
+	}
+	switch {
+	case c.pmk == nil && c.password == nil:
+		return err
+	case cfg.RequireSAE && c.password == nil:
+		return errors.New("SAE, which the configuration requires, needs the passphrase, not the PSK")
+	}
+	if err != nil && !cfg.RequireSAE {
+		// SAE takes passwords of any length.
+		c.logf("passphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", err)
+	}
+	return nil
+}
+
 // conn holds what persists across connection attempts.
 type conn struct {
 	// config
 	cfg      Config
 	ssid     []byte
-	pmk      []byte // for PSK (nil: the passphrase is not one WPA2 allows)
-	password []byte // for SAE (nil: we only have the PSK)
+	pmk      []byte        // for PSK (nil: the passphrase is not one WPA2 allows)
+	password []byte        // for SAE (nil: we only have the PSK)
+	eap      *eap.Settings // for WPA2/WPA3-Enterprise (nil: a network with a passphrase)
 	logf     func(string, ...any)
 
 	// state
@@ -513,6 +543,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			noPTKRekey:    labor.noPTKRekey,
 		},
 	}
+	if ap.n.akm.eap {
+		// The PMK comes from EAP, after the association.
+		s.eap, s.eapMethod, s.eapIdentity = eap.NewPeer(c.eap, c.logf), c.eap.Method(), c.eap.OuterIdentity()
+	}
 	s.rekeys.carried = c.rekeys.of(ap.bssid)
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
@@ -540,6 +574,8 @@ func (c *conn) setOperstate(linkMode, state uint8) {
 // Otherwise, the kernel authenticates (open system) and associates in one step.
 func (c *conn) join(nl *nl80211, s *session) error {
 	switch {
+	case s.join.n.akm.eap:
+		return nl.connect(s.join)
 	case !s.join.n.akm.sae:
 		s.hs.pmk = c.pmk
 		return nl.connect(s.join)
@@ -589,6 +625,7 @@ func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
 		mfpOptional:   labor.mfpOptional(),
 		rsnOverriding: labor.rsnOverriding(),
 		requireMFP:    c.cfg.RequireMFP,
+		eap:           c.eap != nil,
 		psk:           c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,
 		noPSK:         "needs a passphrase of 8 to 63 characters, or the PSK",
 		pskFirst:      c.pskFirst(),

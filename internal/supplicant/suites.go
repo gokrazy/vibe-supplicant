@@ -88,6 +88,7 @@ type akm struct {
 	kdf     func(key []byte, label string, data []byte, n int) []byte
 	mic     func(kck, frame []byte) [micLen]byte
 	sae     bool // the PMK comes from SAE, not from the passphrase
+	eap     bool // the PMK comes from EAP (WPA2/WPA3-Enterprise)
 	// h2e: SAE only with hash to element (IEEE 802.11-2024, 12.4.4.2.3),
 	// which the firmware of the drivers we know does not do for us.
 	h2e bool
@@ -117,13 +118,30 @@ var (
 	akmsPSKFirst = []*akm{akmPSKSHA256, akmPSK, akmSAEExtKey, akmSAE}
 )
 
+// With WPA2/WPA3-Enterprise (IEEE 802.1X),
+// the PMK comes from EAP with the network's RADIUS server (see internal/eap),
+// and the algorithms are those of PSK and PSK-SHA256.
+var (
+	akm8021X       = &akm{suite: 0x000fac01, name: "802.1X", version: 2, kdf: prf, mic: hmacSHA1MIC, eap: true}
+	akm8021XSHA256 = &akm{suite: 0x000fac05, name: "802.1X-SHA256", version: 3, kdf: kdfSHA256, mic: aesCMAC, eap: true}
+
+	// The AKMs for a configuration with EAP, most preferred first.
+	akmsEAP = []*akm{akm8021XSHA256, akm8021X}
+)
+
+// akm8021XSuiteB192 is WPA3-Enterprise 192-bit mode,
+// which we know only to say that we do not do it.
+const akm8021XSuiteB192 = 0x000fac0c
+
 // akmNames names the AKM suites as, ours by name.
 func akmNames(as []uint32) string {
 	names := make([]string, len(as))
 	for i, a := range as {
 		names[i] = fmt.Sprintf("%08x", a)
-		if j := slices.IndexFunc(akms, func(akm *akm) bool { return akm.suite == a }); j >= 0 {
-			names[i] = akms[j].name
+		for _, akm := range slices.Concat(akms, akmsEAP) {
+			if akm.suite == a {
+				names[i] = akm.name
+			}
 		}
 	}
 	return "[" + strings.Join(names, " ") + "]"
