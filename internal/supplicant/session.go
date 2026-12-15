@@ -201,6 +201,11 @@ func (s *session) associated(ev event) error {
 	if status, _ := ev.attrs.uint16(unix.NL80211_ATTR_STATUS_CODE); status != statusSuccess {
 		return fmt.Errorf("could not associate (no AP in range?), status: %v", statusCode(status))
 	}
+	// The firmware of a FullMAC driver can pick another AP of the network
+	// than the one we asked for, whose RSN element the handshake expects.
+	if bssid, ok := ev.attrs[unix.NL80211_ATTR_MAC]; ok && !bytes.Equal(bssid, s.ap) {
+		return leave(reasonDeauthLeaving, local(fmt.Errorf("the driver connected to %v, not to %v", net.HardwareAddr(bssid), s.ap)))
+	}
 	return nil
 }
 

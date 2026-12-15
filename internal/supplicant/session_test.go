@@ -103,7 +103,10 @@ func newSessionTest(t *testing.T) *sessionTest {
 func u16(v uint16) []byte { return binary.NativeEndian.AppendUint16(nil, v) }
 
 func (st *sessionTest) connected() {
-	st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(0)}}
+	st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{
+		unix.NL80211_ATTR_STATUS_CODE: u16(0),
+		unix.NL80211_ATTR_MAC:         st.ap.addr,
+	}}
 }
 
 // frame delivers b the way the AP sends it (see sessionTest.enc).
@@ -286,6 +289,20 @@ func TestSessionRejected(t *testing.T) {
 		st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(17)}}
 		st.wantExit("status: 17 (the AP has too many stations)", causeAP)
 		st.wantCalls()
+	})
+}
+
+func TestSessionAnotherAP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := startSession(t, t.Context())
+		st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{
+			unix.NL80211_ATTR_STATUS_CODE: u16(0),
+			unix.NL80211_ATTR_MAC:         {2, 0, 0, 0, 0, 0x77},
+		}}
+		synctest.Wait()
+		st.wantCalls("disconnect 3")
+		st.events <- disconnect(reasonDeauthLeaving, false)
+		st.wantExit("the driver connected to 02:00:00:00:00:77, not to 02:00:00:00:00:00", causeLocal)
 	})
 }
 
