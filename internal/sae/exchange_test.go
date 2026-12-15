@@ -271,6 +271,18 @@ func TestSecondCommit(t *testing.T) {
 	}
 }
 
+// TestConfirmElements checks that elements may follow the AP's confirm.
+func TestConfirmElements(t *testing.T) {
+	ap, sta := newPair(t, testPassword, false)
+	if _, _, err := sta.Handle(ap.receiveCommit(sta.Commit())); err != nil {
+		t.Fatal(err)
+	}
+	body := append(ap.confirm(), 221, 4, 0x00, 0x11, 0x22, 0x33) // vendor-specific
+	if _, done, err := sta.Handle(ap.frame(txConfirm, statusSuccess, body)); !done || err != nil {
+		t.Errorf("Handle(confirm with a vendor-specific element) = %v, %v; want done", done, err)
+	}
+}
+
 func TestFailures(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -341,10 +353,21 @@ func TestFailures(t *testing.T) {
 		{"LongToken", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			return ap.frame(txCommit, statusTokenRequired, append([]byte{group, 0}, make([]byte, maxTokenLen+1)...))
 		}, "more than 254", true},
+		{"PasswordIdentifier", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			f := ap.receiveCommit(sta.Commit())
+			return append(f, elemExtension, 3, extPasswordID, 'i', 'd')
+		}, "password identifier", true},
+		{"TrailingGarbage", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return append(ap.receiveCommit(sta.Commit()), 0xdd)
+		}, "truncated element", true},
 		{"ShortConfirm", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			sta.Handle(ap.receiveCommit(sta.Commit()))
 			return ap.frame(txConfirm, statusSuccess, ap.confirm()[:33])
 		}, "33 bytes, want at least 34", false},
+		{"ConfirmTrailingGarbage", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			sta.Handle(ap.receiveCommit(sta.Commit()))
+			return ap.frame(txConfirm, statusSuccess, append(ap.confirm(), 0xdd))
+		}, "truncated element", false},
 		{"TooManyTokenRequests", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			request := ap.frame(txCommit, statusTokenRequired, []byte{group, 0, 1})
 			for range maxTokenRequests {

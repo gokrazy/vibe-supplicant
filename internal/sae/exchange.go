@@ -35,6 +35,7 @@ const (
 // Elements with an extension ID (9.4.2.1) in commits.
 const (
 	elemExtension     = 255
+	extPasswordID     = 33
 	extTokenContainer = 93
 )
 
@@ -225,6 +226,9 @@ func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
 	if err != nil {
 		return nil, &Ignored{err}
 	}
+	if err := x.checkCommitElements(body[groupLen+commitLen:]); err != nil {
+		return nil, &Ignored{err}
+	}
 	if err := x.side.process(peer); err != nil {
 		return nil, &Ignored{err}
 	}
@@ -258,6 +262,22 @@ func nextElement(b []byte) (id byte, body, rest []byte, err error) {
 		return 0, nil, nil, errors.New("truncated element")
 	}
 	return b[0], b[2 : 2+int(b[1])], b[2+int(b[1]):], nil
+}
+
+// checkCommitElements refuses a password identifier (12.4.7.4),
+// with which the AP derives another PWE than we do.
+func (x *Exchange) checkCommitElements(b []byte) error {
+	for len(b) > 0 {
+		id, body, rest, err := nextElement(b)
+		if err != nil {
+			return fmt.Errorf("SAE: commit from the AP: %w", err)
+		}
+		if id == elemExtension && len(body) > 0 && body[0] == extPasswordID {
+			return errors.New("SAE: the AP uses a password identifier, which we do not support")
+		}
+		b = rest
+	}
+	return nil
 }
 
 // retryWithToken returns our commit again,
@@ -305,6 +325,13 @@ func (x *Exchange) handleConfirm(st status, body []byte) error {
 	}
 	if !x.side.verifies(binary.LittleEndian.Uint16(body), body[sendConfirmLen:confirmLen]) {
 		return fmt.Errorf("SAE: the AP's confirm does not verify: %w", ErrPassword)
+	}
+	// Elements may follow, as wpa_supplicant accepts.
+	for rest := body[confirmLen:]; len(rest) > 0; {
+		var err error
+		if _, _, rest, err = nextElement(rest); err != nil {
+			return fmt.Errorf("SAE: confirm from the AP: %w", err)
+		}
 	}
 	return nil
 }
