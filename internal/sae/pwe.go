@@ -5,6 +5,7 @@ import (
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -44,19 +45,46 @@ func maxMin(a, b net.HardwareAddr) []byte {
 	return append(bytes.Clone(a), b...)
 }
 
-// huntAndPeck hashes the password and both addresses with a counter
+// minRounds is how many counters hunting and pecking tries at least,
+// so that its duration does not tell which one hit first.
+const minRounds = 40
+
+// hunt hashes the password and both addresses with a counter
 // until it hits the x coordinate of a point (12.4.4.2.2).
-func huntAndPeck(password []byte, a, b net.HardwareAddr) (*nistec.P256Point, error) {
-	for counter := 1; counter <= 0xff; counter++ {
-		seed := h(maxMin(a, b), password, []byte{byte(counter)})
-		value := kdf(seed, "SAE Hunting and Pecking", modP.Nat().Bytes(modP), feLen)
-		x, err := bigmod.NewNat().SetBytes(value, modP)
-		if err != nil || isSquare(curveY2(x)) == 0 {
-			continue // not less than p, or not the x coordinate of a point
+// It returns the first hit and how many counters it tried,
+// and does the same work for each.
+func hunt(password []byte, a, b net.HardwareAddr) (x []byte, odd, rounds int, err error) {
+	x = make([]byte, feLen)
+	found := 0
+	for found == 0 || rounds < minRounds {
+		if rounds++; rounds > 0xff { // a one-byte counter
+			return nil, 0, rounds, errors.New("SAE: no password element found")
 		}
-		return pointWithParity(x, int(seed[len(seed)-1]&1))
+		seed := h(maxMin(a, b), password, []byte{byte(rounds)})
+		value := kdf(seed, "SAE Hunting and Pecking", modP.Nat().Bytes(modP), feLen)
+		// A candidate is less than p: reducing it does not change it.
+		// The square root test is not blinded, as the standard has it:
+		// bigmod's exponentiation is constant time.
+		cand := reduce(value, modP)
+		ok := subtle.ConstantTimeCompare(cand.Bytes(modP), value) & isSquare(curveY2(cand))
+		first := ok &^ found
+		subtle.ConstantTimeCopy(first, x, value)
+		odd = subtle.ConstantTimeSelect(first, int(seed[len(seed)-1]&1), odd)
+		found |= ok
 	}
-	return nil, errors.New("SAE: no password element found")
+	return x, odd, rounds, nil
+}
+
+func huntAndPeck(password []byte, a, b net.HardwareAddr) (*nistec.P256Point, error) {
+	x, odd, _, err := hunt(password, a, b)
+	if err != nil {
+		return nil, err
+	}
+	n, err := bigmod.NewNat().SetBytes(x, modP)
+	if err != nil {
+		return nil, err
+	}
+	return pointWithParity(n, odd)
 }
 
 // passwordPoint derives PT of hash to element (12.4.4.2.3),

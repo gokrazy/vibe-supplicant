@@ -332,3 +332,16 @@ func TestReflection(t *testing.T) {
 		t.Error("our own confirm verifies as the peer's")
 	}
 }
+
+// TestHuntRounds checks that hunting and pecking goes on
+// after the first counter that hits (here, the second one).
+// That every round does the same work, no test shows.
+func TestHuntRounds(t *testing.T) {
+	_, _, rounds, err := hunt(j10Password, j10Addr1, j10Addr2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rounds != minRounds {
+		t.Errorf("hunt() tried %d counters, want %d", rounds, minRounds)
+	}
+}

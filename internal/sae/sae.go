@@ -2,6 +2,9 @@
 // the password-authenticated key exchange of WPA3-Personal, without I/O:
 // the mathematics.
 // Names follow the standard.
+//
+// What depends on the password or on our random numbers
+// is computed in constant time, with filippo.io/nistec and filippo.io/bigmod.
 package sae
 
 import (
