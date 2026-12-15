@@ -45,6 +45,9 @@ type handshake struct {
 	// from its beacon or probe response.
 	apRSNE, apRSNXE []byte
 	mfp             bool // management frame protection: the AP sends an IGTK
+	// rsnOverriding: we use RSN overriding with this AP (see override.go),
+	// and our SNonce has to say so.
+	rsnOverriding bool
 	// noPTKRekey: the driver cannot replace the pairwise key of a connection
 	// without the risk of sending frames in the clear or under the wrong key.
 	// Like iwd, we then leave when the AP renews the key, and join again.
@@ -187,6 +190,9 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 	}
 	if !h.haveSNonce {
 		rand.Read(h.snonce[:])
+		if h.rsnOverriding {
+			copy(h.snonce[nonceLen-len(snonceCookie):], snonceCookie)
+		}
 		h.haveSNonce = true
 	}
 	p := derivePTK(h.akm, h.pmk, h.aa, h.spa, msg.Nonce, h.snonce, cipherOf(h.ciphers.pairwise).keyLen)

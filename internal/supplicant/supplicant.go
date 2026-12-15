@@ -508,7 +508,8 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			apRSNXE: ap.rsnxe,
 			mfp:     ap.n.mfp,
 
-			noPTKRekey: labor.noPTKRekey,
+			rsnOverriding: ap.n.overriding,
+			noPTKRekey:    labor.noPTKRekey,
 		},
 	}
 	s.rekeys.carried = c.rekeys.of(ap.bssid)
@@ -583,14 +584,15 @@ func (c *conn) disableTransition() {
 // and what we learned about the network.
 func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
 	can := capabilities{
-		ciphers:     w.ciphers,
-		mfpOptional: labor.mfpOptional(),
-		requireMFP:  c.cfg.RequireMFP,
-		psk:         c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,
-		noPSK:       "needs a passphrase of 8 to 63 characters, or the PSK",
-		pskFirst:    c.pskFirst(),
-		sae:         labor.sae,
-		noSAE:       labor.noSAE,
+		ciphers:       w.ciphers,
+		mfpOptional:   labor.mfpOptional(),
+		rsnOverriding: labor.rsnOverriding(),
+		requireMFP:    c.cfg.RequireMFP,
+		psk:           c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,
+		noPSK:         "needs a passphrase of 8 to 63 characters, or the PSK",
+		pskFirst:      c.pskFirst(),
+		sae:           labor.sae,
+		noSAE:         labor.noSAE,
 	}
 	switch {
 	case labor.sae != saeNone && c.password == nil:

@@ -2,9 +2,11 @@ package supplicant
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +49,7 @@ func TestParseBSS(t *testing.T) {
 		ssid:    []byte("vibe"),
 		rsnes:   [][]byte{apRSNE},
 	}
-	if diff := cmp.Diff(want, got, cmp.AllowUnexported(bss{})); diff != "" {
+	if diff := cmp.Diff(want, got, cmp.AllowUnexported(bss{}, overrides{})); diff != "" {
 		t.Errorf("parseBSS() mismatch (-want +got):\n%s", diff)
 	}
 	if got, want := got.signalString(), "-42 dBm"; got != want {
@@ -60,12 +62,124 @@ func TestParseBSS(t *testing.T) {
 		t.Errorf("parseBSS(truncated RSN element) = %+v, %v, want no RSN element", got, err)
 	}
 
+	// A Wi-Fi 7 AP, and vendor elements that are none of ours.
+	wmm := []byte{elemVendor, 7, 0x00, 0x50, 0xf2, 2, 1, 1, 0}
+	short := []byte{elemVendor, 3, 0x50, 0x6f, 0x9a}
+	ies := slices.Concat(ssidElement("vibe"), apRSNE, wmm, wifi7.rsne, short, wifi7.rsne2, wifi7.rsnxe)
+	got, err = parseBSS(marshal(ies))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(wifi7, got.overrides, cmp.AllowUnexported(overrides{})); diff != "" {
+		t.Errorf("parseBSS(RSN override elements) mismatch (-want +got):\n%s", diff)
+	}
+	// Which one would the AP mean?
+	if got, err := parseBSS(marshal(append(ies, wifi7.rsne2...))); err == nil {
+		t.Errorf("parseBSS(two RSN Override 2 elements) = %+v, want an error", got)
+	}
+
 	// Which SSID would we compare?
 	if got, err := parseBSS(marshal(append(ssidElement("vibe"), ssidElement("other")...))); err == nil {
 		t.Errorf("parseBSS(two SSIDs) = %+v, want an error", got)
 	}
 	if got, err := parseBSS([]byte{4, 0, 1, 0}); err == nil {
 		t.Errorf("parseBSS(no BSSID) = %+v, want an error", got)
+	}
+}
+
+// wifi7 are the RSN override elements of hostapd
+// that offers SAE with CCMP in RSN Override,
+// SAE-EXT-KEY with GCMP-256 in RSN Override 2,
+// and hash to element in RSNX Override
+// (next to WPA2-PSK in its RSN element: apRSNE).
+var wifi7 = overrides{
+	rsne:  mustHex("dd18506f9a29" + "0100000fac040100000fac040100000fac08cc00"),
+	rsne2: mustHex("dd18506f9a2a" + "0100000fac040100000fac090100000fac18cc00"),
+	rsnxe: mustHex("dd05506f9a2b" + "20"),
+}
+
+func mustHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func TestNegotiateWith(t *testing.T) {
+	ap := &bss{rsnes: [][]byte{apRSNE}, overrides: wifi7}
+	all := []uint32{cipherGCMP256, cipherBIPCMAC}
+	for _, tt := range []struct {
+		name    string
+		ap      *bss
+		can     capabilities
+		want    string // the negotiation, as the log has it
+		wantOwn string
+		wantErr string
+	}{
+		{
+			name:    "RSN Override 2",
+			ap:      ap,
+			can:     capabilities{ciphers: all, mfpOptional: true, rsnOverriding: true, psk: true, sae: saeByUs},
+			want:    "SAE-EXT-KEY with hash to element, GCMP-256 (group: CCMP), management frame protection, from RSN Override 2",
+			wantOwn: "301a0100000fac040100000fac090100000fac18c0000000000fac06" + "f40120" + "dd05506f9a2c02",
+		},
+		{
+			name:    "RSN Override, a driver without GCMP-256",
+			ap:      ap,
+			can:     capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, psk: true, sae: saeByUs},
+			want:    "SAE with hash to element, management frame protection, from RSN Override",
+			wantOwn: "301a0100000fac040100000fac040100000fac08c0000000000fac06" + "f40120" + "dd05506f9a2c01",
+		},
+		{
+			// We still say that we know of the overrides, and took none.
+			name:    "the RSN element, with the PSK instead of the passphrase",
+			ap:      ap,
+			can:     capabilities{ciphers: all, mfpOptional: true, rsnOverriding: true, psk: true, noSAE: "needs the passphrase, not the PSK"},
+			want:    "PSK",
+			wantOwn: "30140100000fac040100000fac040100000fac020000" + "dd05506f9a2c00",
+		},
+		{
+			name:    "the RSN element, the firmware joins",
+			ap:      ap,
+			can:     capabilities{ciphers: all, psk: true, sae: saeInFirmware},
+			want:    "PSK",
+			wantOwn: "30140100000fac040100000fac040100000fac020000",
+		},
+		{
+			name:    "an AP without override elements",
+			ap:      &bss{rsnes: [][]byte{apRSNE}},
+			can:     capabilities{ciphers: all, mfpOptional: true, rsnOverriding: true, psk: true, sae: saeByUs},
+			want:    "PSK",
+			wantOwn: "30140100000fac040100000fac040100000fac020000",
+		},
+		{
+			// The RSN element's error: the one every station gets.
+			name:    "nothing we can use",
+			ap:      ap,
+			can:     capabilities{ciphers: all, mfpOptional: true, rsnOverriding: true, noSAE: "the driver does not support it", noPSK: "the configuration requires SAE"},
+			wantErr: "authentication methods [PSK]: none we can use; PSK: the configuration requires SAE",
+		},
+		{name: "no RSN element", ap: &bss{overrides: wifi7}, can: capabilities{rsnOverriding: true, psk: true}, wantErr: "0 RSN elements"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := negotiateWith(tt.ap, tt.can)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("negotiateWith() = %v, %v, want an error containing %q", n, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := n.String(); got != tt.want {
+				t.Errorf("negotiateWith() = %s, want %s", got, tt.want)
+			}
+			if diff := cmp.Diff(tt.wantOwn, hex.EncodeToString(n.own)); diff != "" {
+				t.Errorf("own elements mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

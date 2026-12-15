@@ -97,6 +97,17 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 // and we leave that to firmware only where the network insists.
 func (l labor) mfpOptional() bool { return !l.firmwareJoins }
 
+// rsnOverriding reports whether we use an AP's RSN override elements
+// (see negotiateWith).
+// Not where the firmware joins.
+// brcmfmac would carry our RSN Selection element
+// into the association request,
+// but the firmware of the 43430b0, asked for SAE by us with an AP
+// whose RSN element offers only PSK (and SAE in RSN Override),
+// transmits nothing at all and reports status 16.
+// With PSK, the RSN element is what we would use anyway.
+func (l labor) rsnOverriding() bool { return !l.firmwareJoins }
+
 // asksSAQuery reports whether we can ask the AP by SA Query (see saquery.go):
 // whether its responses reach us, and whether our requests go out.
 // They do not where the firmware joins:

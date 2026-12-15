@@ -71,6 +71,8 @@ type bss struct {
 	ssid    []byte   // raw bytes: SSIDs need not be UTF-8
 	rsnes   [][]byte // RSN elements (normally one), as the AP sent them
 	rsnxe   []byte   // RSN extension element (nil: none)
+	// The RSN override elements (see override.go).
+	overrides overrides
 }
 
 // scanResults returns the kernel's scan results for our interface,
@@ -122,6 +124,10 @@ func parseBSS(nested []byte) (*bss, error) {
 			return nil, fmt.Errorf("scan result for %v with more than one RSN extension element", b.bssid)
 		case e.id == elemRSNX:
 			b.rsnxe = e.raw
+		case e.id == elemVendor:
+			if err := b.overrides.add(e); err != nil {
+				return nil, fmt.Errorf("scan result for %v with %w", b.bssid, err)
+			}
 		}
 	}
 	return b, nil
@@ -135,17 +141,41 @@ func (b *bss) signalString() string {
 }
 
 // negotiateWith negotiates with b.
+// Where b has RSN override elements and we can use them,
+// we take the first of its offers with which we can join,
+// and tell the AP which one.
 func negotiateWith(b *bss, can capabilities) (*negotiation, error) {
 	if len(b.rsnes) != 1 {
 		// None: an open network, or WEP or WPA1.
 		// Several: which one would the AP compare ours to?
 		return nil, fmt.Errorf("%d RSN elements, want 1", len(b.rsnes))
 	}
-	ri, err := parseRSNE(b.rsnes[0])
-	if err != nil {
-		return nil, err
+	vs := b.variants()
+	overriding := can.rsnOverriding && len(vs) > 1
+	if !overriding {
+		vs = vs[len(vs)-1:]
 	}
-	return negotiate(ri, b.rsnxe, can)
+	var firstErr error
+	for _, v := range vs {
+		ri, err := parseRSNE(v.rsne)
+		var n *negotiation
+		if err == nil {
+			n, err = negotiate(ri, v.rsnxe, can)
+		}
+		if err != nil {
+			// The RSN element's error is the one every station would see.
+			if firstErr == nil || v.selection == rsnSelectionRSNE {
+				firstErr = err
+			}
+			continue
+		}
+		if overriding {
+			n.overriding, n.selection = true, v.selection
+			n.own = append(n.own, rsnSelectionElement(v.selection)...)
+		}
+		return n, nil
+	}
+	return nil, firstErr
 }
 
 // candidate is an AP we could join, and what we would use with it.

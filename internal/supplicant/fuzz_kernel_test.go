@@ -16,6 +16,46 @@ import (
 // scan results have the elements of beacons,
 // notifications have management frames.
 
+// Whatever RSN element an AP announces,
+// what we tell the AP we chose is an RSN element
+// with one authentication method that the AP offers,
+// management frame protection only if the AP can do it,
+// and no SAE without.
+func FuzzParseRSNE(f *testing.F) {
+	f.Add(apRSNE)
+	f.Add(ownRSNE)
+	f.Add(wifi7.rsne)
+	f.Add(wifi7.rsne2)
+	f.Add(marshalRSNE(&rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSK.suite, akmSAE.suite}, capabilities: rsnCapMFPCapable}))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		ri, err := parseRSNE(b)
+		if err != nil {
+			return
+		}
+		n, err := negotiate(ri, nil, capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs})
+		if err != nil {
+			return
+		}
+		if len(n.own) < 2 || len(n.own) < 2+int(n.own[1]) {
+			t.Fatalf("our elements %x for the AP's %x", n.own, b)
+		}
+		own, err := parseRSNE(n.own[:2+int(n.own[1])])
+		if err != nil {
+			t.Fatalf("our RSN element in %x for the AP's %x: %v", n.own, b, err)
+		}
+		if len(own.akms) != 1 || own.akms[0] != n.akm.suite || !slices.Contains(ri.akms, n.akm.suite) {
+			t.Errorf("we chose the methods %x, the AP offers %x", own.akms, ri.akms)
+		}
+		mfp := own.capabilities&rsnCapMFPCapable != 0
+		if mfp != n.mfp || mfp && ri.capabilities&rsnCapMFPCapable == 0 {
+			t.Errorf("management frame protection: we say %v, negotiated %v, the AP's capabilities are %#x", mfp, n.mfp, ri.capabilities)
+		}
+		if n.akm.sae && !n.mfp {
+			t.Error("SAE without management frame protection")
+		}
+	})
+}
+
 func FuzzReceived(f *testing.F) {
 	own := net.HardwareAddr{2, 0, 0, 0, 1, 0}
 	f.Add(slices.Concat([]byte(own), []byte{2, 0, 0, 0, 0, 0, 0x88, 0x8e, 1, 3, 0, 0}))

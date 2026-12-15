@@ -605,6 +605,26 @@ func TestIGTK(t *testing.T) {
 	}
 }
 
+// A station that sends an RSN Selection element
+// ends its SNonce with a cookie.
+func TestSNonceCookie(t *testing.T) {
+	for _, overriding := range []bool{false, true} {
+		ap, sta := newTestPair(t)
+		sta.rsnOverriding = overriding
+		m2, err := parseKeyFrame(mustHandle(t, sta, ap.message1()).reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := bytes.HasSuffix(m2.Nonce[:], snonceCookie); got != overriding {
+			t.Errorf("RSN overriding %v: SNonce %x has the cookie: %v", overriding, m2.Nonce, got)
+		}
+		// 26 random bytes remain.
+		if isZero(m2.Nonce[:nonceLen-len(snonceCookie)]) {
+			t.Errorf("SNonce %x is not random", m2.Nonce)
+		}
+	}
+}
+
 // The keys the AP hands us must fit the ciphers we agreed on.
 // (The parser takes any length.)
 func TestKeyLengths(t *testing.T) {

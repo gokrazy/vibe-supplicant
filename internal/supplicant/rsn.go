@@ -134,7 +134,13 @@ type negotiation struct {
 	offload bool
 	// external: with SAE, the firmware joins and has us do SAE with the AP.
 	external bool
-	own      []byte // our RSN element (and extension element), which tell the AP what we chose
+	// overriding: the AP has RSN override elements, and we say
+	// which of its offers we took (selection, see override.go).
+	overriding bool
+	selection  byte
+	// own are our RSN element (and extension element, and RSN Selection element),
+	// which tell the AP what we chose.
+	own []byte
 }
 
 func (n *negotiation) String() string {
@@ -154,6 +160,12 @@ func (n *negotiation) String() string {
 			s += " (" + cipherName(n.ciphers.mgmt) + ")"
 		}
 	}
+	switch {
+	case n.overriding && n.selection == rsnSelectionOverride:
+		s += ", from RSN Override"
+	case n.overriding && n.selection == rsnSelectionOverride2:
+		s += ", from RSN Override 2"
+	}
 	if n.offload {
 		s += ", in firmware"
 	}
@@ -167,7 +179,10 @@ func (n *negotiation) String() string {
 type capabilities struct {
 	ciphers     []uint32 // the driver's (see supports)
 	mfpOptional bool     // see labor.mfpOptional
-	requireMFP  bool     // Config.RequireMFP
+	// rsnOverriding: we use an AP's RSN override elements
+	// (see labor.rsnOverriding).
+	rsnOverriding bool
+	requireMFP    bool // Config.RequireMFP
 	// PSK and PSK-SHA256: we have the PSK, and may use it. noPSK says why not.
 	psk   bool
 	noPSK string
