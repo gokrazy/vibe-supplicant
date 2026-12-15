@@ -156,6 +156,27 @@ func TestNegotiate(t *testing.T) {
 			h2e: true,
 			own: unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"+"f40120"),
 		}},
+		{name: "WPA3 with SAE-EXT-KEY", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite, akmSAEExtKey.suite}, 0x00c0 }), rsnxe: "f40120", can: wpa3, want: &negotiation{
+			akm: akmSAEExtKey,
+			mfp: true,
+			h2e: true,
+			own: unhex(t, "301a0100000fac040100000fac040100000fac18c0000000000fac06"+"f40120"),
+		}},
+		// SAE-EXT-KEY is defined only with hash to element.
+		{name: "SAE-EXT-KEY, the AP hunts and pecks", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite, akmSAEExtKey.suite}, 0x00c0 }), can: wpa3, want: &negotiation{
+			akm: akmSAE,
+			mfp: true,
+			own: unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"),
+		}},
+		{name: "SAE-EXT-KEY, SAE in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite, akmSAEExtKey.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{ciphers: withBIP, sae: saeInFirmware}, want: &negotiation{
+			akm:     akmSAE,
+			mfp:     true,
+			offload: true,
+			own:     unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"),
+		}},
+		{name: "SAE-EXT-KEY only, the AP hunts and pecks", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAEExtKey.suite}, 0x00c0 }), can: wpa3, wantErr: "authentication methods [SAE-EXT-KEY]: none we can use; SAE-EXT-KEY: needs hash to element, which the AP does not offer"},
+		{name: "SAE-EXT-KEY only, SAE in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAEExtKey.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{ciphers: withBIP, sae: saeInFirmware}, wantErr: "SAE-EXT-KEY: needs hash to element, which the firmware does not do"},
+		{name: "SAE-EXT-KEY, SAE keeps failing", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAEExtKey.suite}, 0x0080 }), rsnxe: "f40120", can: capabilities{ciphers: withBIP, mfpOptional: true, psk: true, sae: saeByUs, pskFirst: true}, want: mfp(0x80)},
 		{name: "an extension element without hash to element", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), rsnxe: "f4021000", can: wpa3, want: &negotiation{
 			akm: akmSAE,
 			mfp: true,

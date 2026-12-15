@@ -245,6 +245,8 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 		switch {
 		case !slices.Contains(ri.akms, a.suite):
 			return false
+		case a.h2e:
+			return can.sae.hashToElement() && possible && offersH2E(apRSNXE)
 		case a.sae:
 			return can.sae != saeNone && possible
 		}
@@ -291,13 +293,17 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 // whyNot says why we cannot use the AKMs that an AP offers and we implement.
 func whyNot(ri *rsnInfo, can capabilities, mfpPossible bool) string {
 	var why string
-	if slices.Contains(ri.akms, akmSAE.suite) {
-		switch {
-		case can.sae == saeNone:
-			why += "; SAE: " + can.noSAE
-		case !mfpPossible:
-			why += "; SAE: needs management frame protection, which the AP does not offer in a way we can do"
-		}
+	sae, extKey := slices.Contains(ri.akms, akmSAE.suite), slices.Contains(ri.akms, akmSAEExtKey.suite)
+	switch {
+	case !sae && !extKey:
+	case can.sae == saeNone:
+		why += "; SAE: " + can.noSAE
+	case !mfpPossible:
+		why += "; SAE: needs management frame protection, which the AP does not offer in a way we can do"
+	case !sae && !can.sae.hashToElement():
+		why += "; SAE-EXT-KEY: needs hash to element, which the firmware does not do"
+	case !sae:
+		why += "; SAE-EXT-KEY: needs hash to element, which the AP does not offer"
 	}
 	if !can.psk && (slices.Contains(ri.akms, akmPSK.suite) || slices.Contains(ri.akms, akmPSKSHA256.suite)) {
 		why += "; PSK: " + can.noPSK

@@ -124,6 +124,15 @@ func minMax(a, b []byte) []byte {
 	return append(bytes.Clone(a), b...)
 }
 
+// hmacSHA256MIC is the message integrity code of SAE-EXT-KEY
+// with a key confirmation key of 128 bits
+// (IEEE 802.11-2024, table 12-11): HMAC-SHA-256, cut to 16 bytes.
+func hmacSHA256MIC(kck, frame []byte) [micLen]byte {
+	h := hmac.New(sha256.New, kck)
+	h.Write(frame)
+	return [micLen]byte(h.Sum(nil))
+}
+
 // hmacSHA1MIC is the message integrity code of an EAPOL-Key frame
 // whose MIC field is zero, with key descriptor version 2:
 // HMAC-SHA1 with the key confirmation key, cut to 16 bytes.

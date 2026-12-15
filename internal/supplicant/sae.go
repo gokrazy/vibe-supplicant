@@ -15,12 +15,17 @@ import (
 // newSAE starts SAE with the AP: it derives the password element,
 // which takes a moment, and computes our commit.
 func (c *conn) newSAE(j *joining) (*sae.Exchange, error) {
+	var named uint32
+	if j.n.akm == akmSAEExtKey {
+		named = j.n.akm.suite
+	}
 	x, err := sae.New(sae.Config{
 		SSID:     c.ssid,
 		Password: c.password,
 		Own:      j.own,
 		AP:       j.bssid,
 		H2E:      j.n.h2e,
+		AKM:      named,
 		External: j.n.external,
 	})
 	return x, local(err)

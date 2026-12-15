@@ -88,6 +88,9 @@ type akm struct {
 	kdf     func(key []byte, label string, data []byte, n int) []byte
 	mic     func(kck, frame []byte) [micLen]byte
 	sae     bool // the PMK comes from SAE, not from the passphrase
+	// h2e: SAE only with hash to element (IEEE 802.11-2024, 12.4.4.2.3),
+	// which the firmware of the drivers we know does not do for us.
+	h2e bool
 }
 
 // PSK-SHA256 is PSK with the algorithms that came with
@@ -97,15 +100,21 @@ type akm struct {
 // With SAE (WPA3-Personal), the PMK comes from the SAE exchange
 // (see internal/sae), and the AKM defines the algorithms
 // (key descriptor version 0).
+//
+// SAE-EXT-KEY (Wi-Fi 7) lets the length of the keys follow SAE's group.
+// With group 19, the only one we do, they stay as long as SAE's,
+// and what changes is the hash: HMAC-SHA-256 instead of AES-CMAC for the MIC,
+// and the AKM named in both SAE commits (see sae.Config).
 var (
 	akmPSK       = &akm{suite: 0x000fac02, name: "PSK", version: 2, kdf: prf, mic: hmacSHA1MIC}
 	akmPSKSHA256 = &akm{suite: 0x000fac06, name: "PSK-SHA256", version: 3, kdf: kdfSHA256, mic: aesCMAC}
 	akmSAE       = &akm{suite: 0x000fac08, name: "SAE", version: 0, kdf: kdfSHA256, mic: aesCMAC, sae: true}
+	akmSAEExtKey = &akm{suite: 0x000fac18, name: "SAE-EXT-KEY", version: 0, kdf: kdfSHA256, mic: hmacSHA256MIC, sae: true, h2e: true}
 
 	// The AKMs we implement, most preferred first.
-	akms = []*akm{akmSAE, akmPSKSHA256, akmPSK}
+	akms = []*akm{akmSAEExtKey, akmSAE, akmPSKSHA256, akmPSK}
 	// While SAE keeps failing (see conn.saeFailures).
-	akmsPSKFirst = []*akm{akmPSKSHA256, akmPSK, akmSAE}
+	akmsPSKFirst = []*akm{akmPSKSHA256, akmPSK, akmSAEExtKey, akmSAE}
 )
 
 // akmNames names the AKM suites as, ours by name.

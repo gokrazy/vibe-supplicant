@@ -41,6 +41,33 @@ func startSAE(t *testing.T, ctx context.Context, apPassword string) *saeTest {
 	return sa
 }
 
+// With SAE-EXT-KEY, both commits name the AKM:
+// the station's because the AP derives its keys by it,
+// the AP's so that an attacker cannot make the two sides disagree.
+func TestNewSAENamesAKM(t *testing.T) {
+	ap, own := net.HardwareAddr{2, 0, 0, 0, 0, 0}, net.HardwareAddr{2, 0, 0, 0, 1, 0}
+	c := &conn{ssid: []byte("test"), password: []byte("password")}
+	for _, tt := range []struct {
+		akm  *akm
+		want bool
+	}{
+		{akm: akmSAE},
+		{akm: akmSAEExtKey, want: true},
+	} {
+		t.Run(tt.akm.name, func(t *testing.T) {
+			x, err := c.newSAE(&joining{candidate: &candidate{bss: &bss{bssid: ap}, n: &negotiation{akm: tt.akm, h2e: true}}, own: own})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// An AKM Suite Selector element: extension element 114.
+			named := bytes.HasSuffix(x.Commit(), []byte{255, 5, 114, 0x00, 0x0f, 0xac, 24})
+			if named != tt.want {
+				t.Errorf("the commit names the AKM: %v, want %v", named, tt.want)
+			}
+		})
+	}
+}
+
 // authFrame delivers an SAE message from src.
 func (sa *saeTest) authFrame(src net.HardwareAddr, body []byte) {
 	sa.events <- event{cmd: unix.NL80211_CMD_AUTHENTICATE, attrs: attrs{
