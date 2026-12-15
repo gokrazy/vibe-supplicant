@@ -99,10 +99,18 @@ type conn struct {
 	logf func(string, ...any)
 
 	// state
-	avoids map[string]time.Time // BSSID → until when to prefer other APs
+	avoids       map[string]time.Time // BSSID → until when to prefer other APs
+	ifindex      int                  // 0: none yet
+	operstateErr error                // the last one, to log it once
 }
 
 func (c *conn) run(ctx context.Context) error {
+	// For whatever uses the interface after us.
+	defer func() {
+		if c.ifindex != 0 {
+			c.setOperstate(linkModeDefault, operUp)
+		}
+	}()
 	b := newBackoff()
 	radioOff := false
 	for local := 0; ; {
@@ -263,6 +271,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err := linkUp(ifi.Name); err != nil {
 		return res, fmt.Errorf("bringing %s up: %w", ifi.Name, err)
 	}
+	// Every time: the interface may be a new one,
+	// e.g. a USB stick that came back.
+	c.ifindex = ifi.Index
+	c.setOperstate(linkModeDormant, operDormant)
 	nl, err := dialNL80211(ifi.Index)
 	if err != nil {
 		return res, err
@@ -334,11 +346,12 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	}
 	res.ap = ap.bssid
 	s := &session{
-		drv:     nl,
-		ap:      ap.bssid,
-		send:    send,
-		logf:    c.logf,
-		saQuery: ap.n.mfp && nl.saQueryErr == nil,
+		drv:        nl,
+		ap:         ap.bssid,
+		send:       send,
+		logf:       c.logf,
+		authorized: func() { c.setOperstate(linkModeDormant, operUp) },
+		saQuery:    ap.n.mfp && nl.saQueryErr == nil,
 		hs: &handshake{
 			akm:    ap.n.akm,
 			pmk:    c.pmk,
@@ -352,4 +365,14 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	err = s.run(ctx, events)
 	res.lasted = !s.authorizedAt.IsZero() && time.Since(s.authorizedAt) >= minSessionTime
 	return res, err
+}
+
+// setOperstate sets the interface's operational state (see operstate.go).
+// A failure is not worth ending a connection for.
+func (c *conn) setOperstate(linkMode, state uint8) {
+	err := setOperstate(c.ifindex, linkMode, state)
+	if err != nil && (c.operstateErr == nil || err.Error() != c.operstateErr.Error()) {
+		c.logf("setting the operational state of %s: %v", c.cfg.Interface, err)
+	}
+	c.operstateErr = err
 }

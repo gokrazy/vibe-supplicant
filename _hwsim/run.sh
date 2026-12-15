@@ -363,6 +363,16 @@ OK=1
 CONNECTIONS=1
 wait_authorized 30
 ping_both 3
+# What e.g. a DHCP client waits for:
+# "dormant" while associated, "up" only once the connection is authorized.
+operstate=$(in_ns cat "/sys/class/net/$STA_DEV/operstate")
+echo "operational state of the station's interface: $operstate"
+[ "$OK" = 0 ] || [ "$operstate" = up ] || fail "the station's interface is not up"
+# The link mode says who decides that:
+# with "DORMANT" the supplicant does, otherwise the kernel, with the association.
+linkmode=$(in_ns ip -o link show dev "$STA_DEV" | sed -n 's/.* mode \([A-Z]*\) .*/\1/p')
+echo "link mode of the station's interface: $linkmode"
+[ "$OK" = 0 ] || [ "$linkmode" = DORMANT ] || fail "the station's interface is not in link mode dormant"
 
 if [ "$OK" = 1 ] && [ "$ROAM" = 1 ]; then
 	echo "=== the first AP fades (-80 dBm), the second one comes near (-30 dBm): the station must roam"

@@ -35,6 +35,8 @@ type session struct {
 	hs   *handshake
 	send func(frame []byte, inClear bool) error
 	logf func(string, ...any)
+	// authorized is called once the connection is authorized (nil: nothing).
+	authorized func()
 	// saQuery: we use management frame protection,
 	// and the kernel passes us the AP's SA Query responses.
 	// Without them, every query would end the connection,
@@ -228,6 +230,9 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 		if done {
 			s.logf("4-way handshake completed, connection authorized")
 			s.authorizedAt = time.Now()
+			if s.authorized != nil {
+				s.authorized()
+			}
 			return nil
 		}
 	}
