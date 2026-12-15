@@ -310,7 +310,7 @@ func TestRecordedHandshake(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n, err := negotiate(ri, capabilities{mfp: true, mfpOptional: true})
+			n, err := negotiate(ri, nil, capabilities{mfp: true, mfpOptional: true, psk: true})
 			if err != nil {
 				t.Fatal(err)
 			}

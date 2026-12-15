@@ -20,6 +20,9 @@ type labor struct {
 	eapolOverNL80211 bool // EAPOL frames come and go as nl80211 messages, not on a packet socket
 	noPTKRekey       bool // see handshake.noPTKRekey
 	saQueryErr       error
+	// sae: we can authenticate with SAE. noSAE says why not.
+	sae   bool
+	noSAE string
 }
 
 func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
@@ -28,6 +31,14 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 		eapolOverNL80211: w.features.has(unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211),
 		noPTKRekey:       cfg.NoPTKRekey || !w.features.has(unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
 		saQueryErr:       nl.saQueryErr,
+	}
+	switch {
+	case w.canSAE():
+		l.sae = true
+	case l.firmwareJoins:
+		l.noSAE = "the driver authenticates in its firmware"
+	default:
+		l.noSAE = "the driver does not support it"
 	}
 	switch cfg.EAPOLTransport {
 	case "nl80211":

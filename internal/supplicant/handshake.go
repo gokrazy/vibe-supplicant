@@ -37,11 +37,12 @@ type handshake struct {
 	pmk  []byte
 	aa   net.HardwareAddr // authenticator address: the AP
 	spa  net.HardwareAddr // supplicant address: us
-	rsne []byte           // our RSN element, for message 2/4
+	rsne []byte           // our RSN element (and extension element), for message 2/4
 	akm  *akm
-	// The AP's RSN element, from its beacon or probe response.
-	apRSNE []byte
-	mfp    bool // management frame protection: the AP sends an IGTK
+	// The AP's RSN element and extension element (nil: none),
+	// from its beacon or probe response.
+	apRSNE, apRSNXE []byte
+	mfp             bool // management frame protection: the AP sends an IGTK
 	// noPTKRekey: the driver cannot replace the pairwise key of a connection
 	// without the risk of sending frames in the clear or under the wrong key.
 	// Like iwd, we then leave when the AP renews the key, and join again.
@@ -173,6 +174,10 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 		return nil, errors.New("unencrypted message 1/4 although a pairwise key is installed")
 	case msg.MIC != [micLen]byte{}:
 		return nil, errors.New("message 1/4: MIC field is not zero")
+	case h.pmk == nil:
+		// With SAE, the PMK comes from the authentication.
+		// Keys derived without one would come from public values only.
+		return nil, errors.New("message 1/4 before the authentication")
 	}
 	if !h.haveSNonce {
 		rand.Read(h.snonce[:])
@@ -206,7 +211,7 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	}
 	kd, err := h.keyData(msg)
 	if err == nil {
-		err = h.checkRSNEs(kd.rsnes)
+		err = h.checkRSNEs(kd)
 	}
 	if err == nil && h.mfp && kd.igtk == nil {
 		err = fatalf(reasonUnspecified, "no IGTK, although we negotiated management frame protection")
@@ -279,7 +284,22 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 // Like wpa_supplicant, we compare the bytes:
 // no parser gets to decide what counts as the same.
 // An optional second RSN element assigns us a pairwise cipher.
-func (h *handshake) checkRSNEs(rsnes [][]byte) error {
+func (h *handshake) checkRSNEs(kd *keyData) error {
+	// The extension element says how SAE derives its password element:
+	// without this check, an attacker could strip hash to element
+	// from the beacon we see.
+	var rsnxe []byte
+	switch len(kd.rsnxes) {
+	case 0:
+	case 1:
+		rsnxe = kd.rsnxes[0]
+	default:
+		return fatalf(reasonIEIn4WayDiffers, "%d RSN extension elements", len(kd.rsnxes))
+	}
+	if !bytes.Equal(rsnxe, h.apRSNXE) {
+		return fatalf(reasonIEIn4WayDiffers, "RSN extension element %x differs from the beacon's %x (downgrade attack?)", rsnxe, h.apRSNXE)
+	}
+	rsnes := kd.rsnes
 	if len(rsnes) == 0 || len(rsnes) > 2 {
 		return fatalf(reasonIEIn4WayDiffers, "%d RSN elements, want 1 or 2", len(rsnes))
 	}

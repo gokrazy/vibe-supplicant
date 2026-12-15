@@ -41,6 +41,8 @@
 #                   and expect the rekeys hostapd does in that time
 #                   (pairwise every 15 s, group every 10 s) to complete
 #   EAPOL=nl80211|packet  with STATION=vibesup: how to exchange EAPOL frames
+#   WANT_AKM=<name> with STATION=vibesup: the AKM of every connection,
+#                   as vibesup and hostapd log it (e.g. SAE)
 #   NO_PTK_REKEY=1  with STATION=vibesup: behave as with a driver
 #                   that cannot replace the pairwise key safely
 #                   (most real ones; mac80211_hwsim can):
@@ -497,6 +499,18 @@ s.send(radiotap + deauth)
 	ping_both 3
 	CONNECTIONS=2
 fi
+if [ -n "${WANT_AKM:-}" ] && [ "$STATION" = vibesup ]; then
+	echo "=== the AKM of every connection must be $WANT_AKM"
+	grep 'connecting to .* MHz, ' "$LOGS/station.log" | sed 's/.* MHz, //' | sort | uniq -c
+	attempts=$(count 'connecting to .* MHz, ' "$LOGS/station.log")
+	[ "$attempts" -gt 0 ] && [ "$(count "connecting to .* MHz, $WANT_AKM[ ,)]" "$LOGS/station.log")" = "$attempts" ] ||
+		{ echo "the station did not always connect with $WANT_AKM"; OK=0; }
+	grep -o 'EAPOL-Key MIC using .*' "$LOGS/hostapd.log" | sort | uniq -c
+	mics=$(count 'EAPOL-Key MIC using' "$LOGS/hostapd.log")
+	[ "$mics" -gt 0 ] && [ "$(count "EAPOL-Key MIC using .*(AKM-defined - $WANT_AKM)" "$LOGS/hostapd.log")" = "$mics" ] ||
+		{ echo "hostapd did not always use $WANT_AKM"; OK=0; }
+fi
+
 if [ "$OK" = 1 ] && [ "${NO_PTK_REKEY:-0}" = 1 ]; then
 	echo "=== waiting for the AP to renew the pairwise key (every 15 s): the station must reconnect"
 	sleep 16

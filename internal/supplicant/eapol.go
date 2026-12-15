@@ -126,9 +126,10 @@ func (g *groupKey) String() string {
 // keyData is what the key data of message 3/4 or group message 1/2,
 // a list of elements, holds for us.
 type keyData struct {
-	rsnes [][]byte // RSN elements, as the AP sent them
-	gtk   *groupKey
-	igtk  *groupKey
+	rsnes  [][]byte // RSN elements, as the AP sent them
+	rsnxes [][]byte // RSN extension elements
+	gtk    *groupKey
+	igtk   *groupKey
 }
 
 // Keys come in vendor-specific elements
@@ -162,6 +163,8 @@ func parseKeyData(b []byte) (*keyData, error) {
 		switch {
 		case e.id == elemRSN:
 			kd.rsnes = append(kd.rsnes, e.raw)
+		case e.id == elemRSNX:
+			kd.rsnxes = append(kd.rsnxes, e.raw)
 		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeGTK):
 			if kd.gtk != nil {
 				return nil, errors.New("more than one GTK")

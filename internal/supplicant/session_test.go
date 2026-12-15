@@ -25,6 +25,7 @@ type fakeDriver struct {
 	calls  []string
 	fail   map[string]error // by call
 	frames [][]byte         // management frames sent
+	auth   [][]byte         // SAE messages sent
 }
 
 func (d *fakeDriver) call(name string) error {
@@ -41,6 +42,16 @@ func (d *fakeDriver) installGroupKey(g *groupKey) error {
 	return d.call(fmt.Sprintf("group key %d", g.index))
 }
 func (d *fakeDriver) authorize(net.HardwareAddr) error { return d.call("authorize") }
+func (d *fakeDriver) authenticate(_ *joining, body []byte) error {
+	d.mu.Lock()
+	d.auth = append(d.auth, body)
+	d.mu.Unlock()
+	return d.call("authenticate")
+}
+func (d *fakeDriver) associate(*joining) error { return d.call("associate") }
+func (d *fakeDriver) deauthenticate(_ net.HardwareAddr, reason uint16) error {
+	return d.call(fmt.Sprintf("deauthenticate(%d)", reason))
+}
 func (d *fakeDriver) disconnect(reason uint16) error {
 	return d.call(fmt.Sprintf("disconnect %d", reason))
 }

@@ -44,6 +44,10 @@ func TestLabor(t *testing.T) {
 	mac80211 := []uint32{unix.NL80211_CMD_CONNECT, unix.NL80211_CMD_AUTHENTICATE, unix.NL80211_CMD_ASSOCIATE}
 	fullMAC := []uint32{unix.NL80211_CMD_CONNECT}
 	refused := errors.New("operation not supported")
+	withSAE := func(w *wiphyInfo) *wiphyInfo {
+		w.flags |= unix.NL80211_FEATURE_SAE
+		return w
+	}
 	for _, tt := range []struct {
 		name        string
 		w           *wiphyInfo
@@ -55,8 +59,8 @@ func TestLabor(t *testing.T) {
 	}{
 		{
 			name:        "mac80211",
-			w:           wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
-			want:        labor{eapolOverNL80211: true},
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
+			want:        labor{eapolOverNL80211: true, sae: true},
 			mfpOptional: true,
 			asksSAQuery: true,
 		},
@@ -64,27 +68,27 @@ func TestLabor(t *testing.T) {
 			name:        "mac80211, no SA Query responses",
 			w:           wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211),
 			saQueryErr:  refused,
-			want:        labor{eapolOverNL80211: true, noPTKRekey: true, saQueryErr: refused},
+			want:        labor{eapolOverNL80211: true, noPTKRekey: true, saQueryErr: refused, noSAE: "the driver does not support it"},
 			mfpOptional: true,
 		},
 		{
 			name: "brcmfmac",
-			w:    wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK),
-			want: labor{firmwareJoins: true, noPTKRekey: true},
+			w:    withSAE(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK)),
+			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware"},
 		},
 		{
 			name:        "mac80211, told to use a packet socket",
-			w:           wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
 			cfg:         Config{EAPOLTransport: "packet"},
-			want:        labor{},
+			want:        labor{sae: true},
 			mfpOptional: true,
 			asksSAQuery: true,
 		},
 		{
 			name:        "mac80211, told not to renew the pairwise key",
-			w:           wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
 			cfg:         Config{NoPTKRekey: true},
-			want:        labor{eapolOverNL80211: true, noPTKRekey: true},
+			want:        labor{eapolOverNL80211: true, noPTKRekey: true, sae: true},
 			mfpOptional: true,
 			asksSAQuery: true,
 		},

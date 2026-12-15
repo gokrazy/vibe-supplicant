@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gokrazy/vibe-supplicant/internal/sae"
 	"golang.org/x/sys/unix"
 )
 
@@ -17,6 +18,9 @@ type driver interface {
 	installPairwiseKey(ap net.HardwareAddr, tk []byte) error
 	installGroupKey(g *groupKey) error
 	authorize(ap net.HardwareAddr) error
+	authenticate(j *joining, body []byte) error
+	associate(j *joining) error
+	deauthenticate(ap net.HardwareAddr, reason uint16) error
 	disconnect(reason uint16) error
 	sendFrame(frame []byte) error // a management frame
 }
@@ -43,8 +47,13 @@ type session struct {
 	// and anyone could make us reconnect with one frame.
 	saQuery bool
 
+	// sae: we authenticate with SAE, then associate (nil: the kernel does both).
+	sae  *sae.Exchange
+	join *joining
+
 	// state
 	authorizedAt time.Time // zero: not yet
+	ignored      int       // frames, to log them ever more rarely
 	ctx          context.Context
 	events       <-chan event
 }
@@ -61,7 +70,11 @@ const (
 func (s *session) run(ctx context.Context, events <-chan event) error {
 	s.ctx, s.events = ctx, events
 	deadline := time.Now().Add(handshakeTimeout)
-	early, err := s.untilAssociated(deadline)
+	join := s.untilAssociated
+	if s.sae != nil {
+		join = s.joinWithSAE
+	}
+	early, err := join(deadline)
 	if err == nil {
 		err = s.untilAuthorized(deadline, early)
 	}
@@ -282,10 +295,18 @@ func (s *session) handleKey(ev *event) (authorized bool, err error) {
 		return false, leave(fatal.reason, err)
 	}
 	if err != nil {
-		s.logf("ignoring EAPOL frame: %v", err)
+		s.logIgnored("EAPOL", err)
 		return false, nil
 	}
 	return resp.authorize, s.apply(resp)
+}
+
+// logIgnored logs a frame we ignore, the first ones and then ever fewer:
+// anyone in range can send as many as they like.
+func (s *session) logIgnored(kind string, err error) {
+	if s.ignored++; s.ignored&(s.ignored-1) == 0 {
+		s.logf("ignoring %s frame (%d so far): %v", kind, s.ignored, err)
+	}
 }
 
 // apply carries out a handshake response.

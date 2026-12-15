@@ -107,19 +107,39 @@ func (r *rsneReader) suites() []uint32 {
 	return l
 }
 
+// The RSN extension element (IEEE 802.11-2020, 9.4.2.241)
+// has more capabilities.
+// The one we use: SAE with hash to element (H2E).
+const (
+	elemRSNX   = 244
+	rsnxCapH2E = 1 << 5
+)
+
+// ownRSNXE tells the AP that we derive SAE's password element by hash to element.
+var ownRSNXE = []byte{elemRSNX, 1, rsnxCapH2E}
+
+// offersH2E reports whether an AP's RSN extension element (nil: none)
+// offers SAE with hash to element.
+func offersH2E(rsnxe []byte) bool { return len(rsnxe) > 2 && rsnxe[2]&rsnxCapH2E != 0 }
+
 // negotiation is what we chose for an AP,
 // from what its RSN element offers and what we can do.
 type negotiation struct {
 	akm *akm
 	mfp bool   // management frame protection (IEEE 802.11-2020, 12.6.3)
-	own []byte // our RSN element, which tells the AP what we chose
+	h2e bool   // SAE with hash to element instead of hunting and pecking
+	own []byte // our RSN element (and extension element), which tell the AP what we chose
 }
 
 func (n *negotiation) String() string {
-	if n.mfp {
-		return n.akm.name + ", management frame protection"
+	s := n.akm.name
+	if n.h2e {
+		s += " with hash to element"
 	}
-	return n.akm.name
+	if n.mfp {
+		s += ", management frame protection"
+	}
+	return s
 }
 
 // capabilities is what we can do, apart from what an AP offers.
@@ -127,32 +147,33 @@ type capabilities struct {
 	mfp         bool // the driver can do management frame protection
 	mfpOptional bool // see labor.mfpOptional
 	requireMFP  bool // Config.RequireMFP
+	psk         bool // PSK and PSK-SHA256: we have the PSK
+	// SAE: the driver can do it, and we have the passphrase
+	// (not just the PSK). noSAE says why not.
+	sae   bool
+	noSAE string
 }
 
 // negotiate chooses what to use with an AP,
 // or says why we cannot join it.
-// All we can do is WPA2 with a passphrase and CCMP.
+// All we can do is WPA2 and WPA3 with a passphrase, and CCMP.
 //
 // Like iwd, we use management frame protection whenever the AP and the driver
 // can do it, not only when the AP requires it (but see labor.mfpOptional).
+// SAE requires it.
 // With Config.RequireMFP, we refuse an AP with which we cannot use it,
 // like wpa_supplicant with ieee80211w=2.
-func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
+func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, error) {
 	switch {
 	case ri.group != cipherCCMP:
 		return nil, fmt.Errorf("group cipher %08x, want CCMP", ri.group)
 	case !slices.Contains(ri.pairwise, cipherCCMP):
 		return nil, fmt.Errorf("pairwise ciphers %08x: no CCMP", ri.pairwise)
 	}
-	i := slices.IndexFunc(akms, func(a *akm) bool { return slices.Contains(ri.akms, a.suite) })
-	if i < 0 {
-		return nil, fmt.Errorf("authentication methods %08x: none we can use", ri.akms)
-	}
 	required := ri.capabilities&rsnCapMFPRequired != 0
 	capable := ri.capabilities&rsnCapMFPCapable != 0
 	bip := ri.mgmt == 0 || ri.mgmt == cipherBIPCMAC
 	possible := capable && bip && can.mfp
-	n := &negotiation{akm: akms[i], mfp: possible && (required || can.mfpOptional || can.requireMFP)}
 	switch {
 	case required && !capable:
 		return nil, errors.New("requires management frame protection, but is not capable of it (invalid RSN capabilities)")
@@ -165,6 +186,22 @@ func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 	case can.requireMFP && !possible:
 		return nil, errors.New("offers management frame protection only in a way that we or the driver cannot do, and the configuration requires it")
 	}
+	usable := func(a *akm) bool {
+		switch {
+		case !slices.Contains(ri.akms, a.suite):
+			return false
+		case a.sae:
+			return can.sae && possible
+		}
+		return can.psk
+	}
+	i := slices.IndexFunc(akms, usable)
+	if i < 0 {
+		return nil, fmt.Errorf("authentication methods %s: none we can use%s", akmNames(ri.akms), whyNot(ri, can, possible))
+	}
+	n := &negotiation{akm: akms[i]}
+	n.mfp = possible && (required || can.mfpOptional || can.requireMFP || n.akm.sae)
+	n.h2e = n.akm.sae && offersH2E(apRSNXE)
 	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}
 	if n.mfp {
 		own.capabilities |= rsnCapMFPCapable
@@ -175,5 +212,25 @@ func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 		own.capabilities |= rsnCapMFPRequired
 	}
 	n.own = marshalRSNE(own)
+	if n.h2e {
+		n.own = append(n.own, ownRSNXE...)
+	}
 	return n, nil
+}
+
+// whyNot says why we cannot use the AKMs that an AP offers and we implement.
+func whyNot(ri *rsnInfo, can capabilities, mfpPossible bool) string {
+	var why string
+	if slices.Contains(ri.akms, akmSAE.suite) {
+		switch {
+		case !can.sae:
+			why += "; SAE: " + can.noSAE
+		case !mfpPossible:
+			why += "; SAE: needs management frame protection, which the AP does not offer in a way we can do"
+		}
+	}
+	if !can.psk && (slices.Contains(ri.akms, akmPSK.suite) || slices.Contains(ri.akms, akmPSKSHA256.suite)) {
+		why += "; PSK: needs a passphrase of 8 to 63 characters, or the PSK"
+	}
+	return why
 }

@@ -342,6 +342,58 @@ func TestDowngrade(t *testing.T) {
 }
 
 // Message 1/4 has no MIC: anyone can send one.
+// The RSN extension element says whether the AP can do SAE with hash to element.
+// An attacker who strips it from the beacon makes us hunt and peck,
+// which leaks more about the password (the "Dragonblood" attacks).
+func TestRSNXEDowngrade(t *testing.T) {
+	h2e := []byte{elemRSNX, 1, rsnxCapH2E}
+	for _, tt := range []struct {
+		name   string
+		beacon []byte
+		elems  [][]byte // of message 3/4
+		want   string   // empty: accepted
+	}{
+		{name: "none"},
+		{name: "the beacon's", beacon: h2e, elems: [][]byte{h2e}},
+		{name: "stripped from the beacon", elems: [][]byte{h2e}, want: "RSN extension element f40120 differs from the beacon's  (downgrade attack?)"},
+		{name: "only in the beacon", beacon: h2e, want: "differs from the beacon's"},
+		{name: "another one", beacon: h2e, elems: [][]byte{{elemRSNX, 1, 0}}, want: "differs from the beacon's"},
+		{name: "two", beacon: h2e, elems: [][]byte{h2e, h2e}, want: "2 RSN extension elements"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newTestPair(t)
+			sta.apRSNXE = tt.beacon
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			elems := append([][]byte{apRSNE}, tt.elems...)
+			resp, err := sta.handle(ap.message3With(append(elems, ap.gtkKDE())...), encryptionUnknown)
+			if tt.want == "" {
+				if err != nil || resp.pairwiseKey == nil {
+					t.Fatalf("handle() = %+v, %v, want keys", resp, err)
+				}
+				return
+			}
+			fatal, ok := errors.AsType[*fatalError](err)
+			if !ok || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("handle() = %v, want a fatal error containing %q", err, tt.want)
+			}
+			if fatal.reason != reasonIEIn4WayDiffers {
+				t.Errorf("reason code %d, want %d", fatal.reason, reasonIEIn4WayDiffers)
+			}
+		})
+	}
+}
+
+// Until SAE has given us a PMK, there is nothing to derive keys from.
+func TestMessage1WithoutPMK(t *testing.T) {
+	ap, sta := newTestPairWith(t, akmSAE)
+	sta.pmk = nil
+	wantIgnored(t, sta, ap.message1(), "before the authentication")
+	// Nor is there a handshake that a message 3/4 could complete,
+	// with keys from what everyone knows.
+	ap.ptk = derivePTK(ap.akm, nil, ap.addr, ap.sta, ap.anonce, sta.snonce)
+	wantIgnored(t, sta, ap.message3(), "without message 1/4")
+}
+
 func TestForgedMessage1(t *testing.T) {
 	ap, sta := newTestPair(t)
 	forged := func() []byte {

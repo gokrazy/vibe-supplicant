@@ -70,6 +70,7 @@ type bss struct {
 	seenAgo time.Duration
 	ssid    []byte   // raw bytes: SSIDs need not be UTF-8
 	rsnes   [][]byte // RSN elements (normally one), as the AP sent them
+	rsnxe   []byte   // RSN extension element (nil: none)
 }
 
 // scanResults returns the kernel's scan results for our interface,
@@ -117,6 +118,10 @@ func parseBSS(nested []byte) (*bss, error) {
 			b.ssid = e.body
 		case e.id == elemRSN:
 			b.rsnes = append(b.rsnes, e.raw)
+		case e.id == elemRSNX && b.rsnxe != nil:
+			return nil, fmt.Errorf("scan result for %v with more than one RSN extension element", b.bssid)
+		case e.id == elemRSNX:
+			b.rsnxe = e.raw
 		}
 	}
 	return b, nil
@@ -140,7 +145,7 @@ func negotiateWith(b *bss, can capabilities) (*negotiation, error) {
 	if err != nil {
 		return nil, err
 	}
-	return negotiate(ri, can)
+	return negotiate(ri, b.rsnxe, can)
 }
 
 // candidate is an AP we could join, and what we would use with it.

@@ -44,7 +44,7 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	scan_ssid=1'
 
 # What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey krack rfkill no-ptk-rekey packet hex-psk hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition wrong-passphrase"
+VIBESUP_ROWS="wpa2 capture rekey krack rfkill no-ptk-rekey packet hex-psk hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition wpa3 wpa3-h2e wpa3-saquery wpa3-token wpa3-h2e-token wrong-passphrase wpa3-wrong-password"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -159,7 +159,7 @@ scenario pmf-required "WPA2-PSK with MFP required (PSK and PSK-SHA256)" \
 scenario pmf-saquery "MFP required; a spoofed deauthentication, then the AP forgets the station" \
 	HOSTAPD_EXTRA="$PMF" WPAS_REFERENCE="$PMF_REFERENCE" SAQUERY=1 CANNOT=firmware-like
 scenario transition "WPA2/WPA3 transition mode (PSK and SAE, MFP optional)" \
-	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK SAE\nieee80211w=1')"
+	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK SAE\nieee80211w=1')" WANT_AKM=SAE
 scenario transition-disable "WPA2/WPA3 transition mode, the AP disables transition mode; the AP restarts" \
 	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK SAE\nieee80211w=1\ntransition_disable=0x01')" RESTART_AP=1
 scenario wpa3 "WPA3-Personal (SAE, hunting and pecking), MFP required" \

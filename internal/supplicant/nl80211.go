@@ -184,9 +184,14 @@ func completeDump(dump func() ([]genetlink.Message, []netlink.Message, error)) (
 // wiphyInfo is what we need to know about a WiFi device.
 type wiphyInfo struct {
 	features extFeatures // NL80211_EXT_FEATURE_*
+	flags    uint32      // NL80211_FEATURE_*
 	ciphers  []uint32    // the cipher suites the driver supports
 	commands []uint32    // NL80211_CMD_* the driver implements
 }
+
+// canSAE reports whether we can authenticate with SAE:
+// frame by frame with NL80211_CMD_AUTHENTICATE, then associate.
+func (w *wiphyInfo) canSAE() bool { return w.flags&unix.NL80211_FEATURE_SAE != 0 && w.softMAC() }
 
 // softMAC reports whether the kernel (mac80211) authenticates and associates
 // for this driver, rather than the WiFi chip's firmware.
@@ -232,6 +237,9 @@ func (nl *nl80211) wiphy() (*wiphyInfo, error) {
 func (w *wiphyInfo) add(a attrs) error {
 	if b, ok := a[unix.NL80211_ATTR_EXT_FEATURES]; ok {
 		w.features = b
+	}
+	if flags, ok := a.uint32(unix.NL80211_ATTR_FEATURE_FLAGS); ok {
+		w.flags = flags
 	}
 	for b := a[unix.NL80211_ATTR_CIPHER_SUITES]; len(b) >= 4; b = b[4:] {
 		w.ciphers = append(w.ciphers, binary.NativeEndian.Uint32(b))
@@ -355,31 +363,80 @@ func eventFromMessage(m genetlink.Message, ifindex uint32) (event, bool) {
 	return ev, true
 }
 
+// joining is what the kernel needs to know to join an AP.
+type joining struct {
+	*candidate
+	own         net.HardwareAddr
+	overNL80211 bool // exchange EAPOL frames via nl80211
+}
+
 // connect asks the kernel (or the WiFi chip's firmware)
-// to authenticate ("open system": a formality) and associate with ap.
+// to authenticate ("open system": a formality) and associate with the AP.
 // The result is an NL80211_CMD_CONNECT event.
+func (nl *nl80211) connect(j *joining) error {
+	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
+		ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
+		ae.Flag(unix.NL80211_ATTR_PRIVACY, true)
+		j.encodeAssociation(ae)
+	})
+}
+
+// encodeAssociation adds what describes the association,
+// for NL80211_CMD_CONNECT and NL80211_CMD_ASSOCIATE.
 // With overNL80211, the EAPOL frames of the connection
 // arrive as NL80211_CMD_CONTROL_PORT_FRAME events,
 // on the network interface otherwise.
-func (nl *nl80211) connect(ap *candidate, overNL80211 bool) error {
-	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
-		ae.Flag(unix.NL80211_ATTR_SOCKET_OWNER, true)
-		ae.Bytes(unix.NL80211_ATTR_SSID, ap.ssid)
-		ae.Bytes(unix.NL80211_ATTR_MAC, ap.bssid)
-		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, ap.freqMHz)
-		ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
-		ae.Flag(unix.NL80211_ATTR_PRIVACY, true)
-		ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, unix.NL80211_WPA_VERSION_2)
-		ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, cipherCCMP)
-		ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, cipherCCMP)
-		ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, ap.n.akm.suite)
-		ae.Bytes(unix.NL80211_ATTR_IE, ap.n.own)
-		if ap.n.mfp {
-			ae.Uint32(unix.NL80211_ATTR_USE_MFP, unix.NL80211_MFP_REQUIRED)
-		}
-		// Until we say otherwise (authorize), let only EAPOL frames pass.
-		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT, true)
-		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211, overNL80211)
+func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
+	ae.Flag(unix.NL80211_ATTR_SOCKET_OWNER, true)
+	ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
+	ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
+	ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+	ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, unix.NL80211_WPA_VERSION_2)
+	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, cipherCCMP)
+	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, cipherCCMP)
+	ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, j.n.akm.suite)
+	ae.Bytes(unix.NL80211_ATTR_IE, j.n.own)
+	if j.n.mfp {
+		ae.Uint32(unix.NL80211_ATTR_USE_MFP, unix.NL80211_MFP_REQUIRED)
+	}
+	// Until we say otherwise (authorize), let only EAPOL frames pass.
+	ae.Flag(unix.NL80211_ATTR_CONTROL_PORT, true)
+	ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211, j.overNL80211)
+}
+
+// authenticate sends an SAE authentication frame to the AP;
+// body is what follows the algorithm number.
+// The kernel reports the AP's frames as NL80211_CMD_AUTHENTICATE events,
+// also that none came (NL80211_ATTR_TIMED_OUT).
+// Meanwhile, mac80211 retransmits our frame.
+//
+// An authentication has no owner:
+// closing our socket does not end it (see session.authenticateSAE).
+func (nl *nl80211) authenticate(j *joining, body []byte) error {
+	return nl.command(unix.NL80211_CMD_AUTHENTICATE, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
+		ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
+		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+		ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
+		ae.Bytes(unix.NL80211_ATTR_AUTH_DATA, body)
+	})
+}
+
+// associate asks the kernel to associate with the AP we authenticated with.
+// The kernel reports the AP's answer as NL80211_CMD_CONNECT,
+// no answer as NL80211_CMD_ASSOCIATE with NL80211_ATTR_TIMED_OUT,
+// and a deauthentication by the AP as NL80211_CMD_DEAUTHENTICATE.
+func (nl *nl80211) associate(j *joining) error {
+	return nl.ownerCommand(unix.NL80211_CMD_ASSOCIATE, j.encodeAssociation)
+}
+
+// deauthenticate ends an authentication or association in progress,
+// which NL80211_CMD_DISCONNECT does not: to the kernel, we are not connected.
+// From any socket but the owner's, the kernel refuses it once there is one.
+func (nl *nl80211) deauthenticate(ap net.HardwareAddr, reason uint16) error {
+	return nl.ownerCommand(unix.NL80211_CMD_DEAUTHENTICATE, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_MAC, ap)
+		ae.Uint16(unix.NL80211_ATTR_REASON_CODE, reason)
 	})
 }
 

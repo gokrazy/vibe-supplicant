@@ -5,6 +5,15 @@
 // The kernel scans, associates, and encrypts all frames once it has keys.
 // We choose the AP, do the key handshakes with it (see handshake)
 // and hand the keys to the kernel (see session.apply).
+// With WPA3, we first prove to the AP that we know the password,
+// and it to us (SAE, see session.joinWithSAE).
+//
+// What it does not do, and what stays open:
+//
+//   - SAE only with group 19 (P-256),
+//     without password identifiers and without SAE-PK.
+//   - Nothing authenticates a rejection of our SAE confirm:
+//     a forged one reads as a wrong password.
 package supplicant
 
 import (
@@ -21,8 +30,11 @@ import (
 )
 
 type Config struct {
-	Interface  string
-	SSID       string
+	Interface string
+	SSID      string
+	// Passphrase is the network's passphrase, for WPA2 and WPA3,
+	// or the PSK as 64 hexadecimal digits, which only WPA2 can use.
+	// WPA3 (SAE) takes a password of any length, WPA2 one of 8 to 63 bytes.
 	Passphrase string
 
 	// Hidden says that the network does not announce its SSID:
@@ -81,16 +93,26 @@ func Run(ctx context.Context, cfg Config) error {
 	default:
 		return fmt.Errorf("unknown EAPOL transport %q, want nl80211 or packet", cfg.EAPOLTransport)
 	}
-	pmk, err := pmkFromPassphrase(cfg.Passphrase, cfg.SSID)
-	if err != nil {
-		return err
+	if cfg.Passphrase == "" {
+		return errors.New("no passphrase")
 	}
 	c := &conn{
 		cfg:    cfg,
 		ssid:   []byte(cfg.SSID),
-		pmk:    pmk,
 		logf:   cfg.Logf,
 		avoids: make(map[string]time.Time),
+	}
+	var err error
+	c.pmk, err = pmkFromPassphrase(cfg.Passphrase, cfg.SSID)
+	if !isHexPSK(cfg.Passphrase) {
+		c.password = []byte(cfg.Passphrase)
+	}
+	if c.pmk == nil && c.password == nil {
+		return err
+	}
+	if err != nil {
+		// SAE takes passwords of any length.
+		c.logf("passphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", err)
 	}
 	return c.run(ctx)
 }
@@ -98,10 +120,11 @@ func Run(ctx context.Context, cfg Config) error {
 // conn holds what persists across connection attempts.
 type conn struct {
 	// config
-	cfg  Config
-	ssid []byte
-	pmk  []byte
-	logf func(string, ...any)
+	cfg      Config
+	ssid     []byte
+	pmk      []byte // for PSK (nil: the passphrase is not one WPA2 allows)
+	password []byte // for SAE (nil: we only have the PSK)
+	logf     func(string, ...any)
 
 	// state
 	avoids       map[string]time.Time // BSSID → until when to prefer other APs
@@ -323,11 +346,18 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
-	ap, err := c.chooseAP(bsses, maxAge, capabilities{
+	can := capabilities{
 		mfp:         w.canMFP(),
 		mfpOptional: labor.mfpOptional(),
 		requireMFP:  c.cfg.RequireMFP,
-	})
+		psk:         c.pmk != nil,
+		sae:         labor.sae && c.password != nil,
+		noSAE:       labor.noSAE,
+	}
+	if labor.sae && c.password == nil {
+		can.noSAE = "needs the passphrase, not the PSK"
+	}
+	ap, err := c.chooseAP(bsses, maxAge, can)
 	if err != nil {
 		return res, err
 	}
@@ -351,10 +381,6 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", labor.saQueryErr)
 	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
-	if err := nl.connect(ap, labor.eapolOverNL80211); err != nil {
-		return res, fmt.Errorf("connecting: %w", err)
-	}
-	res.ap = ap.bssid
 	s := &session{
 		drv:        nl,
 		ap:         ap.bssid,
@@ -362,18 +388,23 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		logf:       c.logf,
 		authorized: func() { c.setOperstate(linkModeDormant, operUp) },
 		saQuery:    ap.n.mfp && labor.asksSAQuery(),
+		join:       &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
 		hs: &handshake{
-			akm:    ap.n.akm,
-			pmk:    c.pmk,
-			aa:     ap.bssid,
-			spa:    ifi.HardwareAddr,
-			rsne:   ap.n.own,
-			apRSNE: ap.rsnes[0],
-			mfp:    ap.n.mfp,
+			akm:     ap.n.akm,
+			aa:      ap.bssid,
+			spa:     ifi.HardwareAddr,
+			rsne:    ap.n.own,
+			apRSNE:  ap.rsnes[0],
+			apRSNXE: ap.rsnxe,
+			mfp:     ap.n.mfp,
 
 			noPTKRekey: labor.noPTKRekey,
 		},
 	}
+	if err := c.join(nl, s); err != nil {
+		return res, fmt.Errorf("connecting: %w", err)
+	}
+	res.ap = ap.bssid
 	err = s.run(ctx, events)
 	res.lasted = !s.authorizedAt.IsZero() && time.Since(s.authorizedAt) >= minSessionTime
 	return res, err
@@ -387,4 +418,19 @@ func (c *conn) setOperstate(linkMode, state uint8) {
 		c.logf("setting the operational state of %s: %v", c.cfg.Interface, err)
 	}
 	c.operstateErr = err
+}
+
+// join starts joining the session's AP.
+// With SAE, we authenticate first (see session.joinWithSAE), then associate.
+// Otherwise, the kernel authenticates (open system) and associates in one step.
+func (c *conn) join(nl *nl80211, s *session) error {
+	if !s.join.n.akm.sae {
+		s.hs.pmk = c.pmk
+		return nl.connect(s.join)
+	}
+	var err error
+	if s.sae, err = c.newSAE(s.join); err != nil {
+		return err
+	}
+	return nl.authenticate(s.join, s.sae.Commit())
 }
