@@ -208,6 +208,19 @@ func disconnect(reason uint16, byAP bool) event {
 	return event{cmd: unix.NL80211_CMD_DISCONNECT, attrs: a}
 }
 
+// brcmfmac's firmware roams on its own, and tells us afterwards.
+// The handshake that the new AP starts is not one we can answer.
+func TestSessionDriverRoamed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := startSession(t, t.Context())
+		st.handshake()
+		other := net.HardwareAddr{2, 0, 0, 0, 0, 9}
+		st.events <- event{cmd: unix.NL80211_CMD_ROAM, attrs: attrs{unix.NL80211_ATTR_MAC: other}}
+		st.wantExit("the driver roamed to 02:00:00:00:00:09", causeAP)
+		st.wantCalls("disconnect 3")
+	})
+}
+
 func TestSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := startSession(t, t.Context())

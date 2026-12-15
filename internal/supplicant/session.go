@@ -204,6 +204,12 @@ func (s *session) next(deadline time.Time) (event, error) {
 			s.logIgnored("EAPOL", errors.New("the firmware does the key handshakes"))
 		case ev.cmd == unix.NL80211_CMD_DISCONNECT:
 			return event{}, s.disconnected(ev)
+		case ev.cmd == unix.NL80211_CMD_ROAM:
+			// The firmware of some drivers (brcmfmac) moves
+			// to another AP of the network on its own.
+			// That AP starts a new handshake,
+			// for which ours has the wrong address and elements.
+			return event{}, leave(reasonDeauthLeaving, fmt.Errorf("the driver roamed to %v: starting over", net.HardwareAddr(ev.attrs[unix.NL80211_ATTR_MAC])))
 		default:
 			return ev, nil
 		}
