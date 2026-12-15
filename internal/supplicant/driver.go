@@ -15,15 +15,36 @@ import "golang.org/x/sys/unix"
 // the WiFi chip's firmware joins the network in one operation.
 // It builds the association request,
 // and protects and checks management frames itself.
+// It may also do SAE and the key handshakes.
 type labor struct {
 	firmwareJoins    bool // FullMAC
 	eapolOverNL80211 bool // EAPOL frames come and go as nl80211 messages, not on a packet socket
 	noPTKRekey       bool // see handshake.noPTKRekey
 	saQueryErr       error
-	// sae: we can authenticate with SAE. noSAE says why not.
-	sae   bool
+	// sae is how SAE runs with this driver. noSAE says why it does not.
+	sae   saeWay
 	noSAE string
 }
+
+// saeWay is how SAE runs with a driver.
+type saeWay uint8
+
+const (
+	saeNone saeWay = iota
+	// mac80211: we authenticate with SAE, then associate.
+	saeByUs
+	// FullMAC: given the password, the firmware does SAE
+	// and the key handshakes (negotiation.offload).
+	saeInFirmware
+)
+
+// hashToElement reports whether we can derive SAE's password element
+// by hash to element.
+// With SAE in firmware, the firmware chooses,
+// and brcmfmac does not even send our RSN element
+// (it only reads from it whether to protect management frames):
+// we claim nothing in an RSN extension element.
+func (w saeWay) hashToElement() bool { return w == saeByUs }
 
 func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 	l := labor{
@@ -34,9 +55,11 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 	}
 	switch {
 	case w.canSAE():
-		l.sae = true
+		l.sae = saeByUs
+	case w.canSAEOffload():
+		l.sae = saeInFirmware
 	case l.firmwareJoins:
-		l.noSAE = "the driver authenticates in its firmware"
+		l.noSAE = "the driver authenticates in its firmware, which does not do SAE"
 	default:
 		l.noSAE = "the driver does not support it"
 	}
@@ -63,3 +86,10 @@ func (l labor) mfpOptional() bool { return !l.firmwareJoins }
 // so every query of an AP that knows us would end the connection.
 // That firmware does SA Query itself.
 func (l labor) asksSAQuery() bool { return l.saQueryErr == nil && !l.firmwareJoins }
+
+// eapolOnPacketSocket reports whether the AP's EAPOL frames reach us
+// on a packet socket on the interface, rather than as nl80211 messages,
+// or not at all: with SAE in firmware, the firmware does the key handshakes.
+func (l labor) eapolOnPacketSocket(n *negotiation) bool {
+	return !l.eapolOverNL80211 && !n.offload
+}

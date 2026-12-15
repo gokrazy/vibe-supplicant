@@ -24,7 +24,7 @@ func startSAE(t *testing.T, ctx context.Context, apPassword string) *saeTest {
 	t.Helper()
 	st := newSessionTest(t)
 	st.ap.akm, st.s.hs.akm, st.s.hs.pmk = akmSAE, akmSAE, nil
-	st.s.join = &joining{candidate: &candidate{bss: &bss{bssid: st.ap.addr}}, own: st.ap.sta}
+	st.s.join.n = &negotiation{akm: akmSAE, mfp: true}
 	exchange := func(password string, own, ap net.HardwareAddr) *sae.Exchange {
 		x, err := sae.New(sae.Config{Password: []byte(password), Own: own, AP: ap})
 		if err != nil {
@@ -294,4 +294,88 @@ func TestSessionTransitionDisable(t *testing.T) {
 		}
 		sa.leave()
 	})
+}
+
+// startOffload starts a session with a driver whose firmware does SAE
+// and the key handshakes.
+func startOffload(t *testing.T) *sessionTest {
+	st := newSessionTest(t)
+	st.s.hs.akm, st.s.hs.pmk = akmSAE, nil
+	st.s.join.n = &negotiation{akm: akmSAE, mfp: true, offload: true}
+	st.start(t.Context())
+	return st
+}
+
+func TestSessionSAEInFirmware(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := startOffload(t)
+		authorized := 0
+		st.s.authorized = func() { authorized++ }
+		st.connected()
+		// The firmware does the key handshakes: the frames are not for us.
+		st.frame(st.ap.message1())
+		synctest.Wait()
+		if authorized != 0 {
+			t.Error("authorized before the firmware said so")
+		}
+		st.events <- event{cmd: unix.NL80211_CMD_PORT_AUTHORIZED}
+		synctest.Wait()
+		if authorized != 1 {
+			t.Errorf("authorized %d times, want 1", authorized)
+		}
+		st.frame(st.ap.message1())
+		// Nothing is ours to do: no reply, no keys, no authorization.
+		st.wantCalls()
+		st.leave()
+		if st.s.authorizedAt.IsZero() {
+			t.Error("the session does not count as authorized")
+		}
+	})
+}
+
+func TestSessionSAEInFirmwareFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		events func(st *sessionTest)
+		want   string
+		calls  []string
+		after  time.Duration
+	}{
+		{
+			// brcmfmac reports every failure like this.
+			name: "the firmware gives up",
+			events: func(st *sessionTest) {
+				st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(16)}}
+			},
+			want: "the firmware could not connect (SAE, association or 4-way handshake; wrong passphrase?), status: 16",
+		},
+		{
+			name:   "the firmware says nothing",
+			events: func(*sessionTest) {},
+			want:   "the firmware did not connect in time",
+			calls:  []string{"disconnect 1"},
+			after:  handshakeTimeout + disconnectWait,
+		},
+		{
+			name:   "the firmware does not authorize",
+			events: func(st *sessionTest) { st.connected() },
+			want:   "the firmware did not authorize the connection in time",
+			calls:  []string{"disconnect 15"},
+			after:  handshakeTimeout + disconnectWait,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := startOffload(t)
+				start := time.Now()
+				tt.events(st)
+				// Not a wrong passphrase for sure: no backoff as for one.
+				st.wantExit(tt.want, causeAP)
+				if got := time.Since(start); got != tt.after {
+					t.Errorf("run() returned after %v, want %v", got, tt.after)
+				}
+				st.wantCalls(tt.calls...)
+			})
+		})
+	}
 }

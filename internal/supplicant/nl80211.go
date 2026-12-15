@@ -193,6 +193,15 @@ type wiphyInfo struct {
 // frame by frame with NL80211_CMD_AUTHENTICATE, then associate.
 func (w *wiphyInfo) canSAE() bool { return w.flags&unix.NL80211_FEATURE_SAE != 0 && w.softMAC() }
 
+// canSAEOffload reports whether the firmware of a FullMAC driver does SAE,
+// and the 4-way handshake after it, given the password
+// with NL80211_CMD_CONNECT (NL80211_ATTR_SAE_PASSWORD).
+// brcmfmac offers it if the firmware has the feature "sae"
+// (the Pi 4B's BCM43455, firmware 7.45.234).
+func (w *wiphyInfo) canSAEOffload() bool {
+	return !w.softMAC() && w.features.has(unix.NL80211_EXT_FEATURE_SAE_OFFLOAD) && w.canMFP()
+}
+
 // softMAC reports whether the kernel (mac80211) authenticates and associates
 // for this driver, rather than the WiFi chip's firmware.
 // Like iwd, we go by the commands the driver implements.
@@ -367,15 +376,27 @@ func eventFromMessage(m genetlink.Message, ifindex uint32) (event, bool) {
 type joining struct {
 	*candidate
 	own         net.HardwareAddr
-	overNL80211 bool // exchange EAPOL frames via nl80211
+	overNL80211 bool   // exchange EAPOL frames via nl80211
+	saePassword []byte // for the firmware, with SAE in firmware (negotiation.offload)
 }
 
 // connect asks the kernel (or the WiFi chip's firmware)
 // to authenticate ("open system": a formality) and associate with the AP.
 // The result is an NL80211_CMD_CONNECT event.
+//
+// With SAE in firmware (negotiation.offload),
+// the firmware authenticates with SAE and does the 4-way handshake.
+// brcmfmac reports the association once both are done,
+// then NL80211_CMD_PORT_AUTHORIZED (brcmf_bss_connect_done).
+// No EAPOL frame reaches us.
 func (nl *nl80211) connect(j *joining) error {
 	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
-		ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
+		if j.n.offload {
+			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
+			ae.Bytes(unix.NL80211_ATTR_SAE_PASSWORD, j.saePassword)
+		} else {
+			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
+		}
 		ae.Flag(unix.NL80211_ATTR_PRIVACY, true)
 		j.encodeAssociation(ae)
 	})
@@ -391,7 +412,15 @@ func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
 	ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
 	ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
 	ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
-	ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, unix.NL80211_WPA_VERSION_2)
+	// With SAE in firmware, WPA version 3, like wpa_supplicant
+	// (nl80211_connect_common): with version 2, brcmfmac sets the firmware
+	// of some chips up for WPA2 (brcmf_set_wpa_version),
+	// which then refuses the SAE AKM.
+	version := uint32(unix.NL80211_WPA_VERSION_2)
+	if j.n.offload {
+		version = unix.NL80211_WPA_VERSION_3
+	}
+	ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, version)
 	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, cipherCCMP)
 	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, cipherCCMP)
 	ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, j.n.akm.suite)

@@ -97,6 +97,9 @@ const (
 	maxSAEFailures = 3
 	retrySAEAfter  = time.Hour
 
+	// The longest password that the kernel passes to a firmware that does SAE.
+	maxFirmwareSAEPassword = 128
+
 	radioOffPoll = 2 * time.Second // while the radio is switched off
 )
 
@@ -439,7 +442,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	send := func(frame []byte, inClear bool) error {
 		return nl.sendEAPOL(ap.bssid, frame, inClear)
 	}
-	if !labor.eapolOverNL80211 {
+	if labor.eapolOnPacketSocket(ap.n) {
 		// Before we connect, so that no frame gets lost.
 		p, err := listenEAPOL(ifi)
 		if err != nil {
@@ -501,8 +504,12 @@ func (c *conn) setOperstate(linkMode, state uint8) {
 // With SAE, we authenticate first (see session.joinWithSAE), then associate.
 // Otherwise, the kernel authenticates (open system) and associates in one step.
 func (c *conn) join(nl *nl80211, s *session) error {
-	if !s.join.n.akm.sae {
+	switch {
+	case !s.join.n.akm.sae:
 		s.hs.pmk = c.pmk
+		return nl.connect(s.join)
+	case s.join.n.offload:
+		s.join.saePassword = c.password
 		return nl.connect(s.join)
 	}
 	var err error
@@ -545,11 +552,16 @@ func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
 		psk:         c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,
 		noPSK:       "needs a passphrase of 8 to 63 characters, or the PSK",
 		pskFirst:    c.pskFirst(),
-		sae:         labor.sae && c.password != nil,
+		sae:         labor.sae,
 		noSAE:       labor.noSAE,
 	}
-	if labor.sae && c.password == nil {
-		can.noSAE = "needs the passphrase, not the PSK"
+	switch {
+	case labor.sae != saeNone && c.password == nil:
+		can.sae, can.noSAE = saeNone, "needs the passphrase, not the PSK"
+	case labor.sae == saeInFirmware && len(c.password) > maxFirmwareSAEPassword:
+		// nl80211 refuses a longer NL80211_ATTR_SAE_PASSWORD
+		// (SAE_PASSWORD_MAX_LEN), and so would brcmfmac.
+		can.sae, can.noSAE = saeNone, fmt.Sprintf("the firmware takes a password of up to %d bytes", maxFirmwareSAEPassword)
 	}
 	switch {
 	case c.cfg.RequireSAE:

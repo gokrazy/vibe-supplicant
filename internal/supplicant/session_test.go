@@ -96,9 +96,10 @@ func newSessionTest(t *testing.T) *sessionTest {
 		errc:   make(chan error, 1),
 	}
 	st.s = &session{
-		drv: st.drv,
-		ap:  ap.addr,
-		hs:  hs,
+		drv:  st.drv,
+		ap:   ap.addr,
+		hs:   hs,
+		join: &joining{candidate: &candidate{bss: &bss{bssid: ap.addr}, n: &negotiation{akm: hs.akm}}, own: ap.sta},
 		send: func(frame []byte, inClear bool) error {
 			st.sent = append(st.sent, frame)
 			if inClear {
@@ -533,5 +534,24 @@ func TestSessionSAQuery(t *testing.T) {
 			st.wantCalls()
 			st.leave()
 		})
+	})
+}
+
+// With SAE in firmware, the firmware answers the AP's EAPOL frames.
+// Ours would be a second answer.
+// The handshake has a PMK here, unlike in a real session,
+// to show that no frame gets as far as that.
+func TestSessionSAEInFirmwareFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newSessionTest(t)
+		st.s.join.n = &negotiation{akm: st.s.hs.akm, offload: true}
+		st.start(t.Context())
+		st.frame(st.ap.message1())
+		st.connected()
+		st.frame(st.ap.message1())
+		st.events <- event{cmd: unix.NL80211_CMD_PORT_AUTHORIZED}
+		st.frame(st.ap.message1())
+		st.wantCalls()
+		st.leave()
 	})
 }

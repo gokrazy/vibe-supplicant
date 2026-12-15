@@ -53,6 +53,7 @@ func FuzzWiphy(f *testing.F) {
 		}
 		// What decides how we connect.
 		w.canSAE()
+		w.canSAEOffload()
 		w.canMFP()
 	})
 }

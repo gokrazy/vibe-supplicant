@@ -44,6 +44,10 @@ func TestLabor(t *testing.T) {
 	mac80211 := []uint32{unix.NL80211_CMD_CONNECT, unix.NL80211_CMD_AUTHENTICATE, unix.NL80211_CMD_ASSOCIATE}
 	fullMAC := []uint32{unix.NL80211_CMD_CONNECT}
 	refused := errors.New("operation not supported")
+	withMFP := func(w *wiphyInfo) *wiphyInfo {
+		w.ciphers = append(w.ciphers, cipherCCMP, cipherBIPCMAC)
+		return w
+	}
 	withSAE := func(w *wiphyInfo) *wiphyInfo {
 		w.flags |= unix.NL80211_FEATURE_SAE
 		return w
@@ -60,7 +64,7 @@ func TestLabor(t *testing.T) {
 		{
 			name:        "mac80211",
 			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
-			want:        labor{eapolOverNL80211: true, sae: true},
+			want:        labor{eapolOverNL80211: true, sae: saeByUs},
 			mfpOptional: true,
 			asksSAQuery: true,
 		},
@@ -74,13 +78,24 @@ func TestLabor(t *testing.T) {
 		{
 			name: "brcmfmac",
 			w:    withSAE(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK)),
-			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware"},
+			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware, which does not do SAE"},
+		},
+		{
+			name: "brcmfmac, the firmware does SAE",
+			w:    withMFP(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK, unix.NL80211_EXT_FEATURE_SAE_OFFLOAD)),
+			want: labor{firmwareJoins: true, noPTKRekey: true, sae: saeInFirmware},
+		},
+		{
+			// SAE requires management frame protection.
+			name: "brcmfmac, the firmware does SAE, but no BIP",
+			w:    wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK, unix.NL80211_EXT_FEATURE_SAE_OFFLOAD),
+			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware, which does not do SAE"},
 		},
 		{
 			name:        "mac80211, told to use a packet socket",
 			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
 			cfg:         Config{EAPOLTransport: "packet"},
-			want:        labor{sae: true},
+			want:        labor{sae: saeByUs},
 			mfpOptional: true,
 			asksSAQuery: true,
 		},
@@ -88,7 +103,7 @@ func TestLabor(t *testing.T) {
 			name:        "mac80211, told not to renew the pairwise key",
 			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
 			cfg:         Config{NoPTKRekey: true},
-			want:        labor{eapolOverNL80211: true, noPTKRekey: true, sae: true},
+			want:        labor{eapolOverNL80211: true, noPTKRekey: true, sae: saeByUs},
 			mfpOptional: true,
 			asksSAQuery: true,
 		},
@@ -102,5 +117,24 @@ func TestLabor(t *testing.T) {
 				t.Errorf("mfpOptional() = %v, asksSAQuery() = %v, want %v, %v", got.mfpOptional(), got.asksSAQuery(), tt.mfpOptional, tt.asksSAQuery)
 			}
 		})
+	}
+}
+
+func TestEAPOLOnPacketSocket(t *testing.T) {
+	psk, inFirmware := &negotiation{akm: akmPSK}, &negotiation{akm: akmSAE, offload: true}
+	for _, tt := range []struct {
+		name string
+		l    labor
+		n    *negotiation
+		want bool
+	}{
+		{"via nl80211", labor{eapolOverNL80211: true}, psk, false},
+		{"brcmfmac", labor{firmwareJoins: true}, psk, true},
+		// The firmware does the key handshakes: no EAPOL frame is for us.
+		{"brcmfmac, SAE in firmware", labor{firmwareJoins: true, sae: saeInFirmware}, inFirmware, false},
+	} {
+		if got := tt.l.eapolOnPacketSocket(tt.n); got != tt.want {
+			t.Errorf("%s: eapolOnPacketSocket() = %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }

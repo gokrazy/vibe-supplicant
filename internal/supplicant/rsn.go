@@ -126,9 +126,12 @@ func offersH2E(rsnxe []byte) bool { return len(rsnxe) > 2 && rsnxe[2]&rsnxCapH2E
 // from what its RSN element offers and what we can do.
 type negotiation struct {
 	akm *akm
-	mfp bool   // management frame protection (IEEE 802.11-2020, 12.6.3)
-	h2e bool   // SAE with hash to element instead of hunting and pecking
-	own []byte // our RSN element (and extension element), which tell the AP what we chose
+	mfp bool // management frame protection (IEEE 802.11-2020, 12.6.3)
+	h2e bool // SAE with hash to element instead of hunting and pecking
+	// offload: with SAE, the firmware does it and the 4-way handshake,
+	// given the password (see labor.sae).
+	offload bool
+	own     []byte // our RSN element (and extension element), which tell the AP what we chose
 }
 
 func (n *negotiation) String() string {
@@ -138,6 +141,9 @@ func (n *negotiation) String() string {
 	}
 	if n.mfp {
 		s += ", management frame protection"
+	}
+	if n.offload {
+		s += ", in firmware"
 	}
 	return s
 }
@@ -150,9 +156,9 @@ type capabilities struct {
 	// PSK and PSK-SHA256: we have the PSK, and may use it. noPSK says why not.
 	psk   bool
 	noPSK string
-	// SAE: the driver can do it, and we have the passphrase
-	// (not just the PSK). noSAE says why not.
-	sae   bool
+	// sae is how SAE runs: the driver can do it (see labor.sae),
+	// and we have the passphrase, not just the PSK. noSAE says why it does not.
+	sae   saeWay
 	noSAE string
 	// pskFirst: prefer PSK and PSK-SHA256, because SAE keeps failing
 	// (see conn.saeFailures).
@@ -196,7 +202,7 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 		case !slices.Contains(ri.akms, a.suite):
 			return false
 		case a.sae:
-			return can.sae && possible
+			return can.sae != saeNone && possible
 		}
 		return can.psk
 	}
@@ -210,7 +216,8 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 	}
 	n := &negotiation{akm: preference[i]}
 	n.mfp = possible && (required || can.mfpOptional || can.requireMFP || n.akm.sae)
-	n.h2e = n.akm.sae && offersH2E(apRSNXE)
+	n.offload = n.akm.sae && can.sae == saeInFirmware
+	n.h2e = n.akm.sae && can.sae.hashToElement() && offersH2E(apRSNXE)
 	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}
 	if n.mfp {
 		own.capabilities |= rsnCapMFPCapable
@@ -232,7 +239,7 @@ func whyNot(ri *rsnInfo, can capabilities, mfpPossible bool) string {
 	var why string
 	if slices.Contains(ri.akms, akmSAE.suite) {
 		switch {
-		case !can.sae:
+		case can.sae == saeNone:
 			why += "; SAE: " + can.noSAE
 		case !mfpPossible:
 			why += "; SAE: needs management frame protection, which the AP does not offer in a way we can do"

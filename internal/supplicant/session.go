@@ -117,6 +117,8 @@ func (s *session) next(deadline time.Time) (event, error) {
 			return event{}, local(ev.err)
 		case ev.frame != nil && !bytes.Equal(ev.from, s.ap):
 			// Not from our AP.
+		case ev.frame != nil && s.join.n.offload:
+			s.logIgnored("EAPOL", errors.New("the firmware does the key handshakes"))
 		case ev.cmd == unix.NL80211_CMD_DISCONNECT:
 			return event{}, s.disconnected(ev)
 		default:
@@ -197,6 +199,8 @@ func (s *session) untilAssociated(deadline time.Time) (early *event, err error) 
 	for {
 		ev, err := s.next(deadline)
 		switch {
+		case err == errDeadline && s.join.n.offload:
+			return nil, leave(reasonUnspecified, errors.New("the firmware did not connect in time (SAE, association and 4-way handshake)"))
 		case err == errDeadline:
 			return nil, leave(reasonUnspecified, errors.New("the association did not complete in time"))
 		case err != nil:
@@ -214,7 +218,17 @@ func (s *session) associated(ev event) error {
 	if _, ok := ev.attrs[unix.NL80211_ATTR_TIMED_OUT]; ok {
 		return errors.New("the association timed out")
 	}
-	if status, _ := ev.attrs.uint16(unix.NL80211_ATTR_STATUS_CODE); status != statusSuccess {
+	status, _ := ev.attrs.uint16(unix.NL80211_ATTR_STATUS_CODE)
+	switch {
+	case status != statusSuccess && s.join.n.offload:
+		// brcmfmac reports every failure of the firmware
+		// (SAE, the association, the 4-way handshake)
+		// as an authentication timeout (brcmf_bss_connect_done).
+		// A wrong password is one cause among others
+		// (an AP out of reach, the firmware), so we do not back off
+		// as for one, and after maxSAEFailures try PSK if the network allows it.
+		return fmt.Errorf("the firmware could not connect (SAE, association or 4-way handshake; wrong passphrase?), status: %v", statusCode(status))
+	case status != statusSuccess:
 		return fmt.Errorf("could not associate (no AP in range?), status: %v", statusCode(status))
 	}
 	// The firmware of a FullMAC driver can pick another AP of the network
@@ -227,6 +241,9 @@ func (s *session) associated(ev event) error {
 
 // untilAuthorized runs the first 4-way handshake.
 func (s *session) untilAuthorized(deadline time.Time, early *event) error {
+	if s.join.n.offload {
+		return s.untilFirmwareAuthorized(deadline)
+	}
 	s.logf("associated with %v, waiting for the 4-way handshake", s.ap)
 	for {
 		ev := early
@@ -250,10 +267,34 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 		}
 		if done {
 			s.logf("4-way handshake completed, connection authorized")
-			s.authorizedAt = time.Now()
-			if s.authorized != nil {
-				s.authorized()
-			}
+			s.authorizedNow()
+			return nil
+		}
+	}
+}
+
+func (s *session) authorizedNow() {
+	s.authorizedAt = time.Now()
+	if s.authorized != nil {
+		s.authorized()
+	}
+}
+
+// untilFirmwareAuthorized waits for a firmware that does SAE
+// and the key handshakes itself: brcmfmac reports the association
+// once they are done, then that the port is authorized.
+func (s *session) untilFirmwareAuthorized(deadline time.Time) error {
+	s.logf("associated with %v, waiting for the firmware to authorize the connection", s.ap)
+	for {
+		ev, err := s.next(deadline)
+		switch {
+		case err == errDeadline:
+			return leave(reason4WayHandshakeTimeout, errors.New("the firmware did not authorize the connection in time"))
+		case err != nil:
+			return err
+		case ev.cmd == unix.NL80211_CMD_PORT_AUTHORIZED:
+			s.logf("SAE and 4-way handshake completed in firmware, connection authorized")
+			s.authorizedNow()
 			return nil
 		}
 	}
