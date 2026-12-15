@@ -1,0 +1,98 @@
+#!/bin/sh
+# Swaps NetworkManager's supplicant:
+# vibesup in wpa_supplicant's place (on), or wpa_supplicant again (off).
+# NetworkManager keeps running, with its UI, profiles and secrets:
+# it notices the new owner of the D-Bus name fi.w1.wpa_supplicant1
+# and starts over with it (the connection drops for a few seconds).
+#
+#   sudo laptop/nm-swap on [path/to/vibesup]   # default: ~/go/bin/vibesup of $SUDO_USER
+#   sudo laptop/nm-swap off
+#   sudo laptop/nm-swap status
+#
+# "on" starts vibesup as a transient unit (vibesup-nm),
+# which queues for the D-Bus name, then stops wpa_supplicant:
+# the name goes straight to vibesup.
+# Nothing is masked or installed:
+# the next boot starts with wpa_supplicant as always.
+# If vibesup crashes, NetworkManager has D-Bus start wpa_supplicant again.
+#
+# Logs: journalctl -u vibesup-nm -f,
+# and NetworkManager's with journalctl -u NetworkManager -f.
+set -eu
+
+unit=vibesup-nm
+name=fi.w1.wpa_supplicant1
+
+# The unit that owns the D-Bus name, or nothing.
+owner() {
+	busctl list --no-legend --acquired | awk -v n="$name" '$1 == n { print $6 }'
+}
+
+wait_owner() {
+	i=0
+	while [ "$(owner)" != "$1" ]; do
+		i=$((i + 1))
+		if [ $i -gt 100 ]; then
+			echo "after 10 s, $name belongs to \"$(owner)\", not to $1" >&2
+			return 1
+		fi
+		sleep 0.1
+	done
+	echo "$name now belongs to $1"
+}
+
+case "${1:-}" in
+on)
+	bin=${2:-}
+	if [ -z "$bin" ]; then
+		home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+		bin=$home/go/bin/vibesup
+	fi
+	if [ ! -x "$bin" ]; then
+		echo "$bin: not an executable (build it: go install ./cmd/vibesup)" >&2
+		exit 1
+	fi
+	if systemctl is-active --quiet "$unit"; then
+		echo "$unit is running already: run $0 off first" >&2
+		exit 1
+	fi
+	if systemctl is-failed --quiet "$unit"; then
+		systemctl reset-failed "$unit"
+	fi
+	# A copy, so that rebuilding the tool does not change
+	# the running supplicant under NetworkManager's feet.
+	install -D -m 755 "$bin" /run/vibe-supplicant/vibesup
+	systemd-run --unit="$unit" --description="vibesup for NetworkManager" \
+		-p StateDirectory=vibe-supplicant \
+		/run/vibe-supplicant/vibesup -dbus -dbus-state-dir=/var/lib/vibe-supplicant
+	sleep 1
+	systemctl is-active --quiet "$unit" || {
+		journalctl -u "$unit" -n 20 --no-pager
+		exit 1
+	}
+	if systemctl is-active --quiet wpa_supplicant.service; then
+		systemctl stop wpa_supplicant.service
+	fi
+	wait_owner "$unit.service"
+	echo "on: NetworkManager now uses vibesup. Logs: journalctl -u $unit -f"
+	;;
+off)
+	if systemctl is-active --quiet "$unit"; then
+		systemctl stop "$unit"
+	fi
+	if systemctl is-failed --quiet "$unit"; then
+		systemctl reset-failed "$unit"
+	fi
+	systemctl start wpa_supplicant.service
+	wait_owner wpa_supplicant.service
+	echo "off: NetworkManager uses wpa_supplicant again"
+	;;
+status)
+	systemctl --no-pager status "$unit" wpa_supplicant.service || true
+	echo "$name belongs to: $(owner)"
+	;;
+*)
+	echo "usage: $0 on [path/to/vibesup] | off | status" >&2
+	exit 2
+	;;
+esac

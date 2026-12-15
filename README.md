@@ -12,5 +12,8 @@ A supplicant on the host does not depend on the firmware for that,
 and also opens the door to WPA3
 and to drivers that leave the handshake to the host entirely.
 
-It is under development;
-documentation follows.
+## On a Linux laptop
+
+[laptop/README.md](laptop/README.md) shows how vibesup takes the place
+of wpa_supplicant under NetworkManager,
+or runs on its own, with systemd-networkd.

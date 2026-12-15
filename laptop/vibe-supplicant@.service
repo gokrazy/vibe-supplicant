@@ -1,0 +1,58 @@
+# vibesup on a laptop's WiFi interface, e.g.
+# systemctl enable --now vibe-supplicant@wlan0.
+# It only connects: DHCP is systemd-networkd's (see wlan.network),
+# which starts once vibesup reports the connection authorized
+# (operational state up).
+[Unit]
+Description=vibe-supplicant on %I
+# Start with the interface, and stop when it goes away (e.g. a USB stick).
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device
+Before=network.target
+Wants=network.target
+# Two supplicants on one interface disconnect each other:
+# starting this one stops the others, and starting one of them stops this one.
+# wpa_supplicant's own units, as Debian installs them:
+# wpa_supplicant (D-Bus, for NetworkManager),
+# wpa_supplicant@ and wpa_supplicant-nl80211@.
+# NixOS's networking.wireless:
+# wpa_supplicant, or wpa_supplicant-<interface>.
+# After= only orders the stop before the start
+# (any ordering does, see systemd.unit(5)).
+Conflicts=wpa_supplicant.service wpa_supplicant@%i.service wpa_supplicant-nl80211@%i.service wpa_supplicant-%i.service iwd.service
+After=wpa_supplicant.service wpa_supplicant@%i.service wpa_supplicant-nl80211@%i.service wpa_supplicant-%i.service iwd.service
+
+[Service]
+ExecStart=/usr/local/bin/vibesup -interface=%I -config=/etc/vibe-supplicant/%I.json -state-file=/var/lib/vibe-supplicant/%I-state.json
+# vibesup exits when attempts keep failing on its side
+# (the driver, the kernel): a fresh start is its recovery.
+Restart=always
+RestartSec=2s
+StateDirectory=vibe-supplicant
+
+# nl80211, the operational state and the packet socket
+# (for EAPOL with drivers without control port frames) need these.
+# Nothing else does.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# AF_INET: the socket for the ioctl that brings the interface up.
+RestrictAddressFamilies=AF_NETLINK AF_PACKET AF_INET AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

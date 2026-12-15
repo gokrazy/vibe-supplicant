@@ -1,0 +1,12 @@
+# systemd-networkd for the WiFi interface:
+# DHCP once vibesup has connected.
+# Rename to match your interface (e.g. 50-wlan0.network).
+[Match]
+Name=wlan0
+
+[Network]
+DHCP=yes
+# Roaming to another AP of the network takes the connection down for a moment
+# (vibesup leaves the old AP before it joins the new one).
+# Keep the addresses across that, instead of starting DHCP over.
+IgnoreCarrierLoss=3s
