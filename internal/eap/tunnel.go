@@ -315,7 +315,7 @@ func (m *method) tlsConfig() *tls.Config {
 }
 
 func (m *method) verifyServer(cs tls.ConnectionState) error {
-	return verifyServer(cs.PeerCertificates, m.cfg.roots, time.Now())
+	return verifyServer(cs.PeerCertificates, m.cfg.roots, m.cfg.serverNames, m.cfg.serverNamesExact, time.Now())
 }
 
 func (m *method) run(conn *tls.Conn) error {

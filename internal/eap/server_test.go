@@ -109,6 +109,7 @@ func (p *testPKI) config(method string) Config {
 		Identity:       "alice@uni.example",
 		Password:       "secret",
 		CAFile:         p.caFile,
+		ServerNames:    []string{"uni.example"},
 		ClientCertFile: p.clientCert,
 		ClientKeyFile:  p.clientKey,
 	}

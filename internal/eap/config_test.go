@@ -6,7 +6,7 @@ import (
 )
 
 func TestConfigValidate(t *testing.T) {
-	ok := Config{Method: "peap", Identity: "a@b", Password: "p", CAFile: "ca.pem"}
+	ok := Config{Method: "peap", Identity: "a@b", Password: "p", CAFile: "ca.pem", ServerNames: []string{"b"}}
 	for _, tt := range []struct {
 		name    string
 		mod     func(*Config)
@@ -17,6 +17,9 @@ func TestConfigValidate(t *testing.T) {
 		{name: "TLS", mod: func(c *Config) {
 			c.Method, c.Password, c.ClientCertFile, c.ClientKeyFile = "tls", "", "c.pem", "c.key"
 		}},
+		{name: "ExactNames", mod: func(c *Config) {
+			c.ServerNames, c.ServerNamesExact = nil, []string{"radius.b."}
+		}},
 		{name: "UnknownMethod", mod: func(c *Config) { c.Method = "md5" }, wantErr: true},
 		{name: "NoPassword", mod: func(c *Config) { c.Password = "" }, wantErr: true},
 		{name: "NoIdentity", mod: func(c *Config) { c.Identity = "" }, wantErr: true},
@@ -24,6 +27,11 @@ func TestConfigValidate(t *testing.T) {
 		{name: "UnknownPhase2", mod: func(c *Config) { c.Method, c.Phase2 = "ttls", "chap" }, wantErr: true},
 		{name: "TLSNoCert", mod: func(c *Config) { c.Method = "tls" }, wantErr: true},
 		{name: "NoCA", mod: func(c *Config) { c.CAFile = "" }, wantErr: true},
+		{name: "NoNames", mod: func(c *Config) { c.ServerNames = nil }, wantErr: true},
+		{name: "EmptyName", mod: func(c *Config) { c.ServerNames = []string{""} }, wantErr: true},
+		{name: "LeadingDot", mod: func(c *Config) { c.ServerNames = []string{".uni.example"} }, wantErr: true},
+		{name: "Wildcard", mod: func(c *Config) { c.ServerNames = []string{"*.uni.example"} }, wantErr: true},
+		{name: "BadExact", mod: func(c *Config) { c.ServerNamesExact = []string{"a b"} }, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := ok

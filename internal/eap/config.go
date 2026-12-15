@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 )
 
 // Config says how we authenticate to the network's RADIUS server:
@@ -35,6 +36,15 @@ type Config struct {
 	// that may have issued the server's certificate.
 	CAFile string `json:"ca_file"`
 
+	// ServerNames are the names the server's certificate may be for:
+	// one of them, or a name below one
+	// ("uni.example" accepts "radius.uni.example").
+	ServerNames []string `json:"server_names"`
+
+	// ServerNamesExact, if set, are names
+	// one of which the server's certificate must be for exactly.
+	ServerNamesExact []string `json:"server_names_exact"`
+
 	// ClientCertFile (with the intermediate certificates)
 	// and ClientKeyFile are PEM files, for EAP-TLS.
 	ClientCertFile string `json:"client_cert_file"`
@@ -43,8 +53,8 @@ type Config struct {
 
 // String leaves out the password.
 func (c *Config) String() string {
-	return fmt.Sprintf("{Method:%s Identity:%q AnonymousIdentity:%q Phase2:%s CAFile:%s ClientCertFile:%s}",
-		c.Method, c.Identity, c.AnonymousIdentity, c.Phase2, c.CAFile, c.ClientCertFile)
+	return fmt.Sprintf("{Method:%s Identity:%q AnonymousIdentity:%q Phase2:%s CAFile:%s ServerNames:%q ServerNamesExact:%q ClientCertFile:%s}",
+		c.Method, c.Identity, c.AnonymousIdentity, c.Phase2, c.CAFile, c.ServerNames, c.ServerNamesExact, c.ClientCertFile)
 }
 
 type methodInfo struct {
@@ -96,6 +106,14 @@ func (c *Config) Validate() error {
 	if c.CAFile == "" {
 		return errors.New("EAP needs the CA certificate of the server (ca_file): without it, any AP with the network's name gets the credentials")
 	}
+	if len(c.ServerNames) == 0 && len(c.ServerNamesExact) == 0 {
+		return errors.New("EAP needs the names the server certificate may be for (server_names): without them, any certificate from the CA will do")
+	}
+	for _, n := range slices.Concat(c.ServerNames, c.ServerNamesExact) {
+		if !validHostName(strings.TrimSuffix(n, ".")) {
+			return fmt.Errorf("server name %q: not a host name (e.g. \"uni.example\", without wildcards)", n)
+		}
+	}
 	return nil
 }
 
@@ -107,6 +125,8 @@ type Settings struct {
 	password                string
 	pap                     bool
 	roots                   *x509.CertPool
+	serverNames             []string
+	serverNamesExact        []string
 	certs                   []tls.Certificate
 	random                  func([]byte)
 }
@@ -114,11 +134,13 @@ type Settings struct {
 // Load reads the files of a configuration that Validate accepted.
 func (c *Config) Load() (*Settings, error) {
 	s := &Settings{
-		method:   methodOf(c.Method),
-		identity: c.Identity,
-		password: c.Password,
-		pap:      c.Phase2 == "pap",
-		random:   func(b []byte) { rand.Read(b) },
+		method:           methodOf(c.Method),
+		identity:         c.Identity,
+		password:         c.Password,
+		pap:              c.Phase2 == "pap",
+		serverNames:      c.ServerNames,
+		serverNamesExact: c.ServerNamesExact,
+		random:           func(b []byte) { rand.Read(b) },
 	}
 	s.name = s.method.name
 	switch {

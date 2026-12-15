@@ -160,7 +160,8 @@ func TestRejected(t *testing.T) {
 	}
 }
 
-// A server whose certificate is not from the configured CA
+// A server whose certificate is not from the configured CA,
+// or not for the configured name,
 // gets nothing but the outer identity and our ClientHello.
 func TestRogueServer(t *testing.T) {
 	pki := newTestPKI(t, "radius.uni.example")
@@ -168,13 +169,18 @@ func TestRogueServer(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		srvPKI  *testPKI
+		names   []string
 		wantErr string
 	}{
-		{"OtherCA", rogue, "certificate signed by unknown authority"},
+		{"OtherCA", rogue, []string{"uni.example"}, "certificate signed by unknown authority"},
+		{"OtherName", pki, []string{"radius.other.example"}, "not for"},
+		{"Suffix", pki, []string{"ni.example"}, "not for"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			cfg := pki.config("peap")
+			cfg.ServerNames = tt.names
 			srv := newTestServer(t, tt.srvPKI, typePEAP)
-			peer := newTestPeer(t, pki.config("peap"))
+			peer := newTestPeer(t, cfg)
 			_, err := srv.converse(peer)
 			if fe := (*FatalError)(nil); !errors.As(err, &fe) || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("conversation: %v; want a fatal error containing %q", err, tt.wantErr)
