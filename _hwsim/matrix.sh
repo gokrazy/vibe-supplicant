@@ -11,8 +11,6 @@
 #
 # Each cell is PASS, FAIL, or "no AP" (this hostapd cannot create the AP).
 # matrix.sh fails if a cell is not what its scenario expects.
-# vibesup is under development:
-# it runs only the scenarios it is known to pass (VIBESUP_ROWS).
 # With a wrong passphrase, FAIL is expected,
 # and hostapd must have reported the mismatch:
 # failing for another reason does not count.
@@ -42,9 +40,6 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	group=CCMP
 	ieee80211w=0
 	scan_ssid=1'
-
-# What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey krack rfkill no-ptk-rekey packet probe hex-psk hidden networks networks-hidden open unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition transition-disable wpa3 wpa3-h2e wpa3-saquery wpa3-token wpa3-h2e-token gcmp256 ccmp256-saquery gcmp wpa3-ext-key rsn-override roam eap-peap eap-ttls eap-ttls-pap eap-tls eap-tls12 eap3 eap-reauth eap-pmksa eap-roam radius-peap radius-ttls radius-tls wrong-passphrase wpa3-wrong-password wpa3-ext-key-wrong-password eap-wrong-password"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -82,10 +77,6 @@ scenario() {
 	row="| $name | $desc |"
 	for station in $stations; do
 		log="$logdir/$name-$station.log"
-		if [ "$station" = vibesup ] && ! echo " $VIBESUP_ROWS " | grep -q " $name "; then
-			row="$row - |"
-			continue
-		fi
 		if [ -n "$onlyfor" ] && [ "$station" != "$onlyfor" ]; then
 			row="$row - |"
 			continue
