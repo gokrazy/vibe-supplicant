@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -42,6 +43,17 @@ type handshake struct {
 	counter    uint64 // the replay counter of the last message with a valid MIC
 	authentic  bool   // there was one
 	authorized bool   // the first 4-way handshake completed
+
+	// The keys we handed out for installation most recently.
+	// Installing a key again resets its packet number.
+	// For the pairwise key, with which we send, that means reusing nonces;
+	// for the group key, accepting replayed broadcast frames.
+	// The key reinstallation attacks (KRACK, CVE-2017-13077 and following)
+	// get a station to do that by replaying message 3/4 or group message 1/2.
+	// mac80211 refuses to install the same key again (since Linux 4.14),
+	// but drivers that do not use it (brcmfmac) rely on us.
+	installedTK  []byte
+	installedGTK *groupKey
 }
 
 func newHandshake(pmk []byte, aa, spa net.HardwareAddr, rsne []byte) *handshake {
@@ -114,13 +126,25 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	// The caller sends message 4/4 before it installs the pairwise key:
 	// the AP starts to decrypt only once it has seen it.
 	resp := &response{
-		reply:       h.ptk.sign(h.replyTo(msg, infoPairwise|infoSecure)),
-		pairwiseKey: h.ptk.tk,
-		groupKey:    gtk,
-		authorize:   !h.authorized,
+		reply:     h.ptk.sign(h.replyTo(msg, infoPairwise|infoSecure)),
+		groupKey:  h.newGroupKey(gtk),
+		authorize: !h.authorized,
+	}
+	if subtle.ConstantTimeCompare(h.installedTK, h.ptk.tk) != 1 {
+		h.installedTK = h.ptk.tk
+		resp.pairwiseKey = h.ptk.tk
 	}
 	h.authorized = true
 	return resp, nil
+}
+
+// newGroupKey returns gtk unless it is the installed one (see installedTK).
+func (h *handshake) newGroupKey(gtk *groupKey) *groupKey {
+	if old := h.installedGTK; old != nil && old.index == gtk.index && subtle.ConstantTimeCompare(old.key, gtk.key) == 1 {
+		return nil
+	}
+	h.installedGTK = gtk
+	return gtk
 }
 
 func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
@@ -130,7 +154,7 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 	}
 	return &response{
 		reply:    h.ptk.sign(h.replyTo(msg, infoSecure)),
-		groupKey: gtk,
+		groupKey: h.newGroupKey(gtk),
 	}, nil
 }
 

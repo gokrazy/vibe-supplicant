@@ -463,6 +463,9 @@ fi
 if [ "$OK" = 1 ] && [ "${KRACK:-0}" = 1 ]; then
 	echo "=== retransmitting handshake messages (KRACK)"
 	addr=$(sta_addr)
+	before=$(count 'installed .* key' "$LOGS/station.log")
+	# Without any, the comparison below would pass for a log that says nothing.
+	[ "$STATION" != vibesup ] || [ "$before" -gt 0 ] || fail "the station's log has no key installation to count"
 	# Each command makes hostapd send the message again,
 	# with the current keys and a new replay counter:
 	# what an attacker who delays and replays the AP's messages achieves.
@@ -474,6 +477,10 @@ if [ "$OK" = 1 ] && [ "${KRACK:-0}" = 1 ]; then
 		[ "$reply" = OK ] || OK=0
 		sleep 0.5
 	done
+	after=$(count 'installed .* key' "$LOGS/station.log")
+	if [ "$STATION" = vibesup ] && [ "$after" != "$before" ]; then
+		fail "the station installed keys again ($before installs before, $after after)"
+	fi
 	ping_both 3
 fi
 if [ "${SOAK:-0}" -gt 0 ]; then

@@ -220,12 +220,48 @@ func TestPTKRekey(t *testing.T) {
 	if bytes.Equal(resp.pairwiseKey, first.pairwiseKey) {
 		t.Error("the same pairwise key after renewing it")
 	}
-	want := &response{reply: resp.reply, pairwiseKey: ap.ptk.tk, groupKey: &ap.gtk}
+	// The group key is still the same one.
+	want := &response{reply: resp.reply, pairwiseKey: ap.ptk.tk}
 	if diff := cmp.Diff(want, resp, cmpResponse); diff != "" {
 		t.Errorf("response to the second message 3/4 mismatch (-want +got):\n%s", diff)
 	}
 	// The group key handshake uses the new keys.
 	mustHandle(t, sta, ap.groupMessage1())
+}
+
+// The key reinstallation attacks (KRACK) replay message 3/4 or group message 1/2,
+// e.g. by keeping our reply from the AP, which then retransmits.
+// Installing a key again resets its packet number.
+func TestKeyReinstallation(t *testing.T) {
+	ap, sta := newTestPair(t)
+	ap.complete(sta)
+	noKeys := func(what string, resp *response) {
+		t.Helper()
+		if diff := cmp.Diff(&response{reply: resp.reply}, resp, cmpResponse); diff != "" {
+			t.Errorf("response to %s mismatch (-want +got):\n%s", what, diff)
+		}
+	}
+
+	noKeys("a retransmitted message 3/4", mustHandle(t, sta, ap.message3()))
+	noKeys("a retransmitted group message 1/2", mustHandle(t, sta, ap.groupMessage1()))
+	// The 4-way handshake once more, with the same nonces.
+	noKeys("message 3/4 after a retransmitted message 1/4", ap.complete(sta))
+
+	// A new group key under the index of the old one is a new key.
+	ap.gtk.key = bytes.Repeat([]byte{0x49}, 16)
+	resp := mustHandle(t, sta, ap.groupMessage1())
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKey: &ap.gtk}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to group message 1/2 with a new key mismatch (-want +got):\n%s", diff)
+	}
+	noKeys("its retransmission", mustHandle(t, sta, ap.groupMessage1()))
+
+	// The same key under another index must be installed, too:
+	// the AP will use that index.
+	ap.gtk.index = 2
+	resp = mustHandle(t, sta, ap.groupMessage1())
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKey: &ap.gtk}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to group message 1/2 with a new index mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestReplayCounter(t *testing.T) {
