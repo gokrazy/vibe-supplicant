@@ -120,6 +120,8 @@ func (p *peap) result(b []byte) ([]byte, error) {
 			status = int(binary.BigEndian.Uint16(v[4:]))
 		case typ&tlvTypeMask == tlvCryptoBinding:
 			binding = v
+		case typ&tlvMandatory != 0:
+			return nil, fmt.Errorf("phase 2: mandatory TLV of type %d, which we do not implement", typ&tlvTypeMask)
 		}
 	}
 	resp := []byte{tlvMandatory >> 8, tlvResult, 0, 2, 0, byte(status)}

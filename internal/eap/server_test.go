@@ -163,8 +163,10 @@ type testServer struct {
 	// "mandatory" (the flag in the TLV's header), "version" 1, "subtype" response.
 	binding string
 
-	splitRecords bool // PEAP, TTLS: write each inner message in two TLS records
-	wrongIdent   bool // TTLS: MS-CHAP2-Success with another identifier
+	splitRecords bool   // PEAP, TTLS: write each inner message in two TLS records
+	wrongIdent   bool   // TTLS: MS-CHAP2-Success with another identifier
+	extraAVP     []byte // TTLS: AVPs after MS-CHAP2-Success (MS-CHAPv2), or after accepting (PAP)
+	extraTLV     []byte // PEAP: TLVs after the Result TLV
 
 	// state of a conversation
 	id       byte
@@ -462,6 +464,7 @@ func (srv *testServer) runPEAP(conn *tls.Conn) error {
 		copy(ours[40:], mac(ours))
 		wantResp = append(wantResp, ours...)
 	}
+	tlv = append(tlv, srv.extraTLV...)
 	if err := write(packet{code: codeRequest, id: 8, typ: typeTLV, data: tlv}.marshal()); err != nil {
 		return err
 	}
@@ -501,6 +504,11 @@ func (srv *testServer) runTTLS(conn *tls.Conn, cs tls.ConnectionState) error {
 	if srv.phase2 == "pap" {
 		ok = ok && string(bytes.TrimRight(avps[avpUserPassword], "\x00")) == srv.password && len(avps[avpUserPassword])%16 == 0
 		srv.accepted, srv.rejected = ok, !ok
+		if srv.extraAVP != nil {
+			if err := srv.write(conn, srv.extraAVP); err != nil {
+				return err
+			}
+		}
 		_, err := conn.Read(buf)
 		return err
 	}
@@ -526,7 +534,7 @@ func (srv *testServer) runTTLS(conn *tls.Conn, cs tls.ConnectionState) error {
 		ident++
 	}
 	success := append([]byte{ident}, authenticatorResponse(srv.authPassword(), ntResp, peerChal, chal[:16], srv.gotInner)...)
-	if err := srv.write(conn, appendAVP(nil, avpMSCHAP2Success, vendorMicrosoft, success)); err != nil {
+	if err := srv.write(conn, append(appendAVP(nil, avpMSCHAP2Success, vendorMicrosoft, success), srv.extraAVP...)); err != nil {
 		return err
 	}
 	srv.accepted = true

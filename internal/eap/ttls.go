@@ -84,7 +84,7 @@ func (t *ttls) run(conn *tls.Conn, cs tls.ConnectionState) error {
 
 func (t *ttls) reply(b []byte) error {
 	for len(b) > 0 {
-		code, vendor, _, data, rest, err := nextAVP(b)
+		code, vendor, mandatory, data, rest, err := nextAVP(b)
 		if err != nil {
 			return err
 		}
@@ -105,6 +105,9 @@ func (t *ttls) reply(b []byte) error {
 			t.logf("EAP: %s", failure(data))
 		case vendor == 0 && code == avpReplyMessage:
 			t.logf("EAP: message from the server: %q", printable(data))
+		case mandatory:
+			// We cannot do what it asks for (RFC 5281, 10.1).
+			return fmt.Errorf("mandatory AVP %d (vendor %d), which we do not implement", code, vendor)
 		}
 	}
 	return nil

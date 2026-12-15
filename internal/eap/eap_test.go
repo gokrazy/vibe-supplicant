@@ -234,6 +234,7 @@ func TestRogueServer(t *testing.T) {
 // exchange on to the real one. Against that, there is only the certificate check.
 func TestUnproven(t *testing.T) {
 	pki := newTestPKI(t, "radius.uni.example")
+	mandatory := appendAVP(nil, 99, 0, []byte{1})
 	for _, tt := range []struct {
 		name    string
 		typ     byte
@@ -251,6 +252,10 @@ func TestUnproven(t *testing.T) {
 		{"PEAPBindingVersion", typePEAP, "", func(srv *testServer) { srv.binding = "version" }, "Crypto-Binding TLV of version 1"},
 		{"PEAPBindingSubtype", typePEAP, "", func(srv *testServer) { srv.binding = "subtype" }, "Crypto-Binding TLV of subtype 1"},
 		{"TTLSWrongIdent", typeTTLS, "mschapv2", func(srv *testServer) { srv.wrongIdent = true }, "MS-CHAP2-Success with identifier"},
+		// What the server marks mandatory, and we do not know.
+		{"TTLSMandatoryAVP", typeTTLS, "mschapv2", func(srv *testServer) { srv.extraAVP = mandatory }, "mandatory AVP 99"},
+		{"TTLSPAPMandatoryAVP", typeTTLS, "pap", func(srv *testServer) { srv.extraAVP = mandatory }, "mandatory AVP 99"},
+		{"PEAPMandatoryTLV", typePEAP, "", func(srv *testServer) { srv.extraTLV = []byte{0x80, 99, 0, 1, 1} }, "mandatory TLV of type 99"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := pki.config(configName(tt.typ))
