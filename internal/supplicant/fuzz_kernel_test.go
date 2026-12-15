@@ -2,10 +2,12 @@ package supplicant
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
@@ -194,5 +196,82 @@ func FuzzAnsweredBy(f *testing.F) {
 			!bytes.Equal(frame[mgmtHeaderLen:mgmtHeaderLen+4], []byte{categorySAQuery, saQueryActionResponse, id[0], id[1]}) {
 			t.Errorf("answeredBy(%x) = true", frame)
 		}
+	})
+}
+
+// The frames in the kernel's notifications
+// (authentication, deauthentication and action frames,
+// which anyone in range can send) and its other attributes
+// must not make a session panic, install a key or authorize the connection:
+// neither before the AP's answer, nor after it,
+// nor when connected (where the keys are installed already).
+func FuzzSessionEvent(f *testing.F) {
+	const (
+		associated = 1 + iota
+		authorized
+	)
+	deauth := slices.Concat([]byte{0xc0, 0, 0, 0}, []byte{2, 0, 0, 0, 1, 0}, []byte{2, 0, 0, 0, 0, 0}, []byte{2, 0, 0, 0, 0, 0}, []byte{0, 0, 7, 0})
+	const none = 0 // no second event
+	f.Add(byte(0), uint8(unix.NL80211_CMD_CONNECT), uint8(none), []byte{}, uint16(0))
+	f.Add(byte(0), uint8(unix.NL80211_CMD_CONNECT), uint8(unix.NL80211_CMD_CONNECT), []byte{2, 0, 0, 0, 0, 0}, uint16(0))
+	f.Add(byte(0), uint8(unix.NL80211_CMD_DEAUTHENTICATE), uint8(none), deauth, uint16(0))
+	f.Add(byte(associated), uint8(unix.NL80211_CMD_DISCONNECT), uint8(none), []byte{}, uint16(15))
+	f.Add(byte(associated), uint8(unix.NL80211_CMD_ROAM), uint8(none), []byte{}, uint16(0))
+	f.Add(byte(associated), uint8(unix.NL80211_CMD_PORT_AUTHORIZED), uint8(none), []byte{2, 0, 0, 0, 0, 0}, uint16(0))
+	f.Add(byte(authorized), uint8(unix.NL80211_CMD_UNPROT_DEAUTHENTICATE), uint8(unix.NL80211_CMD_FRAME), deauth, uint16(0))
+	f.Add(byte(authorized), uint8(unix.NL80211_CMD_FRAME), uint8(none), deauth[:mgmtHeaderLen], uint16(0))
+	f.Add(byte(authorized), uint8(unix.NL80211_CMD_NOTIFY_CQM), uint8(unix.NL80211_CMD_NEW_SCAN_RESULTS), []byte{}, uint16(0))
+	f.Fuzz(func(t *testing.T, state byte, cmd, cmd2 uint8, frame []byte, code uint16) {
+		synctest.Test(t, func(t *testing.T) {
+			st := newSessionTest(t)
+			st.s.logf = func(string, ...any) {}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			st.start(ctx)
+			switch state % 3 {
+			case associated:
+				st.connected()
+			case authorized:
+				st.handshake()
+			}
+			synctest.Wait()
+			st.drv.mu.Lock()
+			st.drv.calls = nil
+			st.drv.mu.Unlock()
+
+			a := attrs{
+				unix.NL80211_ATTR_FRAME:       frame,
+				unix.NL80211_ATTR_MAC:         frame,
+				unix.NL80211_ATTR_STATUS_CODE: u16(code),
+				unix.NL80211_ATTR_REASON_CODE: u16(code),
+				unix.NL80211_ATTR_CQM:         frame, // nested attributes
+			}
+			if code&1 != 0 {
+				a[unix.NL80211_ATTR_TIMED_OUT] = nil
+			}
+			ended := false
+			for _, c := range []uint8{cmd, cmd2} {
+				if c == none || ended {
+					continue
+				}
+				select {
+				case st.events <- event{cmd: c, attrs: a}:
+				case <-st.errc:
+					ended = true
+				}
+			}
+			synctest.Wait()
+			cancel()
+			if !ended {
+				<-st.errc
+			}
+			st.drv.mu.Lock()
+			defer st.drv.mu.Unlock()
+			for _, call := range st.drv.calls {
+				if call == "authorize" || call == "pairwise key" || len(call) > 9 && call[:9] == "group key" {
+					t.Errorf("%q after an event without a handshake (calls %q)", call, st.drv.calls)
+				}
+			}
+		})
 	})
 }
