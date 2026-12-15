@@ -204,6 +204,7 @@ func TestChooseAP(t *testing.T) {
 		return b
 	}
 	wpa3 := unhex(t, "30140100000fac040100000fac040100000fac08cc00")
+	sha256 := marshalRSNE(&rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSKSHA256.suite}})
 	for _, tt := range []struct {
 		name     string
 		bsses    []*bss
@@ -240,6 +241,15 @@ func TestChooseAP(t *testing.T) {
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
 		}, want: 1, wantLog: "none we can use"},
+		{name: "at equal signal, the better method", bsses: []*bss{
+			ap(1, -4000),
+			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{sha256} }),
+			ap(3, -4000),
+		}, want: 2},
+		{name: "the stronger signal, not the better method", bsses: []*bss{
+			ap(1, -4000),
+			with(ap(2, -5000), func(b *bss) { b.rsnes = [][]byte{sha256} }),
+		}, want: 1},
 		{name: "SAE, not a stronger AP without it", sae: saeByUs, bsses: []*bss{
 			with(ap(1, -7000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
 			ap(2, -4000),

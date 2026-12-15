@@ -275,6 +275,9 @@ type candidate struct {
 //     nothing protects the frames before the association,
 //     which is why this does not outrank 1.
 //  3. The strongest signal.
+//  4. The method we prefer (see akms).
+//     PSK-SHA256 and PSK expose the passphrase alike,
+//     which is why this does not outrank 2 and 3.
 func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
 	now := time.Now()
@@ -314,5 +317,9 @@ func (a *candidate) better(b *candidate, pskFirst bool) bool {
 	if a.avoided != b.avoided {
 		return !a.avoided
 	}
-	return a.signal > b.signal
+	if a.signal != b.signal {
+		return a.signal > b.signal
+	}
+	rank := func(c *candidate) int { return slices.Index(slices.Concat(akms, akmsEAP), c.n.akm) }
+	return rank(a) < rank(b)
 }
