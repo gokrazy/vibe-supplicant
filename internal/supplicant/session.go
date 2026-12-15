@@ -75,10 +75,15 @@ type session struct {
 
 	// state
 	authorizedAt time.Time // zero: not yet
-	ignored      int       // frames, to log them ever more rarely
-	rekeys       rekeyWatch
-	ctx          context.Context
-	events       <-chan event
+	// recheck is the RADIUS server's certificate
+	// if EAP accepted it while the clock was wrong (nil: it was right).
+	// We check it again at recheckAt, until the clock is right.
+	recheck   *eap.Recheck
+	recheckAt time.Time
+	ignored   int // frames, to log them ever more rarely
+	rekeys    rekeyWatch
+	ctx       context.Context
+	events    <-chan event
 }
 
 // eapPeer is what the session needs of *eap.Peer.
@@ -87,6 +92,7 @@ type eapPeer interface {
 	MSK() []byte
 	Started() bool
 	Nakked() bool
+	ServerRecheck() *eap.Recheck
 	Close()
 }
 
@@ -170,8 +176,12 @@ func due(t time.Time) bool { return !t.IsZero() && !time.Now().Before(t) }
 // What can end a connection at any time, it returns as the error that ends it.
 func (s *session) next(deadline time.Time) (event, error) {
 	for {
-		ev, err := s.receive(deadline)
+		ev, err := s.receive(soonest(deadline, s.recheckAt))
 		switch {
+		case err == errDeadline && due(s.recheckAt):
+			if err := s.recheckCert(); err != nil {
+				return event{}, leave(reasonDeauthLeaving, err)
+			}
 		case err != nil:
 			return event{}, err
 		case ev.err != nil:
@@ -416,6 +426,7 @@ func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) er
 	case eap.Succeeded:
 		// The first half of the MSK is the PMK (IEEE 802.11-2020, 12.7.1.3).
 		s.hs.pmk = s.eap.MSK()[:pmkLen]
+		s.setRecheck(s.eap.ServerRecheck())
 		if s.authorizedAt.IsZero() {
 			s.logf("EAP authentication (%s) succeeded, waiting for the 4-way handshake", s.eapMethod)
 		} else {
@@ -434,6 +445,42 @@ func (s *session) handleEAP(version byte, packet []byte, enc frameEncryption) er
 		}
 		return leave(reason8021XAuthFailed, withCause(causeCredentials, fmt.Errorf("the RADIUS server rejected us (%s): wrong identity, password or certificate?", s.eapMethod)))
 	}
+	return nil
+}
+
+// clockCheckInterval is how often a session looks whether the clock is right
+// (see recheckCert): NTP sets it seconds after the connection is up. Arbitrary.
+const clockCheckInterval = 10 * time.Second
+
+// setRecheck makes r the certificate to check again (nil: none).
+// A reauthentication with the clock right leaves nothing to check.
+func (s *session) setRecheck(r *eap.Recheck) {
+	s.recheck = r
+	switch {
+	case r == nil:
+		s.recheckAt = time.Time{}
+	case s.recheckAt.IsZero():
+		s.recheckAt = time.Now().Add(clockCheckInterval)
+	}
+}
+
+// recheckCert checks the RADIUS server's certificate again
+// once the clock is right.
+// A device that starts in 1970 gets its time over the network,
+// so EAP accepted the certificate as of a time it could only assume.
+// If the certificate is not valid now, the connection ends:
+// the next attempt checks it with the right clock from the start.
+func (s *session) recheckCert() error {
+	done, err := s.recheck.Check(time.Now())
+	if !done {
+		s.recheckAt = time.Now().Add(clockCheckInterval)
+		return nil
+	}
+	s.recheckAt = time.Time{}
+	if err != nil {
+		return fmt.Errorf("the clock is right now, and the RADIUS server's certificate, accepted while it was not, is not valid: %w", err)
+	}
+	s.logf("the clock is right now: the RADIUS server's certificate %q is still valid", s.recheck.Subject())
 	return nil
 }
 

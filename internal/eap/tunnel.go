@@ -242,11 +242,12 @@ type method struct {
 	// state
 	framing framing
 	tunnel  *tunnel
+	server  *verifier
 	key     []byte // the MSK, from the handshake on
 }
 
 func newMethod(s *Settings, logf func(string, ...any)) *method {
-	m := &method{cfg: s, logf: logf}
+	m := &method{cfg: s, logf: logf, server: s.verifier()}
 	m.inner = s.method.inner(m)
 	return m
 }
@@ -309,13 +310,9 @@ func (m *method) tlsConfig() *tls.Config {
 		Certificates: m.cfg.certs,
 		// Checked in VerifyConnection, not with the rules of HTTPS.
 		InsecureSkipVerify:     true,
-		VerifyConnection:       m.verifyServer,
+		VerifyConnection:       m.server.verify,
 		SessionTicketsDisabled: true,
 	}
-}
-
-func (m *method) verifyServer(cs tls.ConnectionState) error {
-	return verifyServer(cs.PeerCertificates, m.cfg.roots, m.cfg.serverNames, m.cfg.serverNamesExact, time.Now())
 }
 
 func (m *method) run(conn *tls.Conn) error {
@@ -328,7 +325,7 @@ func (m *method) run(conn *tls.Conn) error {
 		return err
 	}
 	m.key = key
-	m.logf("EAP: %s, server certificate %q verified", versionName(cs.Version), cs.PeerCertificates[0].Subject)
+	m.logf("EAP: %s", m.server.verifiedMessage(cs))
 	return m.inner(conn, cs)
 }
 

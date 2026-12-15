@@ -205,6 +205,15 @@ func (p *Peer) Started() bool { return p.method != nil }
 // Nakked reports whether our last response proposed our method instead.
 func (p *Peer) Nakked() bool { return p.nakked }
 
+// ServerRecheck returns the server certificate of the current method
+// to check again once the clock is right, or nil.
+func (p *Peer) ServerRecheck() *Recheck {
+	if p.method == nil {
+		return nil
+	}
+	return p.method.server.recheck
+}
+
 // Close ends the method's goroutine.
 func (p *Peer) Close() {
 	if p.method != nil {

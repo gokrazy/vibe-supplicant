@@ -30,9 +30,16 @@ type testPKI struct {
 	clientKey  string
 }
 
+// The certificates are valid from before clockFloor on:
+// in synctest bubbles, the clock says 2000,
+// and they are checked as of the floor.
 func newTestPKI(t testing.TB, serverName string) *testPKI {
 	t.Helper()
-	notBefore, notAfter := time.Now().Add(-time.Hour), time.Now().AddDate(1, 0, 0)
+	return newTestPKIValid(t, serverName, clockFloor.Add(-time.Hour), time.Now().AddDate(100, 0, 0))
+}
+
+func newTestPKIValid(t testing.TB, serverName string, notBefore, notAfter time.Time) *testPKI {
+	t.Helper()
 	newKey := func() *ecdsa.PrivateKey {
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {

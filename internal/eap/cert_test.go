@@ -4,11 +4,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -365,4 +367,142 @@ func TestMatchesServerName(t *testing.T) {
 			t.Errorf("matchesServerName(%q, %q, true) = %v, want %v", tt.name, tt.want, got, tt.exact)
 		}
 	}
+}
+
+func TestValidityTime(t *testing.T) {
+	issued := clockFloor.AddDate(0, 0, 12)
+	for _, tt := range []struct {
+		name      string
+		now       time.Time
+		notBefore time.Time
+		want      time.Time
+	}{
+		{"ClockRight", issued.Add(time.Hour), issued, issued.Add(time.Hour)},
+		{"ClockWrongNewCert", time.Unix(4, 0), issued, issued},
+		{"ClockWrongOldCert", time.Unix(4, 0), clockFloor.AddDate(-1, 0, 0), clockFloor},
+		// Issued long after the floor: as of the floor, when it was not valid yet.
+		// As of its start, it would pass however long it has been expired.
+		{"ClockWrongFarCert", time.Unix(4, 0), clockFloor.Add(newCertWindow + time.Hour), clockFloor},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := validityTime(tt.now, &x509.Certificate{NotBefore: tt.notBefore}, clockFloor); !got.Equal(tt.want) {
+				t.Errorf("validityTime = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// With the clock in the past (synctest's 2000, like a Pi that just booted in 1970),
+// the server's certificate is accepted, to be checked again,
+// and a rogue one still is not.
+func TestWrongClock(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	rogue := newTestPKI(t, "radius.uni.example")
+	synctest.Test(t, func(t *testing.T) {
+		if !time.Now().Before(clockFloor) {
+			t.Fatalf("the bubble's clock says %v, want a time before %v", time.Now(), clockFloor)
+		}
+		srv := newTestServer(t, pki, typePEAP)
+		peer := newTestPeer(t, pki.config("peap"))
+		if res, err := srv.converse(peer); err != nil || res != Succeeded {
+			t.Errorf("with the right server: %v, %v; want success", res, err)
+		}
+		r := peer.ServerRecheck()
+		if r == nil {
+			t.Fatal("no recheck for a certificate checked with the clock wrong")
+		}
+		if done, err := r.Check(time.Now()); done || err != nil {
+			t.Errorf("Check with the clock wrong = %v, %v; want not done", done, err)
+		}
+		if done, err := r.Check(clockFloor.Add(time.Hour)); !done || err != nil {
+			t.Errorf("Check with the clock right = %v, %v; want done, without an error", done, err)
+		}
+
+		srv = newTestServer(t, rogue, typePEAP)
+		peer = newTestPeer(t, pki.config("peap"))
+		// Not for a reason that has to do with the time.
+		if _, err := srv.converse(peer); err == nil || strings.Contains(err.Error(), "the clock") {
+			t.Errorf("with a rogue server: %v; want an error, and not about the clock", err)
+		}
+	})
+}
+
+// While the clock is wrong, a server certificate that expired after the floor
+// is accepted only if its validity started shortly after the floor,
+// and then only until the clock is right.
+func TestWrongClockExpired(t *testing.T) {
+	verify := func(t *testing.T, p *testPKI, floor time.Time) (*verifier, error) {
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(p.caPEM)
+		leaf, err := x509.ParseCertificate(p.server.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := &verifier{roots: roots, serverNames: []string{"uni.example"}, floor: floor}
+		return v, v.verify(tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}})
+	}
+	day := 24 * time.Hour
+	// Valid for a day, long after the floor: never while the clock is wrong.
+	far := newTestPKIValid(t, "radius.uni.example", clockFloor.Add(newCertWindow+day), clockFloor.Add(newCertWindow+2*day))
+	// Valid for a day, shortly after the floor.
+	near := newTestPKIValid(t, "radius.uni.example", clockFloor.Add(day), clockFloor.Add(2*day))
+	// Valid at the floor, but a client's.
+	ca, caKey := testCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "CA"},
+		NotBefore:             clockFloor.Add(-day),
+		NotAfter:              clockFloor.Add(365 * day),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}, nil, nil)
+	client, _ := testCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "radius.uni.example"},
+		DNSNames:     []string{"radius.uni.example"},
+		NotBefore:    ca.NotBefore,
+		NotAfter:     ca.NotAfter,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca, caKey)
+	clientRoots := x509.NewCertPool()
+	clientRoots.AddCert(ca)
+	synctest.Test(t, func(t *testing.T) {
+		// The error says whose time that is: here the build's.
+		refused := func(err error, floor time.Time, origin string) bool {
+			return err != nil && strings.Contains(err.Error(), "the clock cannot be before "+floor.Format(time.RFC3339)+", "+origin)
+		}
+		if _, err := verify(t, far, clockFloor); !refused(err, clockFloor, "when this program was built") {
+			t.Errorf("certificate valid only long after the floor: %v; want an error that names the floor, from the build", err)
+		}
+		v, err := verify(t, near, clockFloor)
+		if err != nil {
+			t.Fatalf("certificate valid shortly after the floor: %v", err)
+		}
+		r := v.recheck
+		if r == nil {
+			t.Fatal("no recheck for a certificate checked as of another time")
+		}
+		if done, err := r.Check(time.Now()); done || err != nil {
+			t.Errorf("Check with the clock wrong = %v, %v; want not done", done, err)
+		}
+		if done, err := r.Check(clockFloor.Add(3 * day)); !done || err == nil {
+			t.Errorf("Check with the clock right = %v, %v; want done, with an error", done, err)
+		}
+		// The first result with the clock right is kept.
+		if done, err := r.Check(clockFloor.Add(day + time.Hour)); !done || err == nil {
+			t.Errorf("Check again = %v, %v; want the first result", done, err)
+		}
+
+		// Only a refusal for the time, as of the floor, names the floor:
+		// not one with the clock right (the floor before it)…
+		if _, err := verify(t, near, time.Now().Add(-day)); err == nil || !strings.Contains(err.Error(), "not yet valid") || strings.Contains(err.Error(), "the clock") {
+			t.Errorf("certificate not valid yet, with the clock right: %v; want crypto/x509's error, without the floor", err)
+		}
+		// …and not one for another reason.
+		v = &verifier{roots: clientRoots, floor: clockFloor}
+		err = v.verify(tls.ConnectionState{PeerCertificates: []*x509.Certificate{client}})
+		if err == nil || !strings.Contains(err.Error(), "incompatible key usage") || strings.Contains(err.Error(), "the clock") {
+			t.Errorf("a client's certificate, as of the floor: %v; want crypto/x509's error, without the floor", err)
+		}
+	})
 }

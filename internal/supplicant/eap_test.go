@@ -3,7 +3,13 @@ package supplicant
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"math/big"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,6 +24,7 @@ type fakeEAP struct {
 	msk             []byte
 	started, nakked bool
 	closed          bool
+	recheck         *eap.Recheck
 }
 
 func (f *fakeEAP) Handle(packet []byte) ([]byte, eap.Result, error) {
@@ -45,6 +52,8 @@ func (f *fakeEAP) MSK() []byte   { return f.msk }
 func (f *fakeEAP) Started() bool { return f.started }
 func (f *fakeEAP) Nakked() bool  { return f.nakked }
 func (f *fakeEAP) Close()        { f.closed = true }
+
+func (f *fakeEAP) ServerRecheck() *eap.Recheck { return f.recheck }
 
 type eapTest struct {
 	*sessionTest
@@ -272,6 +281,82 @@ func TestSessionEAPUnexpected(t *testing.T) {
 		st.wantCalls()
 		st.leave()
 	})
+}
+
+// testCert makes a certificate that is its own CA.
+func testCert(t *testing.T, notBefore, notAfter time.Time) *x509.Certificate {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "radius.example"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+// A device that boots in 1970 accepts the RADIUS server's certificate
+// as of a time it assumes, and gets the real time over the network.
+// Then the certificate must still be valid.
+func TestSessionCertRecheck(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		validFor time.Duration
+		reauth   bool   // the AP has us authenticate again, with the clock right
+		wantExit string // empty: the connection stays
+	}{
+		{name: "still valid", validFor: 24 * time.Hour},
+		{name: "expired", validFor: 30 * time.Minute, wantExit: "the clock is right now, and the RADIUS server's certificate, accepted while it was not, is not valid"},
+		// The reauthentication checked the certificate with the right clock.
+		{name: "expired, but authenticated again", validFor: 30 * time.Minute, reauth: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The clock is wrong for the first hour.
+				now := time.Now()
+				cert := testCert(t, now.Add(-time.Hour), now.Add(tt.validFor))
+				roots := x509.NewCertPool()
+				roots.AddCert(cert)
+
+				et := startEAP(t, t.Context())
+				et.peer.recheck = &eap.Recheck{Certs: []*x509.Certificate{cert}, Roots: roots, Floor: now.Add(time.Hour)}
+				et.connected()
+				et.authenticate()
+				et.frame(et.ap.message1())
+				et.ap.receiveMessage2(et.lastSent())
+				et.frame(et.ap.message3())
+				et.enc = frameEncrypted
+
+				time.Sleep(time.Hour - time.Minute)
+				if tt.reauth {
+					et.peer.recheck = nil
+					et.authenticate()
+				}
+				time.Sleep(2 * time.Minute)
+				synctest.Wait()
+				if tt.wantExit != "" {
+					et.wantExit(tt.wantExit, causeAP)
+					return
+				}
+				et.leave()
+			})
+		})
+	}
 }
 
 func TestParseEAPOL(t *testing.T) {

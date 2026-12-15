@@ -1,16 +1,68 @@
 package eap
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 )
 
-// verifyServer checks the server's certificate chain (its own first).
+// verifier checks the RADIUS server's certificate.
 // Without the check, anyone with an AP of the network's name
 // gets the MS-CHAPv2 exchange, or with PAP the password itself.
+type verifier struct {
+	// config
+	roots       *x509.CertPool
+	serverNames []string
+	exactNames  []string
+	floor       time.Time
+
+	// result: the time of the check, the time the certificates were valid at,
+	// and if the two differ, the certificates to check again
+	now, at time.Time
+	recheck *Recheck
+}
+
+func (s *Settings) verifier() *verifier {
+	return &verifier{roots: s.roots, serverNames: s.serverNames, exactNames: s.serverNamesExact, floor: s.floor}
+}
+
+func (v *verifier) verify(cs tls.ConnectionState) error {
+	now := time.Now()
+	at := now
+	if len(cs.PeerCertificates) > 0 {
+		at = validityTime(now, cs.PeerCertificates[0], v.floor)
+	}
+	err := verifyServer(cs.PeerCertificates, v.roots, v.serverNames, v.exactNames, at)
+	if inv, ok := errors.AsType[x509.CertificateInvalidError](err); ok && inv.Reason == x509.Expired && !at.Equal(now) {
+		// crypto/x509 names the time, but not that it is not the clock's.
+		return fmt.Errorf("%w (checked as of that time, not the clock's %s: the clock cannot be before %s, when this program was built)",
+			err, now.Format(time.RFC3339), v.floor.UTC().Format(time.RFC3339))
+	}
+	if err != nil {
+		return err
+	}
+	v.now, v.at, v.recheck = now, at, nil
+	if !at.Equal(now) {
+		v.recheck = &Recheck{Certs: cs.PeerCertificates, Roots: v.roots, Floor: v.floor}
+	}
+	return nil
+}
+
+func (v *verifier) verifiedMessage(cs tls.ConnectionState) string {
+	msg := fmt.Sprintf("%s, server certificate %q verified", versionName(cs.Version), cs.PeerCertificates[0].Subject)
+	if v.recheck != nil {
+		msg += fmt.Sprintf(" (valid as of %s: the clock says %s, which cannot be right; checking again once it is past %s)",
+			v.at.UTC().Format(time.RFC3339), v.now.Format(time.RFC3339), v.floor.UTC().Format(time.RFC3339))
+	}
+	return msg
+}
+
+// verifyServer checks the server's certificate chain (its own first).
 // roots is the CA the network's operator names, never the system's:
 // any web server's certificate would do.
 // serverNames is wpa_supplicant's domain_suffix_match,
@@ -151,3 +203,77 @@ func validHostName(s string) bool {
 	}
 	return true
 }
+
+// clockFloor is before this code was written: the clock cannot say less.
+// A Raspberry Pi starts in 1970 and sets its clock over the network,
+// which with WiFi it reaches only once connected.
+var clockFloor = time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+
+// BuildFloor returns a time before which the clock cannot be right:
+// the time of the commit the binary was built from, if it knows it.
+var BuildFloor = sync.OnceValue(func() time.Time {
+	floor := clockFloor
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return floor
+	}
+	for _, s := range bi.Settings {
+		if s.Key != "vcs.time" {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, s.Value); err == nil && t.After(floor) {
+			floor = t
+		}
+	}
+	return floor
+})
+
+const newCertWindow = 30 * 24 * time.Hour
+
+// validityTime returns the time at which to check the certificates:
+// now, unless the clock is wrong. Then it is floor,
+// or the start of leaf's validity if that is less than newCertWindow later
+// (a certificate issued shortly after the binary was built).
+// Otherwise a Pi that booted in 1970 never gets to set its clock.
+func validityTime(now time.Time, leaf *x509.Certificate, floor time.Time) time.Time {
+	if !now.Before(floor) {
+		return now
+	}
+	if leaf.NotBefore.After(floor) && leaf.NotBefore.Before(floor.Add(newCertWindow)) {
+		return leaf.NotBefore
+	}
+	return floor
+}
+
+// Recheck is a server certificate chain that was accepted
+// as valid at a time other than now, because the clock was wrong.
+// Once the clock is right, the chain must be valid then, too.
+type Recheck struct {
+	// config
+	Certs []*x509.Certificate // the server's first
+	Roots *x509.CertPool
+	Floor time.Time // before it, the clock is wrong
+
+	// state
+	done bool  // checked with the clock right…
+	err  error // …with this result
+}
+
+// Check reports, once the clock is right, whether the chain is valid now.
+// The first result with the clock right is kept.
+func (r *Recheck) Check(now time.Time) (done bool, err error) {
+	if r.done {
+		return true, r.err
+	}
+	if now.Before(r.Floor) {
+		return false, nil
+	}
+	r.done = true
+	if _, err := r.Certs[0].Verify(verifyOptions(r.Certs, r.Roots, now)); err != nil {
+		r.err = fmt.Errorf("server certificate %q: %w", r.Certs[0].Subject, err)
+	}
+	return true, r.err
+}
+
+// Subject names the server's certificate.
+func (r *Recheck) Subject() string { return r.Certs[0].Subject.String() }

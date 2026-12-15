@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Config says how we authenticate to the network's RADIUS server:
@@ -128,6 +129,7 @@ type Settings struct {
 	serverNames             []string
 	serverNamesExact        []string
 	certs                   []tls.Certificate
+	floor                   time.Time // see BuildFloor
 	random                  func([]byte)
 }
 
@@ -140,6 +142,7 @@ func (c *Config) Load() (*Settings, error) {
 		pap:              c.Phase2 == "pap",
 		serverNames:      c.ServerNames,
 		serverNamesExact: c.ServerNamesExact,
+		floor:            BuildFloor(),
 		random:           func(b []byte) { rand.Read(b) },
 	}
 	s.name = s.method.name
