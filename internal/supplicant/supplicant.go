@@ -116,6 +116,12 @@ type Config struct {
 	// Logf is where the log goes (nil: log.Printf).
 	Logf func(format string, v ...any)
 
+	// Authorized, if not nil, is called with true
+	// once the connection is ready for data frames,
+	// and with false when that connection is lost.
+	// It is called from the goroutine of Run, and must not block.
+	Authorized func(bool)
+
 	// Status, if not nil, is called as connection attempts progress,
 	// for programs that show it.
 	// It is called from the goroutine of Run, and must not block.
@@ -226,6 +232,9 @@ func Run(ctx context.Context, cfg Config) error {
 func newConn(cfg Config) (*conn, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
+	}
+	if cfg.Authorized == nil {
+		cfg.Authorized = func(bool) {}
 	}
 	if cfg.Status == nil {
 		cfg.Status = func(Status) {}
@@ -725,6 +734,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			c.setOperstate(linkModeDormant, operUp)
 			c.rememberTime(time.Now())
 			c.cfg.Status(Status{State: StateCompleted, BSSID: ap.bssid, AKM: ap.n.akm.suite})
+			c.cfg.Authorized(true)
 		},
 		status:     func(state string) { c.cfg.Status(Status{State: state, BSSID: ap.bssid, AKM: ap.n.akm.suite}) },
 		clockRight: func() { c.rememberTime(time.Now()) },
@@ -792,9 +802,12 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	return res, err
 }
 
-// ended tells Config.Status
+// ended tells Config.Authorized and Config.Status
 // that an attempt to connect, or the connection it led to, ended.
 func (c *conn) ended(res result, err error) {
+	if res.authorized {
+		c.cfg.Authorized(false)
+	}
 	c.cfg.Status(Status{State: StateDisconnected, BSSID: res.ap, Err: err, Credentials: res.cause == causeCredentials})
 }
 

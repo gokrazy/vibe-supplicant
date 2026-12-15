@@ -358,9 +358,10 @@ func TestEnded(t *testing.T) {
 	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	lost := errors.New("disconnected by the AP")
 	for _, tt := range []struct {
-		name string
-		res  result
-		want Status
+		name           string
+		res            result
+		wantAuthorized []bool
+		want           Status
 	}{
 		{
 			name: "no AP found",
@@ -373,15 +374,23 @@ func TestEnded(t *testing.T) {
 			want: Status{State: StateDisconnected, BSSID: ap, Err: lost, Credentials: true},
 		},
 		{
-			name: "a connection that was authorized",
-			res:  result{ap: ap, authorized: true, lasted: true},
-			want: Status{State: StateDisconnected, BSSID: ap, Err: lost},
+			name:           "a connection that was authorized",
+			res:            result{ap: ap, authorized: true, lasted: true},
+			wantAuthorized: []bool{false},
+			want:           Status{State: StateDisconnected, BSSID: ap, Err: lost},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var authorized []bool
 			var got []Status
-			c := &conn{cfg: Config{Status: func(st Status) { got = append(got, st) }}}
+			c := &conn{cfg: Config{
+				Authorized: func(yes bool) { authorized = append(authorized, yes) },
+				Status:     func(st Status) { got = append(got, st) },
+			}}
 			c.ended(tt.res, lost)
+			if diff := cmp.Diff(tt.wantAuthorized, authorized); diff != "" {
+				t.Errorf("Authorized mismatch (-want +got):\n%s", diff)
+			}
 			if diff := cmp.Diff([]Status{tt.want}, got, cmp.Comparer(func(a, b error) bool { return a == b })); diff != "" {
 				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
