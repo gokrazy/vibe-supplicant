@@ -18,6 +18,7 @@ import "golang.org/x/sys/unix"
 type labor struct {
 	firmwareJoins    bool // FullMAC
 	eapolOverNL80211 bool // EAPOL frames come and go as nl80211 messages, not on a packet socket
+	noPTKRekey       bool // see handshake.noPTKRekey
 	saQueryErr       error
 }
 
@@ -25,6 +26,7 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 	l := labor{
 		firmwareJoins:    !w.softMAC(),
 		eapolOverNL80211: w.features.has(unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211),
+		noPTKRekey:       cfg.NoPTKRekey || !w.features.has(unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
 		saQueryErr:       nl.saQueryErr,
 	}
 	switch cfg.EAPOLTransport {

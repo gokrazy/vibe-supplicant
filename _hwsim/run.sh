@@ -41,6 +41,10 @@
 #                   and expect the rekeys hostapd does in that time
 #                   (pairwise every 15 s, group every 10 s) to complete
 #   EAPOL=nl80211|packet  with STATION=vibesup: how to exchange EAPOL frames
+#   NO_PTK_REKEY=1  with STATION=vibesup: behave as with a driver
+#                   that cannot replace the pairwise key safely
+#                   (most real ones; mac80211_hwsim can):
+#                   expect a reconnect when the AP renews the pairwise key
 #   RESTART_AP=1    restart hostapd, expect a reconnect
 #   RFKILL=1        switch the station's radio off (rfkill) for 8 s,
 #                   expect a reconnect.
@@ -305,6 +309,7 @@ start_station() {
 	vibesup)
 		flags=
 		[ "$HIDDEN" = 1 ] && flags="$flags -hidden"
+		[ "${NO_PTK_REKEY:-0}" = 1 ] && flags="$flags -no-ptk-rekey"
 		[ -n "${EAPOL:-}" ] && flags="$flags -eapol=$EAPOL"
 		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" $flags >> "$LOGS/station.log" 2>&1 &
 		;;
@@ -489,6 +494,14 @@ s.send(radiotap + deauth)
 	hostapd_cli deauthenticate "$(sta_addr)" tx=0
 	in_ns ping -q -c 3 10.77.0.1 >/dev/null || true # provokes the AP's deauthentication
 	wait_authorized 30
+	ping_both 3
+	CONNECTIONS=2
+fi
+if [ "$OK" = 1 ] && [ "${NO_PTK_REKEY:-0}" = 1 ]; then
+	echo "=== waiting for the AP to renew the pairwise key (every 15 s): the station must reconnect"
+	sleep 16
+	wait_authorized 30
+	grep -q 'the AP renews the pairwise key' "$LOGS/station.log" || fail "the station did not refuse to renew the pairwise key"
 	ping_both 3
 	CONNECTIONS=2
 fi

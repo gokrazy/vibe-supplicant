@@ -20,6 +20,7 @@ func main() {
 	hidden := flag.Bool("hidden", false, "the network does not announce its name: ask for it when scanning")
 	requireMFP := flag.Bool("require-mfp", false, "refuse APs without management frame protection")
 	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
+	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
@@ -30,6 +31,7 @@ func main() {
 		Passphrase: os.Getenv("PASSPHRASE"),
 		Hidden:     *hidden,
 		RequireMFP: *requireMFP,
+		NoPTKRekey: *noPTKRekey,
 
 		EAPOLTransport: *eapol,
 	})

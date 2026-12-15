@@ -39,6 +39,11 @@ type Config struct {
 	// or "" for what the driver supports. For testing.
 	EAPOLTransport string
 
+	// NoPTKRekey treats the driver as one
+	// that cannot replace the pairwise key safely, as most cannot:
+	// we then reconnect when the AP renews the key. For testing.
+	NoPTKRekey bool
+
 	// Logf is where the log goes (nil: log.Printf).
 	Logf func(format string, v ...any)
 }
@@ -365,6 +370,8 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			rsne:   ap.n.own,
 			apRSNE: ap.rsnes[0],
 			mfp:    ap.n.mfp,
+
+			noPTKRekey: labor.noPTKRekey,
 		},
 	}
 	err = s.run(ctx, events)

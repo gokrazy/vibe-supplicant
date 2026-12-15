@@ -42,6 +42,10 @@ type handshake struct {
 	// The AP's RSN element, from its beacon or probe response.
 	apRSNE []byte
 	mfp    bool // management frame protection: the AP sends an IGTK
+	// noPTKRekey: the driver cannot replace the pairwise key of a connection
+	// without the risk of sending frames in the clear or under the wrong key.
+	// Like iwd, we then leave when the AP renews the key, and join again.
+	noPTKRekey bool
 
 	// state
 	// The SNonce stays while a 4-way handshake is in progress (haveSNonce),
@@ -190,7 +194,10 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 		return nil, fmt.Errorf("message 3/4: %w", err)
 	}
 	// The MIC is valid: from here on, errors end the connection.
+	renewing := h.installedTK != nil && subtle.ConstantTimeCompare(h.installedTK, h.ptk.tk) != 1
 	switch {
+	case renewing && h.noPTKRekey:
+		return nil, fatalf(reasonUnspecified, "the AP renews the pairwise key, which this driver cannot do safely")
 	case msg.Nonce != h.anonce:
 		// Only a retransmission can get here.
 		return nil, fatalf(reasonUnspecified, "message 3/4: ANonce differs from the one of its pairwise key")

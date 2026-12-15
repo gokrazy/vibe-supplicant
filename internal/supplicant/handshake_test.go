@@ -249,6 +249,19 @@ func TestPTKRekey(t *testing.T) {
 	mustHandle(t, sta, ap.groupMessage1())
 }
 
+// Most drivers cannot replace the pairwise key of a connection safely.
+func TestNoPTKRekey(t *testing.T) {
+	ap, sta := newTestPair(t)
+	sta.noPTKRekey = true
+	ap.complete(sta)
+	// A retransmission renews nothing.
+	mustHandle(t, sta, ap.message3())
+
+	ap.anonce = [nonceLen]byte{0xb}
+	ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+	wantFatal(t, sta, ap.message3(), "the AP renews the pairwise key")
+}
+
 // The key reinstallation attacks (KRACK) replay message 3/4 or group message 1/2,
 // e.g. by keeping our reply from the AP, which then retransmits.
 // Installing a key again resets its packet number.

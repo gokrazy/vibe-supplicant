@@ -44,7 +44,7 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	scan_ssid=1'
 
 # What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey krack rfkill packet hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition wrong-passphrase"
+VIBESUP_ROWS="wpa2 capture rekey krack rfkill no-ptk-rekey packet hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice pmf-required pmf-saquery transition wrong-passphrase"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -135,6 +135,8 @@ scenario wpa2 "WPA2-PSK, CCMP"
 scenario capture "WPA2-PSK; all data frames on the air must be encrypted" CAPTURE=1
 scenario rekey "WPA2-PSK, 20 s of pings across 1 pairwise and 2 group rekeys" SOAK=20
 scenario krack "WPA2-PSK, the AP retransmits handshake messages (KRACK)" KRACK=1
+scenario no-ptk-rekey "WPA2-PSK, the station reconnects instead of renewing the pairwise key, as with most drivers" \
+	NO_PTK_REKEY=1 ONLY=vibesup
 scenario packet "WPA2-PSK, 20 s of rekeys, EAPOL via a packet socket, as with brcmfmac" \
 	EAPOL=packet SOAK=20 ONLY=vibesup
 scenario hidden "WPA2-PSK, hidden SSID, station configured to probe for it" \
