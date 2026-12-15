@@ -31,7 +31,7 @@ type session struct {
 	drv  driver
 	ap   net.HardwareAddr
 	hs   *handshake
-	send func(ap net.HardwareAddr, frame []byte) error
+	send func(frame []byte, inClear bool) error
 	logf func(string, ...any)
 
 	// state
@@ -87,7 +87,7 @@ func (s *session) next(deadline time.Time) (event, error) {
 		case err != nil:
 			return event{}, err
 		case ev.err != nil:
-			// Reading the kernel's events failed:
+			// The kernel refused a command of ours, or events got lost:
 			// nothing the AP did.
 			return event{}, local(ev.err)
 		case ev.frame != nil && !bytes.Equal(ev.from, s.ap):
@@ -214,7 +214,7 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 		if ev.frame == nil {
 			continue
 		}
-		done, err := s.handleKey(ev.frame)
+		done, err := s.handleKey(ev)
 		if err != nil {
 			return err
 		}
@@ -236,7 +236,7 @@ func (s *session) untilDisconnected() error {
 		if ev.frame == nil {
 			continue
 		}
-		if _, err := s.handleKey(ev.frame); err != nil {
+		if _, err := s.handleKey(&ev); err != nil {
 			return err
 		}
 	}
@@ -244,8 +244,8 @@ func (s *session) untilDisconnected() error {
 
 // handleKey reacts to an EAPOL-Key frame from the AP.
 // It reports whether the first 4-way handshake completed with it.
-func (s *session) handleKey(frame []byte) (authorized bool, err error) {
-	resp, err := s.hs.handle(frame)
+func (s *session) handleKey(ev *event) (authorized bool, err error) {
+	resp, err := s.hs.handle(ev.frame, ev.enc)
 	if fatal, ok := errors.AsType[*fatalError](err); ok {
 		return false, leave(fatal.reason, err)
 	}
@@ -260,7 +260,7 @@ func (s *session) handleKey(frame []byte) (authorized bool, err error) {
 // The reply goes out before the pairwise key is installed:
 // the AP starts to decrypt only once it has seen message 4/4.
 func (s *session) apply(resp *response) error {
-	if err := s.send(s.ap, resp.reply); err != nil {
+	if err := s.send(resp.reply, resp.replyInClear); err != nil {
 		return leave(reasonUnspecified, local(fmt.Errorf("sending EAPOL frame: %w", err)))
 	}
 	// Our own mistakes only: the handshake hands out no such keys.

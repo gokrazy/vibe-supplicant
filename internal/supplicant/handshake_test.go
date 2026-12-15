@@ -147,7 +147,7 @@ func (ap *testAP) complete(sta *handshake) *response {
 
 func mustHandle(t testing.TB, sta *handshake, frame []byte) *response {
 	t.Helper()
-	resp, err := sta.handle(frame)
+	resp, err := sta.handle(frame, encryptionUnknown)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func mustHandle(t testing.TB, sta *handshake, frame []byte) *response {
 
 func wantIgnored(t *testing.T, sta *handshake, frame []byte, substr string) {
 	t.Helper()
-	_, err := sta.handle(frame)
+	_, err := sta.handle(frame, encryptionUnknown)
 	if _, fatal := errors.AsType[*fatalError](err); err == nil || fatal || !strings.Contains(err.Error(), substr) {
 		t.Fatalf("handle() = %v, want a non-fatal error containing %q", err, substr)
 	}
@@ -164,7 +164,7 @@ func wantIgnored(t *testing.T, sta *handshake, frame []byte, substr string) {
 
 func wantFatal(t *testing.T, sta *handshake, frame []byte, substr string) {
 	t.Helper()
-	_, err := sta.handle(frame)
+	_, err := sta.handle(frame, encryptionUnknown)
 	if _, fatal := errors.AsType[*fatalError](err); !fatal || !strings.Contains(err.Error(), substr) {
 		t.Fatalf("handle() = %v, want a fatal error containing %q", err, substr)
 	}
@@ -176,13 +176,13 @@ func TestHandshakes(t *testing.T) {
 	ap, sta := newTestPair(t)
 
 	resp := mustHandle(t, sta, ap.message1())
-	if diff := cmp.Diff(&response{reply: resp.reply}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, replyInClear: true}, resp, cmpResponse); diff != "" {
 		t.Fatalf("response to message 1/4 mismatch (-want +got):\n%s", diff)
 	}
 	ap.receiveMessage2(resp.reply)
 
 	resp = mustHandle(t, sta, ap.message3())
-	want := &response{reply: resp.reply, pairwiseKey: ap.ptk.tk, groupKey: &ap.gtk, authorize: true}
+	want := &response{reply: resp.reply, replyInClear: true, pairwiseKey: ap.ptk.tk, groupKey: &ap.gtk, authorize: true}
 	if diff := cmp.Diff(want, resp, cmpResponse); diff != "" {
 		t.Fatalf("response to message 3/4 mismatch (-want +got):\n%s", diff)
 	}
@@ -300,7 +300,7 @@ func TestDowngrade(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ap, sta := newTestPair(t)
 			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
-			resp, err := sta.handle(ap.message3With(append(tt.rsnes, ap.gtkKDE())...))
+			resp, err := sta.handle(ap.message3With(append(tt.rsnes, ap.gtkKDE())...), encryptionUnknown)
 			if tt.want == "" {
 				if err != nil || resp.pairwiseKey == nil {
 					t.Fatalf("handle() = %+v, %v, want keys", resp, err)
@@ -389,6 +389,51 @@ func TestSNonce(t *testing.T) {
 	if resp.pairwiseKey == nil || bytes.Equal(resp.pairwiseKey, tk) {
 		t.Error("the next 4-way handshake, with the same ANonce, did not bring a new pairwise key")
 	}
+}
+
+// With EAPOL frames over nl80211, the kernel says whether one was encrypted.
+func TestFrameEncryption(t *testing.T) {
+	ap, sta := newTestPair(t)
+	handle := func(frame []byte, enc frameEncryption, wantInClear bool) {
+		t.Helper()
+		resp, err := sta.handle(frame, enc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.replyInClear != wantInClear {
+			t.Errorf("reply in clear: %v, want %v", resp.replyInClear, wantInClear)
+		}
+	}
+	m1 := ap.message1()
+	handle(m1, frameUnencrypted, true)
+	ap.receiveMessage2(mustHandle(t, sta, m1).reply)
+	handle(ap.message3(), frameUnencrypted, true)
+	// Our message 4/4 got lost: the AP has no pairwise key yet.
+	handle(ap.message3(), frameUnencrypted, true)
+	handle(ap.groupMessage1(), frameEncrypted, false)
+
+	// Anyone can send an unencrypted message 1/4.
+	if _, err := sta.handle(ap.message1(), frameUnencrypted); err == nil || !strings.Contains(err.Error(), "unencrypted message 1/4") {
+		t.Errorf("handle(unencrypted message 1/4 with a pairwise key installed) = %v, want it ignored", err)
+	}
+	// The AP renews the pairwise key under the current one.
+	m1 = ap.message1()
+	resp, err := sta.handle(m1, frameEncrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap.receiveMessage2(resp.reply)
+	handle(ap.message3(), frameEncrypted, false)
+
+	// A transport that does not tell:
+	// in the clear until the first 4-way handshake completed.
+	ap, sta = newTestPair(t)
+	m1 = ap.message1()
+	handle(m1, encryptionUnknown, true)
+	ap.receiveMessage2(mustHandle(t, sta, m1).reply)
+	handle(ap.message3(), encryptionUnknown, true)
+	handle(ap.message3(), encryptionUnknown, false)
+	handle(ap.message1(), encryptionUnknown, false)
 }
 
 func TestReplayCounter(t *testing.T) {

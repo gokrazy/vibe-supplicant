@@ -75,7 +75,7 @@ type bss struct {
 // scanResults returns the kernel's scan results for our interface,
 // skipping entries it cannot parse.
 func (nl *nl80211) scanResults() ([]*bss, error) {
-	msgs, err := nl.dump(unix.NL80211_CMD_GET_SCAN)
+	msgs, err := nl.dump(unix.NL80211_CMD_GET_SCAN, nil)
 	if err != nil {
 		return nil, err
 	}

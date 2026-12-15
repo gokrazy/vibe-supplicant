@@ -40,6 +40,7 @@
 #   SOAK=<seconds>  keep pinging for this long,
 #                   and expect the rekeys hostapd does in that time
 #                   (pairwise every 15 s, group every 10 s) to complete
+#   EAPOL=nl80211|packet  with STATION=vibesup: how to exchange EAPOL frames
 #   RESTART_AP=1    restart hostapd, expect a reconnect
 #   KICK=1          let the connection last (35 s),
 #                   then make the AP drop the station: expect a reconnect
@@ -298,9 +299,10 @@ wpa_supplicant_conf() {
 start_station() {
 	case "$STATION" in
 	vibesup)
-		hidden=
-		[ "$HIDDEN" = 1 ] && hidden=-hidden
-		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" $hidden >> "$LOGS/station.log" 2>&1 &
+		flags=
+		[ "$HIDDEN" = 1 ] && flags="$flags -hidden"
+		[ -n "${EAPOL:-}" ] && flags="$flags -eapol=$EAPOL"
+		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" $flags >> "$LOGS/station.log" 2>&1 &
 		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"

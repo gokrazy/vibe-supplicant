@@ -164,3 +164,13 @@ func TestElements(t *testing.T) {
 		t.Errorf("elements() mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func encodeAttrs(t testing.TB, fn func(ae *netlink.AttributeEncoder)) []byte {
+	ae := netlink.NewAttributeEncoder()
+	fn(ae)
+	b, err := ae.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

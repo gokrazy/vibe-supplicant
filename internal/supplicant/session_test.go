@@ -47,6 +47,7 @@ type sessionTest struct {
 	ap     *testAP
 	drv    *fakeDriver
 	sent   [][]byte
+	enc    frameEncryption // of the AP's frames: unencrypted until the handshake helper ran
 	events chan event
 	errc   chan error
 	s      *session // read it only after run returned
@@ -66,6 +67,7 @@ func newSessionTest(t *testing.T) *sessionTest {
 		t:      t,
 		ap:     ap,
 		drv:    &fakeDriver{fail: make(map[string]error)},
+		enc:    frameUnencrypted,
 		events: make(chan event),
 		errc:   make(chan error, 1),
 	}
@@ -73,8 +75,11 @@ func newSessionTest(t *testing.T) *sessionTest {
 		drv: st.drv,
 		ap:  ap.addr,
 		hs:  hs,
-		send: func(_ net.HardwareAddr, frame []byte) error {
+		send: func(frame []byte, inClear bool) error {
 			st.sent = append(st.sent, frame)
+			if inClear {
+				return st.drv.call("send in clear")
+			}
 			return st.drv.call("send")
 		},
 		logf: t.Logf,
@@ -88,7 +93,10 @@ func (st *sessionTest) connected() {
 	st.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(0)}}
 }
 
-func (st *sessionTest) frame(b []byte) { st.events <- event{frame: b, from: st.ap.addr} }
+// frame delivers b the way the AP sends it (see sessionTest.enc).
+func (st *sessionTest) frame(b []byte) {
+	st.events <- event{frame: b, from: st.ap.addr, enc: st.enc}
+}
 
 // lastSent returns the frame the session sent last,
 // once the session has processed what it received.
@@ -133,7 +141,8 @@ func (st *sessionTest) handshake() {
 	st.frame(st.ap.message1())
 	st.ap.receiveMessage2(st.lastSent())
 	st.frame(st.ap.message3())
-	st.wantCalls("send", "send", "pairwise key", "group key 1", "authorize")
+	st.wantCalls("send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
+	st.enc = frameEncrypted
 }
 
 func disconnect(reason uint16, byAP bool) event {
@@ -154,14 +163,15 @@ func TestSession(t *testing.T) {
 		st.wantCalls()
 		st.connected()
 		st.ap.receiveMessage2(st.lastSent())
-		st.wantCalls("send")
+		st.wantCalls("send in clear")
 
 		st.events <- event{frame: st.ap.message3(), from: net.HardwareAddr{2, 0, 0, 0, 9, 9}}
 		st.wantCalls()
 
-		// The reply goes out before the keys are installed.
+		// The reply goes out before the keys are installed, unencrypted.
 		st.frame(st.ap.message3())
-		st.wantCalls("send", "pairwise key", "group key 1", "authorize")
+		st.wantCalls("send in clear", "pairwise key", "group key 1", "authorize")
+		st.enc = frameEncrypted
 
 		st.ap.gtk.index = 2
 		st.frame(st.ap.groupMessage1())
@@ -185,7 +195,7 @@ func TestSessionWrongPassphrase(t *testing.T) {
 		// hostapd cannot verify our MIC, retransmits message 1/4, and gives up.
 		st.events <- disconnect(reason4WayHandshakeTimeout, true)
 		st.wantExit("wrong passphrase?", causeCredentials)
-		st.wantCalls("send")
+		st.wantCalls("send in clear")
 	})
 }
 
@@ -205,7 +215,7 @@ func TestSessionForgedMessage1(t *testing.T) {
 		forged.Nonce = [nonceLen]byte{0xba, 0xd}
 		st.frame(forged.marshal())
 		st.frame(st.ap.message3())
-		st.wantCalls("send", "send", "send", "pairwise key", "group key 1", "authorize")
+		st.wantCalls("send in clear", "send in clear", "send in clear", "pairwise key", "group key 1", "authorize")
 		st.events <- disconnect(reasonDeauthLeaving, true)
 		st.wantExit("disconnected by the AP", causeAP)
 	})
@@ -233,7 +243,7 @@ func TestSessionTimeouts(t *testing.T) {
 		{"no message 3/4", func(st *sessionTest) {
 			st.connected()
 			st.frame(st.ap.message1())
-		}, "4-way handshake did not complete in time", []string{"send", "disconnect 15"}},
+		}, "4-way handshake did not complete in time", []string{"send in clear", "disconnect 15"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -283,7 +293,7 @@ func TestSessionFatal(t *testing.T) {
 		// Not the RSN element of the beacon.
 		st.frame(st.ap.message3With(ownRSNE, st.ap.gtkKDE()))
 		st.wantExit("downgrade attack?", causeAP)
-		st.wantCalls("send", "disconnect 17")
+		st.wantCalls("send in clear", "disconnect 17")
 	})
 }
 
@@ -297,7 +307,7 @@ func TestSessionKeyRefused(t *testing.T) {
 		st.ap.receiveMessage2(st.lastSent())
 		st.frame(st.ap.message3())
 		st.wantExit("installing the pairwise key", causeLocal)
-		st.wantCalls("send", "send", "pairwise key", "disconnect 1")
+		st.wantCalls("send in clear", "send in clear", "pairwise key", "disconnect 1")
 		if !st.s.authorizedAt.IsZero() {
 			t.Error("authorized after a failed key installation")
 		}

@@ -75,10 +75,11 @@ func newHandshake(pmk []byte, aa, spa net.HardwareAddr, rsne, apRSNE []byte) *ha
 // response says what to do about a message, in this order:
 // send the reply, install the keys, authorize the connection.
 type response struct {
-	reply       []byte
-	pairwiseKey []byte    // nil: none
-	groupKey    *groupKey // nil: none
-	authorize   bool
+	reply        []byte
+	replyInClear bool      // unencrypted, even if a pairwise key is installed
+	pairwiseKey  []byte    // nil: none
+	groupKey     *groupKey // nil: none
+	authorize    bool
 }
 
 // A fatalError ends the connection.
@@ -97,7 +98,23 @@ func fatalf(reason uint16, format string, a ...any) error {
 // handle processes an EAPOL-Key frame from the AP.
 // It returns a *fatalError if the connection must end,
 // and any other error if the frame is to be ignored.
-func (h *handshake) handle(frame []byte) (*response, error) {
+func (h *handshake) handle(frame []byte, enc frameEncryption) (*response, error) {
+	// Like iwd, we reply the way the AP sent.
+	// An AP that retransmits message 3/4 in the clear did not get our reply:
+	// it has not installed the pairwise key yet,
+	// and could not decrypt our next reply if we encrypted it.
+	// If the transport does not tell,
+	// in the clear until the first 4-way handshake completed.
+	inClear := enc == frameUnencrypted || enc == encryptionUnknown && !h.authorized
+	resp, err := h.react(frame, enc)
+	if err != nil {
+		return nil, err
+	}
+	resp.replyInClear = inClear
+	return resp, nil
+}
+
+func (h *handshake) react(frame []byte, enc frameEncryption) (*response, error) {
 	msg, err := parseKeyFrame(frame)
 	if err != nil {
 		return nil, err
@@ -114,7 +131,7 @@ func (h *handshake) handle(frame []byte) (*response, error) {
 	switch info {
 	case infoHMACSHA1 | infoPairwise | infoAck,
 		infoHMACSHA1 | infoPairwise | infoAck | infoSecure: // hostapd, when it renews the pairwise key
-		return h.message1(msg)
+		return h.message1(msg, enc)
 	case infoHMACSHA1 | infoPairwise | infoInstall | infoAck | infoMIC | infoSecure | infoEncrypted:
 		return h.message3(msg)
 	case infoHMACSHA1 | infoAck | infoMIC | infoSecure | infoEncrypted:
@@ -141,8 +158,14 @@ func (h *handshake) replyTo(msg *keyFrame, info uint16) *keyFrame {
 // the PTK of a message 1/4 only signs our reply,
 // and message 3/4 says itself which ANonce the AP used
 // (see authenticateMessage3).
-func (h *handshake) message1(msg *keyFrame) (*response, error) {
-	if msg.MIC != [micLen]byte{} {
+//
+// Once a pairwise key is installed, the AP sends message 1/4 encrypted.
+// If the transport tells us, we then drop unencrypted ones, like iwd.
+func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, error) {
+	switch {
+	case h.installedTK != nil && enc == frameUnencrypted:
+		return nil, errors.New("unencrypted message 1/4 although a pairwise key is installed")
+	case msg.MIC != [micLen]byte{}:
 		return nil, errors.New("message 1/4: MIC field is not zero")
 	}
 	if !h.haveSNonce {
@@ -203,6 +226,7 @@ func (h *handshake) newGroupKey(gtk *groupKey) *groupKey {
 	return gtk
 }
 
+// Group message 1/2 needs no check of encryption: whoever can forge its MIC can also encrypt.
 func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 	if h.ptk == nil || !h.authenticate(msg, h.ptk) {
 		return nil, errors.New("group message 1/2: invalid MIC")

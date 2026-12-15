@@ -1,0 +1,51 @@
+package supplicant
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/mdlayher/genetlink"
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// What comes from the kernel is often what an AP sent, or anyone in range:
+// scan results have the elements of beacons,
+// notifications have management frames.
+
+// eventFromMessage takes only the notifications for our interface,
+// and an EAPOL frame keeps the frame and the sender that the message has.
+func FuzzEventFromMessage(f *testing.F) {
+	const ifindex = 3
+	with := func(fn func(ae *netlink.AttributeEncoder)) []byte {
+		return encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
+			ae.Uint32(unix.NL80211_ATTR_IFINDEX, ifindex)
+			fn(ae)
+		})
+	}
+	f.Add(uint8(unix.NL80211_CMD_CONTROL_PORT_FRAME), with(func(ae *netlink.AttributeEncoder) {
+		ae.Uint16(unix.NL80211_ATTR_CONTROL_PORT_ETHERTYPE, etherTypeEAPOL)
+		ae.Bytes(unix.NL80211_ATTR_FRAME, []byte{2, 3, 0, 0})
+		ae.Bytes(unix.NL80211_ATTR_MAC, []byte{2, 0, 0, 0, 0, 0})
+		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT, true)
+	}))
+	f.Add(uint8(unix.NL80211_CMD_DISCONNECT), with(func(ae *netlink.AttributeEncoder) {
+		ae.Uint16(unix.NL80211_ATTR_REASON_CODE, 3)
+	}))
+	f.Fuzz(func(t *testing.T, cmd uint8, data []byte) {
+		ev, ok := eventFromMessage(genetlink.Message{Header: genetlink.Header{Command: cmd}, Data: data}, ifindex)
+		if !ok {
+			return
+		}
+		a, err := parseAttrs(data)
+		if err != nil {
+			t.Fatalf("an event from a message whose attributes do not parse: %v", err)
+		}
+		if i, ok := a.uint32(unix.NL80211_ATTR_IFINDEX); !ok || i != ifindex {
+			t.Errorf("an event from a message for interface %d (%v), want %d", i, ok, ifindex)
+		}
+		if ev.frame != nil && (!bytes.Equal(ev.frame, a[unix.NL80211_ATTR_FRAME]) || !bytes.Equal(ev.from, a[unix.NL80211_ATTR_MAC])) {
+			t.Errorf("EAPOL frame %x from %x, the message has %x from %x", ev.frame, ev.from, a[unix.NL80211_ATTR_FRAME], a[unix.NL80211_ATTR_MAC])
+		}
+	})
+}

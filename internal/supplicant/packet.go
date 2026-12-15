@@ -11,6 +11,9 @@ const etherTypeEAPOL = 0x888e
 
 // packetEAPOL exchanges EAPOL frames on the network interface itself:
 // to the kernel, they are Ethernet frames of type 0x888e.
+// It is for drivers that cannot exchange them via nl80211.
+// The kernel then does not say whether a frame was encrypted,
+// and we cannot ask it to send one unencrypted.
 type packetEAPOL struct {
 	conn *packet.Conn
 }

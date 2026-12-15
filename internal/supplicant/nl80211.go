@@ -14,8 +14,18 @@ import (
 
 // nl80211 talks to the kernel's WiFi configuration interface
 // (generic netlink family "nl80211") for one network interface.
-// It uses two sockets,
-// so that the answers to commands cannot get mixed up with events.
+// It uses two sockets:
+//
+//   - events receives notifications (scan done, connected, disconnected)
+//     and, if the driver can do that, the EAPOL frames from the AP.
+//     It sends the commands to connect and to disconnect,
+//     which makes it the owner of the connection (NL80211_ATTR_SOCKET_OWNER):
+//     the kernel delivers EAPOL frames only to the owner,
+//     and disconnects when the owner's socket is closed,
+//     e.g. because our process died.
+//     A connection without a supplicant would go on with keys that nobody renews.
+//   - commands is for everything else.
+//     With two sockets, the answers to commands cannot get mixed up with events.
 type nl80211 struct {
 	family   genetlink.Family
 	ifindex  uint32
@@ -37,8 +47,14 @@ func dialNL80211(ifindex int) (*nl80211, error) {
 		nl.close()
 		return nil, err
 	}
+	// The mlme group carries the events of all interfaces,
+	// and what does not fit into the socket's buffer is lost
+	// (see forwardEvents): like wpa_supplicant, ask for more than the default.
 	// With extended acknowledgements,
 	// the kernel says what it does not like about a command, not just EINVAL.
+	// Both are nice to have.
+	nl.events.SetReadBuffer(256 << 10)
+	nl.events.SetOption(netlink.ExtendedAcknowledge, true)
 	nl.commands.SetOption(netlink.ExtendedAcknowledge, true)
 	if err := nl.joinGroup("mlme"); err != nil { // connected, disconnected
 		nl.close()
@@ -102,9 +118,24 @@ func (nl *nl80211) command(cmd uint8, encode func(ae *netlink.AttributeEncoder))
 	return err
 }
 
+// ownerCommand sends cmd from the events socket,
+// which owns the connection (see nl80211).
+// It does not ask for an acknowledgement,
+// which we would have to pick out of the events.
+// The kernel then answers only if the command fails,
+// and forwardEvents reports that answer as an error: the session ends.
+func (nl *nl80211) ownerCommand(cmd uint8, encode func(ae *netlink.AttributeEncoder)) error {
+	msg, err := nl.message(cmd, encode)
+	if err != nil {
+		return err
+	}
+	_, err = nl.events.Send(msg, nl.family.ID, netlink.Request)
+	return err
+}
+
 // dump executes cmd for our interface and returns all the kernel's answers.
-func (nl *nl80211) dump(cmd uint8) ([]genetlink.Message, error) {
-	msg, err := nl.message(cmd, nil)
+func (nl *nl80211) dump(cmd uint8, encode func(ae *netlink.AttributeEncoder)) ([]genetlink.Message, error) {
+	msg, err := nl.message(cmd, encode)
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +175,40 @@ func completeDump(dump func() ([]genetlink.Message, []netlink.Message, error)) (
 	}
 }
 
+// wiphyInfo is what we need to know about a WiFi device.
+type wiphyInfo struct {
+	features extFeatures // NL80211_EXT_FEATURE_*
+}
+
+type extFeatures []byte
+
+func (f extFeatures) has(feature int) bool {
+	return feature/8 < len(f) && f[feature/8]&(1<<(feature%8)) != 0
+}
+
+// wiphy asks what the WiFi device of our interface can do.
+func (nl *nl80211) wiphy() (*wiphyInfo, error) {
+	msgs, err := nl.dump(unix.NL80211_CMD_GET_WIPHY, func(ae *netlink.AttributeEncoder) {
+		// The extended features are only in split dumps,
+		// which spread the attributes over several messages.
+		ae.Flag(unix.NL80211_ATTR_SPLIT_WIPHY_DUMP, true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var w wiphyInfo
+	for _, m := range msgs {
+		a, err := parseAttrs(m.Data)
+		if err != nil {
+			return nil, err
+		}
+		if b, ok := a[unix.NL80211_ATTR_EXT_FEATURES]; ok {
+			w.features = b
+		}
+	}
+	return &w, nil
+}
+
 // attrs holds the top-level attributes of a netlink message, by type.
 // The values are copies.
 type attrs map[uint16][]byte
@@ -176,14 +241,24 @@ func (a attrs) uint32(typ uint16) (uint32, bool) {
 
 // event is something that happened on the connection:
 // an nl80211 notification (cmd and attrs),
-// or an EAPOL frame (frame and from).
+// or an EAPOL frame (frame, from and enc), whichever way it came.
 type event struct {
 	cmd   uint8
 	attrs attrs
 	frame []byte
 	from  net.HardwareAddr
+	enc   frameEncryption
 	err   error // no more events will follow
 }
+
+// frameEncryption says whether an EAPOL frame reached us encrypted.
+type frameEncryption int
+
+const (
+	encryptionUnknown frameEncryption = iota // packet socket: the kernel does not tell
+	frameUnencrypted
+	frameEncrypted
+)
 
 // forwardEvents sends the notifications for our interface to ch
 // until done is closed or reading fails.
@@ -226,14 +301,30 @@ func eventFromMessage(m genetlink.Message, ifindex uint32) (event, bool) {
 	if i, ok := a.uint32(unix.NL80211_ATTR_IFINDEX); !ok || i != ifindex {
 		return event{}, false
 	}
-	return event{cmd: m.Header.Command, attrs: a}, true
+	ethertype, _ := a.uint16(unix.NL80211_ATTR_CONTROL_PORT_ETHERTYPE)
+	if m.Header.Command != unix.NL80211_CMD_CONTROL_PORT_FRAME || ethertype != etherTypeEAPOL {
+		return event{cmd: m.Header.Command, attrs: a}, true
+	}
+	ev := event{
+		frame: a[unix.NL80211_ATTR_FRAME],
+		from:  a[unix.NL80211_ATTR_MAC],
+		enc:   frameEncrypted,
+	}
+	if _, ok := a[unix.NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT]; ok {
+		ev.enc = frameUnencrypted
+	}
+	return ev, true
 }
 
 // connect asks the kernel (or the WiFi chip's firmware)
 // to authenticate ("open system": a formality) and associate with ap.
 // The result is an NL80211_CMD_CONNECT event.
-func (nl *nl80211) connect(ap *bss, rsne []byte) error {
-	return nl.command(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
+// With overNL80211, the EAPOL frames of the connection
+// arrive as NL80211_CMD_CONTROL_PORT_FRAME events,
+// on the network interface otherwise.
+func (nl *nl80211) connect(ap *bss, rsne []byte, overNL80211 bool) error {
+	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
+		ae.Flag(unix.NL80211_ATTR_SOCKET_OWNER, true)
 		ae.Bytes(unix.NL80211_ATTR_SSID, ap.ssid)
 		ae.Bytes(unix.NL80211_ATTR_MAC, ap.bssid)
 		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, ap.freqMHz)
@@ -246,13 +337,32 @@ func (nl *nl80211) connect(ap *bss, rsne []byte) error {
 		ae.Bytes(unix.NL80211_ATTR_IE, rsne)
 		// Until we say otherwise (authorize), let only EAPOL frames pass.
 		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT, true)
+		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211, overNL80211)
+	})
+}
+
+// sendEAPOL sends an EAPOL frame to the AP.
+// With inClear, unencrypted even if a pairwise key is installed.
+//
+// Sending only queues the frame,
+// but mac80211 picks the key (or none) when it queues:
+// a key that we install afterwards does not affect the frame.
+func (nl *nl80211) sendEAPOL(ap net.HardwareAddr, frame []byte, inClear bool) error {
+	return nl.command(unix.NL80211_CMD_CONTROL_PORT_FRAME, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_MAC, ap)
+		ae.Uint16(unix.NL80211_ATTR_CONTROL_PORT_ETHERTYPE, etherTypeEAPOL)
+		ae.Bytes(unix.NL80211_ATTR_FRAME, frame)
+		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT, inClear)
+		// The AP retransmits its message if our reply got lost:
+		// we do not need the transmit status.
+		ae.Flag(unix.NL80211_ATTR_DONT_WAIT_FOR_ACK, true)
 	})
 }
 
 // disconnect deauthenticates from the AP.
 // The kernel confirms with an NL80211_CMD_DISCONNECT event.
 func (nl *nl80211) disconnect(reason uint16) error {
-	return nl.command(unix.NL80211_CMD_DISCONNECT, func(ae *netlink.AttributeEncoder) {
+	return nl.ownerCommand(unix.NL80211_CMD_DISCONNECT, func(ae *netlink.AttributeEncoder) {
 		ae.Uint16(unix.NL80211_ATTR_REASON_CODE, reason)
 	})
 }

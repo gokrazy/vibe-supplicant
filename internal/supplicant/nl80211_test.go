@@ -1,6 +1,7 @@
 package supplicant
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -13,17 +14,36 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The tests of what goes to the kernel and comes from it
-// run against a genltest connection in place of the kernel's.
-
-func encodeAttrs(t testing.TB, fn func(ae *netlink.AttributeEncoder)) []byte {
-	ae := netlink.NewAttributeEncoder()
-	fn(ae)
-	b, err := ae.Encode()
-	if err != nil {
-		t.Fatal(err)
+// The kernel says which frames of the control port came unencrypted,
+// which is what handshake.handle
+// and the check of message 1/4 after the pairwise key go by.
+func TestEventFromMessageEncryption(t *testing.T) {
+	const ifindex = 3
+	for _, tt := range []struct {
+		name      string
+		noEncrypt bool
+		want      frameEncryption
+	}{
+		{"encrypted", false, frameEncrypted},
+		{"unencrypted", true, frameUnencrypted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := encodeAttrs(t, func(ae *netlink.AttributeEncoder) {
+				ae.Uint32(unix.NL80211_ATTR_IFINDEX, ifindex)
+				ae.Uint16(unix.NL80211_ATTR_CONTROL_PORT_ETHERTYPE, etherTypeEAPOL)
+				ae.Bytes(unix.NL80211_ATTR_FRAME, []byte{2, 3, 0, 0})
+				ae.Bytes(unix.NL80211_ATTR_MAC, []byte{2, 0, 0, 0, 0, 1})
+				ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT, tt.noEncrypt)
+			})
+			ev, ok := eventFromMessage(genetlink.Message{Header: genetlink.Header{Command: unix.NL80211_CMD_CONTROL_PORT_FRAME}, Data: data}, ifindex)
+			if !ok || ev.frame == nil {
+				t.Fatalf("eventFromMessage() = %+v, %v, want a frame", ev, ok)
+			}
+			if ev.enc != tt.want {
+				t.Errorf("enc = %v, want %v", ev.enc, tt.want)
+			}
+		})
 	}
-	return b
 }
 
 // commandOf returns the attributes of the one command
@@ -42,6 +62,10 @@ func commandOf(t *testing.T, cmd uint8, do func(nl *nl80211) error) attrs {
 	if err := do(&nl80211{ifindex: 3, commands: conn, events: conn}); err != nil {
 		t.Fatal(err)
 	}
+	if data == nil {
+		// Sent without waiting for an answer (see ownerCommand).
+		conn.Receive()
+	}
 	a, err := parseAttrs(data)
 	if err != nil {
 		t.Fatal(err)
@@ -49,34 +73,101 @@ func commandOf(t *testing.T, cmd uint8, do func(nl *nl80211) error) attrs {
 	return a
 }
 
-// What CONNECT carries besides the network:
-// the control port holds back everything but EAPOL frames
+// What CONNECT carries besides the network.
+// The events socket owns the connection:
+// the kernel ends it when we exit, however that happens.
+// The control port holds back everything but EAPOL frames
 // until we authorize the connection.
 func TestConnect(t *testing.T) {
-	a := commandOf(t, unix.NL80211_CMD_CONNECT, func(nl *nl80211) error {
-		ap := &bss{ssid: []byte("test"), bssid: net.HardwareAddr{2, 0, 0, 0, 0, 1}, freqMHz: 2437}
-		return nl.connect(ap, nil)
-	})
-	if diff := cmp.Diff([]byte{}, a[unix.NL80211_ATTR_CONTROL_PORT]); diff != "" {
-		t.Errorf("NL80211_ATTR_CONTROL_PORT mismatch (-want +got):\n%s", diff)
+	ap := &bss{ssid: []byte("test"), bssid: net.HardwareAddr{2, 0, 0, 0, 0, 1}, freqMHz: 2437}
+	flag := []byte{}
+	for _, tt := range []struct {
+		name        string
+		overNL80211 bool
+		want        attrs
+	}{
+		{name: "EAPOL via nl80211", overNL80211: true, want: attrs{
+			unix.NL80211_ATTR_SOCKET_OWNER:              flag,
+			unix.NL80211_ATTR_CONTROL_PORT:              flag,
+			unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211: flag,
+		}},
+		{name: "EAPOL via a packet socket", want: attrs{
+			unix.NL80211_ATTR_SOCKET_OWNER: flag,
+			unix.NL80211_ATTR_CONTROL_PORT: flag,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := commandOf(t, unix.NL80211_CMD_CONNECT, func(nl *nl80211) error {
+				return nl.connect(ap, nil, tt.overNL80211)
+			})
+			got := attrs{}
+			for _, typ := range []uint16{
+				unix.NL80211_ATTR_SOCKET_OWNER,
+				unix.NL80211_ATTR_CONTROL_PORT,
+				unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211,
+			} {
+				if b, ok := a[typ]; ok {
+					got[typ] = append([]byte{}, b...)
+				}
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("attributes of CONNECT mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
-// The events socket hears the events of all interfaces.
+// Messages 2/4 and 4/4 of the first handshake go out unencrypted;
+// once the AP uses the pairwise key, nothing does
+// (see handshake.handle).
+func TestSendEAPOLInClear(t *testing.T) {
+	ap := []byte{2, 0, 0, 0, 0, 1}
+	frame := []byte{2, 3, 0, 0}
+	for _, inClear := range []bool{true, false} {
+		a := commandOf(t, unix.NL80211_CMD_CONTROL_PORT_FRAME, func(nl *nl80211) error {
+			return nl.sendEAPOL(ap, frame, inClear)
+		})
+		if _, got := a[unix.NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT]; got != inClear {
+			t.Errorf("sendEAPOL(inClear: %v): NO_ENCRYPT = %v", inClear, got)
+		}
+		if !bytes.Equal(a[unix.NL80211_ATTR_FRAME], frame) || !bytes.Equal(a[unix.NL80211_ATTR_MAC], ap) {
+			t.Errorf("sendEAPOL(inClear: %v): frame % x to % x, want % x to % x", inClear, a[unix.NL80211_ATTR_FRAME], a[unix.NL80211_ATTR_MAC], frame, ap)
+		}
+	}
+}
+
+// The events socket hears the events of all interfaces,
+// and the frames of all protocols on the control port.
 func TestEventFromMessage(t *testing.T) {
 	const ifindex = 3
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	frame := []byte{2, 3, 0, 0}
+	controlPort := func(ifindex uint32, ethertype uint16) []byte {
+		return encodeAttrs(t, func(ae *netlink.AttributeEncoder) {
+			ae.Uint32(unix.NL80211_ATTR_IFINDEX, ifindex)
+			ae.Uint16(unix.NL80211_ATTR_CONTROL_PORT_ETHERTYPE, ethertype)
+			ae.Bytes(unix.NL80211_ATTR_FRAME, frame)
+			ae.Bytes(unix.NL80211_ATTR_MAC, ap)
+		})
+	}
 	disconnected := func(encode func(ae *netlink.AttributeEncoder)) []byte {
 		return encodeAttrs(t, func(ae *netlink.AttributeEncoder) {
 			encode(ae)
 			ae.Uint16(unix.NL80211_ATTR_REASON_CODE, reasonDeauthLeaving)
 		})
 	}
+	const preauthentication = 0x88c7
 	for _, tt := range []struct {
-		name string
-		cmd  uint8
-		data []byte
-		want bool // an event
+		name      string
+		cmd       uint8
+		data      []byte
+		want      bool // an event
+		wantFrame bool // an EAPOL frame
 	}{
+		{name: "an EAPOL frame", cmd: unix.NL80211_CMD_CONTROL_PORT_FRAME, data: controlPort(ifindex, etherTypeEAPOL), want: true, wantFrame: true},
+		{name: "an EAPOL frame of another interface", cmd: unix.NL80211_CMD_CONTROL_PORT_FRAME, data: controlPort(ifindex+1, etherTypeEAPOL)},
+		// Not for the key handshake.
+		{name: "a frame of another protocol", cmd: unix.NL80211_CMD_CONTROL_PORT_FRAME, data: controlPort(ifindex, preauthentication), want: true},
 		{name: "a notification", cmd: unix.NL80211_CMD_DISCONNECT, data: disconnected(func(ae *netlink.AttributeEncoder) { ae.Uint32(unix.NL80211_ATTR_IFINDEX, ifindex) }), want: true},
 		// It would end our connection.
 		{name: "a notification of another interface", cmd: unix.NL80211_CMD_DISCONNECT, data: disconnected(func(ae *netlink.AttributeEncoder) { ae.Uint32(unix.NL80211_ATTR_IFINDEX, ifindex+1) })},
@@ -87,7 +178,12 @@ func TestEventFromMessage(t *testing.T) {
 			if ok != tt.want {
 				t.Fatalf("eventFromMessage() = %+v, %v, want an event: %v", ev, ok, tt.want)
 			}
-			if tt.want && ev.cmd != tt.cmd {
+			switch {
+			case !tt.wantFrame && ev.frame != nil:
+				t.Errorf("frame %x, want none: the handshake would take it for an EAPOL frame", ev.frame)
+			case tt.wantFrame && (!bytes.Equal(ev.frame, frame) || !bytes.Equal(ev.from, ap) || ev.enc != frameEncrypted):
+				t.Errorf("frame %x from %v (encryption %d), want %x from %v, encrypted", ev.frame, ev.from, ev.enc, frame, ap)
+			case tt.want && !tt.wantFrame && ev.cmd != tt.cmd:
 				t.Errorf("command %d, want %d", ev.cmd, tt.cmd)
 			}
 		})

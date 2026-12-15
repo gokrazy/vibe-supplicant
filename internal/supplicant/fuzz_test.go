@@ -61,7 +61,7 @@ func FuzzHandle(f *testing.F) {
 			if state >= 2 {
 				mustHandle(t, sta, ap.message3())
 			}
-			resp, err := sta.handle(frame)
+			resp, err := sta.handle(frame, frameEncryption(state))
 			if err != nil {
 				continue
 			}

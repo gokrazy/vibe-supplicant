@@ -19,6 +19,7 @@ func main() {
 	ifname := flag.String("interface", "wlan0", "WiFi interface")
 	ssid := flag.String("ssid", "", "network name")
 	hidden := flag.Bool("hidden", false, "the network does not announce its name: ask for it when scanning")
+	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
@@ -28,6 +29,8 @@ func main() {
 		SSID:       *ssid,
 		Passphrase: os.Getenv("PASSPHRASE"),
 		Hidden:     *hidden,
+
+		EAPOLTransport: *eapol,
 	})
 	if ctx.Err() == nil {
 		log.Fatal(err)

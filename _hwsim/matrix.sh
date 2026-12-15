@@ -44,7 +44,7 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	scan_ssid=1'
 
 # What vibesup passes so far; its cell is "-" in every other scenario.
-VIBESUP_ROWS="wpa2 capture rekey krack hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice transition wrong-passphrase"
+VIBESUP_ROWS="wpa2 capture rekey krack packet hidden unicode wpa1-wpa2 ap-restart kick kick-move zombie zombie-twice transition wrong-passphrase"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -54,6 +54,8 @@ unexpected() {
 # scenario <name> <description> <environment of run.sh...>
 #
 # Among the environment, for matrix.sh itself:
+# ONLY=<station> names the one station the scenario is for
+# (the others' cells are "-"),
 # CANNOT=<station> names a station that cannot use the network at all,
 # EXPECT=<cell> is what every other cell must be, with - for spaces
 # (default: PASS, or FAIL with WRONG=1).
@@ -66,11 +68,13 @@ scenario() {
 		return
 	fi
 	cannot=
+	onlyfor=
 	expect=PASS
 	wrong=0
 	for a in "$@"; do
 		case $a in
 		CANNOT=*) cannot="$cannot ${a#CANNOT=}" ;;
+		ONLY=*) onlyfor=${a#ONLY=} ;;
 		EXPECT=*) expect=${a#EXPECT=} ;;
 		WRONG=1) wrong=1 expect=FAIL ;;
 		esac
@@ -79,6 +83,10 @@ scenario() {
 	for station in $stations; do
 		log="$logdir/$name-$station.log"
 		if [ "$station" = vibesup ] && ! echo " $VIBESUP_ROWS " | grep -q " $name "; then
+			row="$row - |"
+			continue
+		fi
+		if [ -n "$onlyfor" ] && [ "$station" != "$onlyfor" ]; then
 			row="$row - |"
 			continue
 		fi
@@ -127,6 +135,8 @@ scenario wpa2 "WPA2-PSK, CCMP"
 scenario capture "WPA2-PSK; all data frames on the air must be encrypted" CAPTURE=1
 scenario rekey "WPA2-PSK, 20 s of pings across 1 pairwise and 2 group rekeys" SOAK=20
 scenario krack "WPA2-PSK, the AP retransmits handshake messages (KRACK)" KRACK=1
+scenario packet "WPA2-PSK, 20 s of rekeys, EAPOL via a packet socket, as with brcmfmac" \
+	EAPOL=packet SOAK=20 ONLY=vibesup
 scenario hidden "WPA2-PSK, hidden SSID, station configured to probe for it" \
 	HOSTAPD_EXTRA="ignore_broadcast_ssid=1" HIDDEN=1
 scenario hex-psk "WPA2-PSK, station given the PSK as 64 hexadecimal digits" PSK_HEX=1

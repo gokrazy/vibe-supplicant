@@ -30,6 +30,11 @@ type Config struct {
 	// which tells everyone in range which network we look for.
 	Hidden bool
 
+	// EAPOLTransport is how EAPOL frames are exchanged:
+	// "nl80211", "packet" (a packet socket on the interface),
+	// or "" for what the driver supports. For testing.
+	EAPOLTransport string
+
 	// Logf is where the log goes (nil: log.Printf).
 	Logf func(format string, v ...any)
 }
@@ -59,6 +64,11 @@ const (
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
+	}
+	switch cfg.EAPOLTransport {
+	case "", "nl80211", "packet":
+	default:
+		return fmt.Errorf("unknown EAPOL transport %q, want nl80211 or packet", cfg.EAPOLTransport)
 	}
 	pmk, err := pmkFromPassphrase(cfg.Passphrase, cfg.SSID)
 	if err != nil {
@@ -229,23 +239,27 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
-	// Before we connect, so that no frame gets lost.
-	eapol, err := listenEAPOL(ifi)
-	if err != nil {
-		nl.close()
-		return res, err
-	}
 	// Closing the sockets makes the goroutines return,
 	// for which we wait: none outlives the attempt.
 	events := make(chan event)
 	done := make(chan struct{})
 	var forwarding sync.WaitGroup
 	defer forwarding.Wait()
-	defer eapol.close()
 	defer nl.close()
 	defer close(done)
 	forwarding.Go(func() { nl.forwardEvents(events, done) })
-	forwarding.Go(func() { eapol.forwardEvents(events, done) })
+
+	w, err := nl.wiphy()
+	if err != nil {
+		return res, err
+	}
+	overNL80211 := w.features.has(unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211)
+	switch c.cfg.EAPOLTransport {
+	case "nl80211":
+		overNL80211 = true
+	case "packet":
+		overNL80211 = false
+	}
 
 	c.logf("scanning for SSID %q", c.ssid)
 	probe := []byte{}
@@ -265,8 +279,23 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		return res, err
 	}
 
+	send := func(frame []byte, inClear bool) error {
+		return nl.sendEAPOL(ap.bssid, frame, inClear)
+	}
+	if !overNL80211 {
+		// Before we connect, so that no frame gets lost.
+		p, err := listenEAPOL(ifi)
+		if err != nil {
+			return res, err
+		}
+		defer p.close()
+		forwarding.Go(func() { p.forwardEvents(events, done) })
+		send = func(frame []byte, _ bool) error { return p.send(ap.bssid, frame) }
+		c.logf("exchanging EAPOL frames via a packet socket")
+	}
+
 	c.logf("connecting to %v (%d MHz)", ap.bssid, ap.freqMHz)
-	if err := nl.connect(ap, ownRSNE); err != nil {
+	if err := nl.connect(ap, ownRSNE, overNL80211); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
 	res.ap = ap.bssid
@@ -274,7 +303,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		drv:  nl,
 		ap:   ap.bssid,
 		hs:   newHandshake(c.pmk, ap.bssid, ifi.HardwareAddr, ownRSNE, ap.rsnes[0]),
-		send: eapol.send,
+		send: send,
 		logf: c.logf,
 	}
 	err = s.run(ctx, events)
