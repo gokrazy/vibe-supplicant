@@ -87,6 +87,7 @@ func TestChooseAP(t *testing.T) {
 		name    string
 		bsses   []*bss
 		avoid   byte
+		sae     bool // we can do SAE
 		want    byte
 		wantErr string
 		wantLog string
@@ -117,6 +118,19 @@ func TestChooseAP(t *testing.T) {
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
 		}, want: 1, wantLog: "none we can use"},
+		{name: "SAE, not a stronger AP without it", sae: true, bsses: []*bss{
+			with(ap(1, -7000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
+			ap(2, -4000),
+		}, want: 1},
+		{name: "SAE, even after a failure", sae: true, avoid: 1, bsses: []*bss{
+			with(ap(1, -7000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
+			ap(2, -4000),
+		}, want: 1},
+		{name: "SAE, the strongest", sae: true, bsses: []*bss{
+			with(ap(1, -7000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
+			ap(2, -4000),
+			with(ap(3, -5000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
+		}, want: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var log strings.Builder
@@ -128,7 +142,7 @@ func TestChooseAP(t *testing.T) {
 				},
 				avoids: map[string]time.Time{string(net.HardwareAddr{2, 0, 0, 0, 0, tt.avoid}): time.Now().Add(time.Minute)},
 			}
-			got, err := c.chooseAP(tt.bsses, 10*time.Second, capabilities{mfp: true, psk: true, noSAE: "the driver does not support it"})
+			got, err := c.chooseAP(tt.bsses, 10*time.Second, capabilities{mfp: true, psk: true, sae: tt.sae, noSAE: "the driver does not support it"})
 			if !strings.Contains(log.String(), tt.wantLog) {
 				t.Errorf("log %q does not contain %q", log.String(), tt.wantLog)
 			}

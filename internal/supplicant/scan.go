@@ -157,8 +157,19 @@ type candidate struct {
 
 // chooseAP chooses among the scan results for ssid that we can join,
 // skipping results older than maxAge (not from our scan).
-// It prefers APs that did not fail recently (see conn.avoids),
-// then the strongest signal.
+// It prefers, in this order:
+//
+//  1. SAE.
+//     Otherwise, anyone could set up an AP with our SSID, only PSK
+//     and a stronger signal, and get our message 2/4,
+//     against which passphrases can be tried at leisure,
+//     although the network uses SAE:
+//     a downgrade attack on WPA3 transition mode.
+//  2. APs that did not fail recently (see conn.avoids).
+//     A failure need not be the AP's fault:
+//     nothing protects the frames before the association,
+//     which is why this does not outrank 1.
+//  3. The strongest signal.
 func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
 	now := time.Now()
@@ -188,6 +199,9 @@ func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*
 }
 
 func (a *candidate) better(b *candidate) bool {
+	if a.n.akm.sae != b.n.akm.sae {
+		return a.n.akm.sae
+	}
 	if a.avoided != b.avoided {
 		return !a.avoided
 	}
