@@ -373,3 +373,10 @@ func AuthFrame(ap, own net.HardwareAddr, body []byte) []byte {
 	b = binary.LittleEndian.AppendUint16(b, authAlg)
 	return append(b, body...)
 }
+
+func IsAuthFrame(frame []byte) bool {
+	const typeSubtypeMask = 0x00fc // frame control without version and flags
+	return len(frame) >= mgmtHeaderLen+2 &&
+		binary.LittleEndian.Uint16(frame)&typeSubtypeMask == frameControlAuth &&
+		binary.LittleEndian.Uint16(frame[mgmtHeaderLen:]) == authAlg
+}

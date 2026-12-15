@@ -213,8 +213,8 @@ func TestCapabilities(t *testing.T) {
 		{
 			name:  "the firmware joins",
 			cfg:   Config{Passphrase: "password"},
-			labor: labor{firmwareJoins: true, noSAE: "the driver authenticates in its firmware, which does not do SAE"},
-			want:  capabilities{mfp: true, psk: true, noSAE: "the driver authenticates in its firmware, which does not do SAE", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
+			labor: labor{firmwareJoins: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it"},
+			want:  capabilities{mfp: true, psk: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -56,6 +56,7 @@ func TestLabor(t *testing.T) {
 		name        string
 		w           *wiphyInfo
 		saQueryErr  error
+		saeFrames   error
 		cfg         Config
 		want        labor
 		mfpOptional bool
@@ -78,7 +79,7 @@ func TestLabor(t *testing.T) {
 		{
 			name: "brcmfmac",
 			w:    withSAE(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK)),
-			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware, which does not do SAE"},
+			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it"},
 		},
 		{
 			name: "brcmfmac, the firmware does SAE",
@@ -89,7 +90,24 @@ func TestLabor(t *testing.T) {
 			// SAE requires management frame protection.
 			name: "brcmfmac, the firmware does SAE, but no BIP",
 			w:    wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK, unix.NL80211_EXT_FEATURE_SAE_OFFLOAD),
-			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware, which does not do SAE"},
+			want: labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it"},
+		},
+		{
+			name: "brcmfmac, the firmware has us do SAE",
+			w:    withMFP(withSAE(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK))),
+			want: labor{firmwareJoins: true, noPTKRekey: true, sae: saeForFirmware},
+		},
+		{
+			name:      "brcmfmac, the firmware has us do SAE, but the AP's frames do not reach us",
+			w:         withMFP(withSAE(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK))),
+			saeFrames: refused,
+			want:      labor{firmwareJoins: true, noPTKRekey: true, noSAE: "the driver lets us do SAE for its firmware, but does not pass us the AP's SAE frames: operation not supported"},
+		},
+		{
+			// A firmware that does SAE itself comes first.
+			name: "brcmfmac, the firmware does SAE and would let us",
+			w:    withMFP(withSAE(wiphyWith(t, fullMAC, unix.NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK, unix.NL80211_EXT_FEATURE_SAE_OFFLOAD))),
+			want: labor{firmwareJoins: true, noPTKRekey: true, sae: saeInFirmware},
 		},
 		{
 			name:        "mac80211, told to use a packet socket",
@@ -109,7 +127,7 @@ func TestLabor(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := newLabor(tt.w, &nl80211{saQueryErr: tt.saQueryErr}, tt.cfg)
+			got := newLabor(tt.w, &nl80211{saQueryErr: tt.saQueryErr, saeFramesErr: tt.saeFrames}, tt.cfg)
 			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(labor{}), cmp.Comparer(func(a, b error) bool { return a == b })); diff != "" {
 				t.Errorf("newLabor() mismatch (-want +got):\n%s", diff)
 			}

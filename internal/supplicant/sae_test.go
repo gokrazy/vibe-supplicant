@@ -1,10 +1,13 @@
 package supplicant
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -375,6 +378,342 @@ func TestSessionSAEInFirmwareFailures(t *testing.T) {
 					t.Errorf("run() returned after %v, want %v", got, tt.after)
 				}
 				st.wantCalls(tt.calls...)
+			})
+		})
+	}
+}
+
+// firmwareSAETest is a session with a driver whose firmware has us do SAE
+// (external authentication), and the AP.
+type firmwareSAETest struct {
+	*saeTest
+	apPassword string
+}
+
+func startSAEForFirmware(t *testing.T, apPassword string, fail map[string]error) *firmwareSAETest {
+	t.Helper()
+	st := newSessionTest(t)
+	st.drv.fail = fail
+	st.ap.akm, st.s.hs.akm, st.s.hs.pmk = akmSAE, akmSAE, nil
+	st.s.join.n = &negotiation{akm: akmSAE, mfp: true, external: true}
+	st.s.newSAE = func() (*sae.Exchange, error) {
+		return sae.New(sae.Config{Password: []byte("password"), Own: st.ap.sta, AP: st.ap.addr, External: true})
+	}
+	st.start(t.Context())
+	return &firmwareSAETest{saeTest: &saeTest{sessionTest: st}, apPassword: apPassword}
+}
+
+// ask has the driver ask for SAE with ap, with a fresh exchange on the AP.
+func (ft *firmwareSAETest) ask(ap net.HardwareAddr) {
+	ft.t.Helper()
+	var err error
+	ft.apx, err = sae.New(sae.Config{Password: []byte(ft.apPassword), Own: ft.ap.addr, AP: ft.ap.sta})
+	if err != nil {
+		ft.t.Fatal(err)
+	}
+	ft.externalAuth(unix.NL80211_EXTERNAL_AUTH_START, ap)
+}
+
+func (ft *firmwareSAETest) externalAuth(action uint32, ap net.HardwareAddr) {
+	ft.events <- event{cmd: unix.NL80211_CMD_EXTERNAL_AUTH, attrs: attrs{
+		unix.NL80211_ATTR_EXTERNAL_AUTH_ACTION: u32(action),
+		unix.NL80211_ATTR_BSSID:                ap,
+	}}
+}
+
+// saeFrame delivers an SAE message from src.
+func (ft *firmwareSAETest) saeFrame(src net.HardwareAddr, body []byte) {
+	ft.events <- event{cmd: unix.NL80211_CMD_FRAME, attrs: attrs{
+		unix.NL80211_ATTR_FRAME: sae.AuthFrame(ft.ap.sta, src, body),
+	}}
+}
+
+// commits exchanges the commits, and returns the AP's confirm.
+func (ft *firmwareSAETest) commits() []byte {
+	ft.t.Helper()
+	ft.ask(ft.ap.addr)
+	confirm := ft.toAP(ft.lastAuth())
+	ft.saeFrame(ft.ap.addr, ft.apx.Commit())
+	// With another password, the AP does not accept our confirm.
+	ft.apx.Handle(sae.AuthFrame(ft.ap.addr, ft.ap.sta, ft.lastAuth()))
+	ft.wantCalls("sae", "sae")
+	return confirm
+}
+
+func (ft *firmwareSAETest) authenticate() {
+	ft.t.Helper()
+	ft.saeFrame(ft.ap.addr, ft.commits())
+	ft.wantCalls("external auth done 0")
+	pmk := ft.apx.PMK()
+	ft.ap.pmk = pmk[:]
+}
+
+// The AP accepted our confirm, and its own got lost.
+// hostapd ignores our confirm from then on,
+// and starts over when we send a new commit (handle_auth_sae, SAE_ACCEPTED).
+func TestSessionSAEForFirmwareAPConfirmLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := startSAEForFirmware(t, "password", nil)
+		ft.ask(ft.ap.addr)
+		first := ft.lastAuth()
+		ft.toAP(first) // the AP's confirm, which will be lost
+		ft.saeFrame(ft.ap.addr, ft.apx.Commit())
+		ft.toAP(ft.lastAuth()) // the AP accepts our confirm
+		ft.wantCalls("sae", "sae")
+		for range maxSAETransmissions + 1 {
+			time.Sleep(saeRetransmitInterval)
+			msg := ft.lastAuth()
+			if binary.LittleEndian.Uint16(msg) != 1 {
+				continue // a confirm: hostapd does not answer
+			}
+			if bytes.Equal(msg[6:6+64], first[6:6+64]) {
+				t.Fatal("a commit with the scalar the AP accepted, which hostapd refuses")
+			}
+			var err error // hostapd starts over with a new commit of its own
+			if ft.apx, err = sae.New(sae.Config{Password: []byte("password"), Own: ft.ap.addr, AP: ft.ap.sta}); err != nil {
+				t.Fatal(err)
+			}
+			apConfirm := ft.toAP(msg)
+			ft.saeFrame(ft.ap.addr, ft.apx.Commit())
+			ft.toAP(ft.lastAuth())
+			ft.saeFrame(ft.ap.addr, apConfirm)
+			break
+		}
+		synctest.Wait()
+		ft.drv.mu.Lock()
+		calls := ft.drv.calls
+		ft.drv.calls = nil
+		ft.drv.mu.Unlock()
+		if got := calls[len(calls)-1]; got != "external auth done 0" {
+			t.Fatalf("last call %q, want SAE to succeed (calls: %q)", got, calls)
+		}
+		pmk := ft.apx.PMK()
+		ft.ap.pmk = pmk[:]
+		ft.handshake()
+		ft.leave()
+	})
+}
+
+func TestSessionSAEForFirmware(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := startSAEForFirmware(t, "password", nil)
+		attacker := net.HardwareAddr{2, 0, 0, 0, 0, 0x66}
+		// Before the driver asks, SAE frames are not for us.
+		ft.saeFrame(ft.ap.addr, saeMessage(1, 0))
+		ft.wantCalls()
+
+		confirm := ft.commits()
+		// No mac80211 sorts out what does not fit the exchange:
+		// anyone can send frames with the AP's address,
+		// and hostapd retransmits its commit when our confirm is late.
+		ft.saeFrame(attacker, confirm)
+		ft.saeFrame(ft.ap.addr, ft.apx.Commit())
+		ft.saeFrame(ft.ap.addr, saeMessage(1, 77))
+		ft.wantCalls()
+		ft.saeFrame(ft.ap.addr, confirm)
+		ft.wantCalls("external auth done 0")
+		pmk := ft.apx.PMK()
+		ft.ap.pmk = pmk[:]
+
+		// Nothing is retransmitted after SAE.
+		time.Sleep(3 * saeRetransmitInterval)
+		ft.wantCalls()
+		ft.handshake()
+		ft.leave()
+	})
+}
+
+// Nobody but us retransmits our frames.
+func TestSessionSAEForFirmwareRetransmits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := startSAEForFirmware(t, "password", nil)
+		ft.ask(ft.ap.addr)
+		commit := ft.lastAuth()
+		time.Sleep(2*saeRetransmitInterval + time.Millisecond)
+		ft.wantCalls("sae", "sae", "sae")
+		if got := ft.lastAuth(); !bytes.Equal(got, commit) {
+			t.Errorf("retransmitted %x, want our commit %x", got, commit)
+		}
+
+		ft.saeFrame(ft.ap.addr, ft.apx.Commit())
+		confirm := ft.lastAuth()
+		time.Sleep(saeRetransmitInterval + time.Millisecond)
+		ft.wantCalls("sae", "sae")
+		if got := ft.lastAuth(); !bytes.Equal(got, confirm) || bytes.Equal(got, commit) {
+			t.Errorf("retransmitted %x, want our confirm %x", got, confirm)
+		}
+
+		apConfirm := ft.toAP(commit)
+		ft.toAP(confirm)
+		ft.saeFrame(ft.ap.addr, apConfirm)
+		ft.wantCalls("external auth done 0")
+		pmk := ft.apx.PMK()
+		ft.ap.pmk = pmk[:]
+		ft.handshake()
+		ft.leave()
+	})
+}
+
+// A repeated request of the driver starts over.
+func TestSessionSAEForFirmwareAskedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := startSAEForFirmware(t, "password", nil)
+		ft.ask(ft.ap.addr)
+		first := ft.lastAuth()
+		ft.wantCalls("sae")
+		ft.authenticate()
+		if second := ft.drv.auth[len(ft.drv.auth)-2]; bytes.Equal(first, second) {
+			t.Error("the second exchange reuses the commit of the first")
+		}
+		ft.handshake()
+		ft.leave()
+	})
+}
+
+func TestSessionSAEForFirmwareFailures(t *testing.T) {
+	const statusChallengeFailure = 15
+	refused := errors.New("refused")
+	other := net.HardwareAddr{2, 0, 0, 0, 0, 0x77}
+	for _, tt := range []struct {
+		name       string
+		apPassword string // empty: ours
+		fail       map[string]error
+		events     func(ft *firmwareSAETest)
+		want       string
+		cause      cause
+		calls      []string
+		after      time.Duration
+	}{
+		{
+			name:   "the driver does not ask",
+			events: func(*firmwareSAETest) {},
+			want:   "the driver did not ask us to do SAE in time",
+			cause:  causeAP,
+			calls:  []string{"disconnect 1"},
+			after:  handshakeTimeout + disconnectWait,
+		},
+		{
+			name:   "the AP does not answer our commit",
+			events: func(ft *firmwareSAETest) { ft.ask(ft.ap.addr) },
+			want:   "SAE authentication with 02:00:00:00:00:00 did not complete in time",
+			cause:  causeAP,
+			calls:  []string{"sae", "sae", "sae", "sae", "sae", "external auth done 1", "disconnect 1"},
+			after:  maxSAETransmissions*saeRetransmitInterval + disconnectWait,
+		},
+		{
+			// hostapd does not answer a confirm that does not verify.
+			name:       "wrong password, the AP does not answer our confirm",
+			apPassword: "another password",
+			events:     func(ft *firmwareSAETest) { ft.commits() },
+			want:       "did not confirm in time: wrong passphrase?",
+			cause:      causeCredentials,
+			// The AP's confirm may have been lost: we start over once.
+			calls: []string{"sae", "sae", "sae", "sae", "sae", "sae", "sae", "sae", "sae", "external auth done 1", "disconnect 1"},
+			after: 2*maxSAETransmissions*saeRetransmitInterval + disconnectWait,
+		},
+		{
+			// It may be forged: we go on waiting for one that does.
+			name:       "wrong password, the AP's confirm does not verify",
+			apPassword: "another password",
+			events:     func(ft *firmwareSAETest) { ft.saeFrame(ft.ap.addr, ft.commits()) },
+			want:       "did not confirm in time: wrong passphrase?",
+			cause:      causeCredentials,
+			// The AP's confirm may have been lost: we start over once.
+			calls: []string{"sae", "sae", "sae", "sae", "sae", "sae", "sae", "sae", "sae", "external auth done 1", "disconnect 1"},
+			after: 2*maxSAETransmissions*saeRetransmitInterval + disconnectWait,
+		},
+		{
+			name: "the AP rejects our confirm",
+			events: func(ft *firmwareSAETest) {
+				ft.commits()
+				ft.saeFrame(ft.ap.addr, saeMessage(2, statusChallengeFailure))
+			},
+			want:  "the AP rejected our confirm: wrong passphrase?",
+			cause: causeCredentials,
+			calls: []string{"external auth done 1", "disconnect 1"},
+			after: disconnectWait,
+		},
+		{
+			// brcmfmac reports it like this,
+			// also when the AP rejected our confirm.
+			name: "the firmware gives up during SAE",
+			events: func(ft *firmwareSAETest) {
+				ft.commits()
+				ft.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(16)}}
+			},
+			want:  "the firmware ended SAE (wrong passphrase?), status: 16",
+			cause: causeAP,
+		},
+		{
+			name: "the AP rejects the association",
+			events: func(ft *firmwareSAETest) {
+				ft.authenticate()
+				ft.events <- event{cmd: unix.NL80211_CMD_CONNECT, attrs: attrs{unix.NL80211_ATTR_STATUS_CODE: u16(17)}}
+			},
+			want:  "could not associate (no AP in range?), status: 17",
+			cause: causeAP,
+		},
+		{
+			name:   "the firmware does not associate",
+			events: func(ft *firmwareSAETest) { ft.authenticate() },
+			want:   "the association did not complete in time",
+			cause:  causeAP,
+			calls:  []string{"disconnect 1"},
+			after:  handshakeTimeout + disconnectWait,
+		},
+		{
+			name: "the driver aborts",
+			events: func(ft *firmwareSAETest) {
+				ft.commits()
+				ft.externalAuth(unix.NL80211_EXTERNAL_AUTH_ABORT, ft.ap.addr)
+			},
+			want:  "the driver aborted SAE with 02:00:00:00:00:00",
+			cause: causeAP,
+			calls: []string{"disconnect 1"},
+			after: disconnectWait,
+		},
+		{
+			// The handshake checks the AP's RSN element
+			// against the one of the AP we chose.
+			name:   "the driver asks for another AP",
+			events: func(ft *firmwareSAETest) { ft.ask(other) },
+			want:   "the driver asked for SAE with 02:00:00:00:00:77, not with 02:00:00:00:00:00",
+			cause:  causeAP,
+			calls:  []string{"disconnect 1"},
+			after:  disconnectWait,
+		},
+		{
+			name:   "the driver refuses our frame",
+			fail:   map[string]error{"sae": refused},
+			events: func(ft *firmwareSAETest) { ft.ask(ft.ap.addr) },
+			want:   "refused",
+			cause:  causeLocal,
+			calls:  []string{"sae", "external auth done 1", "disconnect 1"},
+			after:  disconnectWait,
+		},
+		{
+			name:   "the driver refuses the result",
+			fail:   map[string]error{"external auth done 0": refused},
+			events: func(ft *firmwareSAETest) { ft.saeFrame(ft.ap.addr, ft.commits()) },
+			want:   "refused",
+			cause:  causeLocal,
+			calls:  []string{"external auth done 0", "disconnect 1"},
+			after:  disconnectWait,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft := startSAEForFirmware(t, cmp.Or(tt.apPassword, "password"), tt.fail)
+				start := time.Now()
+				tt.events(ft)
+				ft.wantExit(tt.want, tt.cause)
+				if got := time.Since(start); got != tt.after {
+					t.Errorf("run() returned after %v, want %v", got, tt.after)
+				}
+				ft.wantCalls(tt.calls...)
+				if ft.s.hs.pmk != nil && !strings.Contains(tt.name, "associat") && !strings.Contains(tt.name, "result") {
+					t.Error("the handshake has a PMK although SAE failed")
+				}
 			})
 		})
 	}

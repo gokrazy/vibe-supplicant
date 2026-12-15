@@ -21,6 +21,8 @@ type driver interface {
 	authenticate(j *joining, body []byte) error
 	associate(j *joining) error
 	deauthenticate(ap net.HardwareAddr, reason uint16) error
+	sendSAE(j *joining, body []byte) error // for the firmware, see joinWithSAEForFirmware
+	externalAuthDone(j *joining, status uint16) error
 	disconnect(reason uint16) error
 	sendFrame(frame []byte) error // a management frame
 }
@@ -50,9 +52,12 @@ type session struct {
 	// and anyone could make us reconnect with one frame.
 	saQuery bool
 
-	// sae: we authenticate with SAE, then associate (nil: the kernel does both).
-	sae  *sae.Exchange
-	join *joining
+	// sae is our SAE exchange with the AP, before we associate
+	// (nil: none, the kernel or the firmware authenticates).
+	// newSAE starts one each time the firmware asks us to do SAE for it.
+	sae    *sae.Exchange
+	newSAE func() (*sae.Exchange, error)
+	join   *joining
 
 	// state
 	authorizedAt time.Time // zero: not yet
@@ -74,7 +79,10 @@ func (s *session) run(ctx context.Context, events <-chan event) error {
 	s.ctx, s.events = ctx, events
 	deadline := time.Now().Add(handshakeTimeout)
 	join := s.untilAssociated
-	if s.sae != nil {
+	switch {
+	case s.join.n.external:
+		join = s.joinWithSAEForFirmware
+	case s.sae != nil:
 		join = s.joinWithSAE
 	}
 	early, err := join(deadline)
@@ -228,6 +236,13 @@ func (s *session) associated(ev event) error {
 		// (an AP out of reach, the firmware), so we do not back off
 		// as for one, and after maxSAEFailures try PSK if the network allows it.
 		return fmt.Errorf("the firmware could not connect (SAE, association or 4-way handshake; wrong passphrase?), status: %v", statusCode(status))
+	case status != statusSuccess && s.join.n.external && s.sae != nil:
+		// The same, during our SAE for the firmware.
+		// With a wrong password, we never see the AP reject our confirm:
+		// on the 43430b0 (firmware 9.88.4.77) in the lab,
+		// hostapd sent that 40 to 60 ms after our confirm,
+		// and the firmware reported status 16 instead.
+		return fmt.Errorf("the firmware ended SAE (wrong passphrase?), status: %v", statusCode(status))
 	case status != statusSuccess:
 		return fmt.Errorf("could not associate (no AP in range?), status: %v", statusCode(status))
 	}

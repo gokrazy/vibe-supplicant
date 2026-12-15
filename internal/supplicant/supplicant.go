@@ -12,6 +12,9 @@
 //
 //   - SAE only with group 19 (P-256),
 //     without password identifiers and without SAE-PK.
+//   - Where the firmware has us do SAE (brcmfmac's external authentication),
+//     only by hunting and pecking:
+//     an AP that offers SAE only with hash to element cannot be joined there.
 //   - Nothing authenticates a rejection of our SAE confirm:
 //     a forged one reads as a wrong password.
 //   - In transition mode, three failures of SAE in a row,
@@ -31,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gokrazy/vibe-supplicant/internal/sae"
 	"golang.org/x/sys/unix"
 )
 
@@ -403,7 +407,6 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	defer forwarding.Wait()
 	defer nl.close()
 	defer close(done)
-	forwarding.Go(func() { nl.forwardEvents(events, done) })
 
 	left, err := nl.checkStation()
 	if err != nil {
@@ -419,6 +422,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
+	if err := nl.listen(w); err != nil {
+		return res, err
+	}
+	forwarding.Go(func() { nl.forwardEvents(events, done) })
 	labor := newLabor(w, nl, c.cfg)
 
 	c.logf("scanning for SSID %q", c.ssid)
@@ -510,6 +517,10 @@ func (c *conn) join(nl *nl80211, s *session) error {
 		return nl.connect(s.join)
 	case s.join.n.offload:
 		s.join.saePassword = c.password
+		return nl.connect(s.join)
+	case s.join.n.external:
+		// The driver asks for SAE once the firmware is ready for it.
+		s.newSAE = func() (*sae.Exchange, error) { return c.newSAE(s.join) }
 		return nl.connect(s.join)
 	}
 	var err error

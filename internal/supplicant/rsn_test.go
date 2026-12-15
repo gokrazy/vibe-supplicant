@@ -168,6 +168,14 @@ func TestNegotiate(t *testing.T) {
 			offload: true,
 			own:     unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"),
 		}},
+		// The 43430b0 does not pass us a commit with hash to element.
+		// The RSNXE is the one brcmfmac gives the firmware.
+		{name: "WPA3, SAE by us for the firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmSAE.suite}, 0x00c0 }), rsnxe: "f40120", can: capabilities{mfp: true, psk: true, sae: saeForFirmware}, want: &negotiation{
+			akm:      akmSAE,
+			mfp:      true,
+			external: true,
+			own:      unhex(t, "301a0100000fac040100000fac040100000fac08c0000000000fac06"+"f40100"),
+		}},
 		{name: "transition mode, SAE in firmware", ri: ap(func(ri *rsnInfo) { ri.akms, ri.capabilities = []uint32{akmPSK.suite, akmSAE.suite}, 0x0080 }), can: capabilities{mfp: true, psk: true, sae: saeInFirmware}, want: &negotiation{
 			akm:     akmSAE,
 			mfp:     true,

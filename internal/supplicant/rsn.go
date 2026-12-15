@@ -118,6 +118,9 @@ const (
 // ownRSNXE tells the AP that we derive SAE's password element by hash to element.
 var ownRSNXE = []byte{elemRSNX, 1, rsnxCapH2E}
 
+// emptyRSNXE is an RSN extension element without capabilities (see negotiate).
+var emptyRSNXE = []byte{elemRSNX, 1, 0}
+
 // offersH2E reports whether an AP's RSN extension element (nil: none)
 // offers SAE with hash to element.
 func offersH2E(rsnxe []byte) bool { return len(rsnxe) > 2 && rsnxe[2]&rsnxCapH2E != 0 }
@@ -131,7 +134,9 @@ type negotiation struct {
 	// offload: with SAE, the firmware does it and the 4-way handshake,
 	// given the password (see labor.sae).
 	offload bool
-	own     []byte // our RSN element (and extension element), which tell the AP what we chose
+	// external: with SAE, the firmware joins and has us do SAE with the AP.
+	external bool
+	own      []byte // our RSN element (and extension element), which tell the AP what we chose
 }
 
 func (n *negotiation) String() string {
@@ -144,6 +149,9 @@ func (n *negotiation) String() string {
 	}
 	if n.offload {
 		s += ", in firmware"
+	}
+	if n.external {
+		s += ", SAE by us for the firmware"
 	}
 	return s
 }
@@ -217,6 +225,7 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 	n := &negotiation{akm: preference[i]}
 	n.mfp = possible && (required || can.mfpOptional || can.requireMFP || n.akm.sae)
 	n.offload = n.akm.sae && can.sae == saeInFirmware
+	n.external = n.akm.sae && can.sae == saeForFirmware
 	n.h2e = n.akm.sae && can.sae.hashToElement() && offersH2E(apRSNXE)
 	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}
 	if n.mfp {
@@ -228,8 +237,16 @@ func negotiate(ri *rsnInfo, apRSNXE []byte, can capabilities) (*negotiation, err
 		own.capabilities |= rsnCapMFPRequired
 	}
 	n.own = marshalRSNE(own)
-	if n.h2e {
+	switch {
+	case n.h2e:
 		n.own = append(n.own, ownRSNXE...)
+	case n.external:
+		// If we give none, brcmfmac gives the firmware an empty RSNXE
+		// for the association request, so that the firmware
+		// does not add one of its own (brcmf_set_sae_wpaie).
+		// The AP checks that message 2/4 has the RSNXE
+		// of the association request: ours must be that empty one.
+		n.own = append(n.own, emptyRSNXE...)
 	}
 	return n, nil
 }

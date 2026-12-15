@@ -49,6 +49,15 @@ func (d *fakeDriver) authenticate(_ *joining, body []byte) error {
 	return d.call("authenticate")
 }
 func (d *fakeDriver) associate(*joining) error { return d.call("associate") }
+func (d *fakeDriver) sendSAE(_ *joining, body []byte) error {
+	d.mu.Lock()
+	d.auth = append(d.auth, body)
+	d.mu.Unlock()
+	return d.call("sae")
+}
+func (d *fakeDriver) externalAuthDone(_ *joining, status uint16) error {
+	return d.call(fmt.Sprintf("external auth done %d", status))
+}
 func (d *fakeDriver) deauthenticate(_ net.HardwareAddr, reason uint16) error {
 	return d.call(fmt.Sprintf("deauthenticate(%d)", reason))
 }

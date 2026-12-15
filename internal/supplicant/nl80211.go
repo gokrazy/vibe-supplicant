@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 
+	"github.com/gokrazy/vibe-supplicant/internal/sae"
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
@@ -32,8 +33,10 @@ type nl80211 struct {
 	events   *genetlink.Conn
 	commands *genetlink.Conn
 
-	// Why the kernel does not pass us SA Query responses (nil: it does).
-	saQueryErr error
+	// Why the kernel does not pass us SA Query responses (nil: it does),
+	// and the AP's SAE frames where we do SAE for the firmware.
+	saQueryErr   error
+	saeFramesErr error
 }
 
 func dialNL80211(ifindex int) (*nl80211, error) {
@@ -59,14 +62,22 @@ func dialNL80211(ifindex int) (*nl80211, error) {
 	nl.events.SetReadBuffer(256 << 10)
 	nl.events.SetOption(netlink.ExtendedAcknowledge, true)
 	nl.commands.SetOption(netlink.ExtendedAcknowledge, true)
-	// Before the socket joins a group:
-	// until then, the kernel's acknowledgement is all it receives.
-	nl.saQueryErr = nl.registerFrames(frameControlAction, []byte{categorySAQuery, saQueryActionResponse})
-	if err := nl.joinGroup("mlme"); err != nil { // connected, disconnected
-		nl.close()
-		return nil, err
-	}
 	return nl, nil
+}
+
+// listen makes the events socket receive the events of connections.
+// Until then, it is silent:
+// the kernel's acknowledgement is all it receives after a command,
+// which registering for frames relies on.
+func (nl *nl80211) listen(w *wiphyInfo) error {
+	nl.saQueryErr = nl.registerFrames(frameControlAction, []byte{categorySAQuery, saQueryActionResponse})
+	// Only where needed: a mac80211 driver lets us register
+	// for authentication frames too, and then passes them to us,
+	// not to its own authentication (ieee80211_rx_h_userspace_mgmt).
+	if w.canSAEForFirmware() {
+		nl.saeFramesErr = nl.registerFrames(frameControlAuth, binary.LittleEndian.AppendUint16(nil, authAlgSAE))
+	}
+	return nl.joinGroup("mlme") // connected, disconnected
 }
 
 func (nl *nl80211) group(name string) (uint32, error) {
@@ -192,6 +203,21 @@ type wiphyInfo struct {
 // canSAE reports whether we can authenticate with SAE:
 // frame by frame with NL80211_CMD_AUTHENTICATE, then associate.
 func (w *wiphyInfo) canSAE() bool { return w.flags&unix.NL80211_FEATURE_SAE != 0 && w.softMAC() }
+
+// canSAEForFirmware reports whether a FullMAC driver lets us do SAE
+// for its firmware (external authentication):
+// the driver asks for it with an NL80211_CMD_EXTERNAL_AUTH event
+// when we connect, we exchange the SAE frames through the driver
+// (NL80211_CMD_FRAME), report the result with NL80211_CMD_EXTERNAL_AUTH,
+// and the firmware associates.
+// nl80211 does not list that command among the supported ones:
+// a FullMAC driver says it with NL80211_FEATURE_SAE,
+// which is how wpa_supplicant reads it.
+// brcmfmac sets it with the firmware feature "extsae"
+// (the Pi Zero 2 W's 43430b0, firmware 9.88.4.77).
+func (w *wiphyInfo) canSAEForFirmware() bool {
+	return !w.softMAC() && w.flags&unix.NL80211_FEATURE_SAE != 0 && w.canMFP()
+}
 
 // canSAEOffload reports whether the firmware of a FullMAC driver does SAE,
 // and the 4-way handshake after it, given the password
@@ -389,12 +415,22 @@ type joining struct {
 // brcmfmac reports the association once both are done,
 // then NL80211_CMD_PORT_AUTHORIZED (brcmf_bss_connect_done).
 // No EAPOL frame reaches us.
+//
+// With SAE by us for the firmware (negotiation.external),
+// we give no password: the driver asks us to do SAE
+// (see session.joinWithSAEForFirmware).
+// The kernel sends that request only to the socket that owns the connection
+// (cfg80211_external_auth_request).
 func (nl *nl80211) connect(j *joining) error {
 	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
-		if j.n.offload {
+		switch {
+		case j.n.offload:
 			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
 			ae.Bytes(unix.NL80211_ATTR_SAE_PASSWORD, j.saePassword)
-		} else {
+		case j.n.external:
+			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
+			ae.Flag(unix.NL80211_ATTR_EXTERNAL_AUTH_SUPPORT, true)
+		default:
 			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
 		}
 		ae.Flag(unix.NL80211_ATTR_PRIVACY, true)
@@ -412,12 +448,12 @@ func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
 	ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
 	ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
 	ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
-	// With SAE in firmware, WPA version 3, like wpa_supplicant
-	// (nl80211_connect_common): with version 2, brcmfmac sets the firmware
-	// of some chips up for WPA2 (brcmf_set_wpa_version),
-	// which then refuses the SAE AKM.
+	// With SAE in firmware or by us for the firmware,
+	// WPA version 3, like wpa_supplicant (nl80211_connect_common):
+	// with version 2, brcmfmac sets the firmware of some chips up for WPA2
+	// (brcmf_set_wpa_version), which then refuses the SAE AKM.
 	version := uint32(unix.NL80211_WPA_VERSION_2)
-	if j.n.offload {
+	if j.n.offload || j.n.external {
 		version = unix.NL80211_WPA_VERSION_3
 	}
 	ae.Uint32(unix.NL80211_ATTR_WPA_VERSIONS, version)
@@ -531,6 +567,31 @@ func (nl *nl80211) installGroupKey(g *groupKey) error {
 			ae.Bytes(unix.NL80211_KEY_SEQ, g.rsc[:])
 			return nil
 		})
+	})
+}
+
+// sendSAE sends an SAE message to the AP for the firmware of a FullMAC driver
+// (see session.joinWithSAEForFirmware), as a whole authentication frame.
+// Like wpa_supplicant (sme_external_auth_send_sae_commit),
+// on the AP's channel, and without waiting for the transmit status:
+// nobody retransmits but us.
+func (nl *nl80211) sendSAE(j *joining, body []byte) error {
+	return nl.command(unix.NL80211_CMD_FRAME, func(ae *netlink.AttributeEncoder) {
+		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+		ae.Bytes(unix.NL80211_ATTR_FRAME, sae.AuthFrame(j.bssid, j.own, body))
+		ae.Flag(unix.NL80211_ATTR_DONT_WAIT_FOR_ACK, true)
+	})
+}
+
+// externalAuthDone tells a FullMAC driver how SAE for its firmware ended
+// (an IEEE 802.11 status code):
+// brcmfmac then resumes the association it paused for SAE,
+// or gives up (brcmf_cfg80211_external_auth).
+func (nl *nl80211) externalAuthDone(j *joining, status uint16) error {
+	return nl.command(unix.NL80211_CMD_EXTERNAL_AUTH, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_BSSID, j.bssid)
+		ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
+		ae.Uint16(unix.NL80211_ATTR_STATUS_CODE, status)
 	})
 }
 

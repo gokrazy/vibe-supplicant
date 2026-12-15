@@ -1,6 +1,10 @@
 package supplicant
 
-import "golang.org/x/sys/unix"
+import (
+	"fmt"
+
+	"golang.org/x/sys/unix"
+)
 
 // labor is the division of labor between the driver and us,
 // decided once per connection attempt
@@ -15,7 +19,7 @@ import "golang.org/x/sys/unix"
 // the WiFi chip's firmware joins the network in one operation.
 // It builds the association request,
 // and protects and checks management frames itself.
-// It may also do SAE and the key handshakes.
+// It may also do SAE and the key handshakes, or have us do SAE for it.
 type labor struct {
 	firmwareJoins    bool // FullMAC
 	eapolOverNL80211 bool // EAPOL frames come and go as nl80211 messages, not on a packet socket
@@ -36,6 +40,10 @@ const (
 	// FullMAC: given the password, the firmware does SAE
 	// and the key handshakes (negotiation.offload).
 	saeInFirmware
+	// FullMAC: the firmware joins and asks us to do SAE with the AP
+	// in between (negotiation.external).
+	// The key handshakes are ours, as with WPA2.
+	saeForFirmware
 )
 
 // hashToElement reports whether we can derive SAE's password element
@@ -44,6 +52,11 @@ const (
 // and brcmfmac does not even send our RSN element
 // (it only reads from it whether to protect management frames):
 // we claim nothing in an RSN extension element.
+//
+// With SAE for the firmware, we hunt and peck:
+// the Pi Zero 2 W's 43430b0 (firmware 9.88.4.77) ends the attempt
+// when the AP's commit says hash to element (status 126),
+// instead of passing the commit to us.
 func (w saeWay) hashToElement() bool { return w == saeByUs }
 
 func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
@@ -58,8 +71,12 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 		l.sae = saeByUs
 	case w.canSAEOffload():
 		l.sae = saeInFirmware
+	case w.canSAEForFirmware() && nl.saeFramesErr == nil:
+		l.sae = saeForFirmware
+	case w.canSAEForFirmware():
+		l.noSAE = fmt.Sprintf("the driver lets us do SAE for its firmware, but does not pass us the AP's SAE frames: %v", nl.saeFramesErr)
 	case l.firmwareJoins:
-		l.noSAE = "the driver authenticates in its firmware, which does not do SAE"
+		l.noSAE = "the driver authenticates in its firmware, which neither does SAE nor lets us do it"
 	default:
 		l.noSAE = "the driver does not support it"
 	}

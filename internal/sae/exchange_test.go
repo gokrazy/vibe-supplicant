@@ -418,6 +418,33 @@ func TestTimedOut(t *testing.T) {
 	}
 }
 
+func TestIsAuthFrame(t *testing.T) {
+	ap, sta := newPair(t, testPassword, false)
+	commit := ap.receiveCommit(sta.Commit())
+	with := func(offset int, v byte) []byte {
+		b := bytes.Clone(commit)
+		b[offset] = v
+		return b
+	}
+	for _, tt := range []struct {
+		name  string
+		frame []byte
+		want  bool
+	}{
+		{"Commit", commit, true},
+		{"Retry", with(1, 0x08), true}, // a flag in the frame control field
+		{"Deauthentication", with(0, 0xc0), false},
+		{"OpenSystem", with(mgmtHeaderLen, 0), false},
+		{"Short", commit[:mgmtHeaderLen+1], false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsAuthFrame(tt.frame); got != tt.want {
+				t.Errorf("IsAuthFrame() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestExternalForged checks that with Config.External,
 // frames that do not fit the state of the exchange are ignored
 // (IEEE 802.11-2020, 12.4.8.6.4 and 12.4.8.6.5), whatever their status:

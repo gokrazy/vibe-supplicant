@@ -95,7 +95,7 @@ func (nl *nl80211) takeOver(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ending the interface's connection, which is not ours: %w", err)
 	}
-	// Until it is over: its disconnect event must not end our connection.
+	// Until it is over: before, the kernel refuses to connect (EALREADY).
 	deadline := time.Now().Add(takeoverWait)
 	for {
 		ssid, err := nl.checkStation()
