@@ -103,14 +103,24 @@ type groupKey struct {
 	rsc   [6]byte // receive sequence counter: the kernel drops older frames
 }
 
-// findGroupKey finds the group key in decrypted key data, a list of elements.
+// keyData is what the key data of message 3/4 or group message 1/2,
+// a list of elements, holds for us.
+type keyData struct {
+	rsnes [][]byte // RSN elements, as the AP sent them
+	gtk   *groupKey
+}
+
 // The GTK comes in a vendor-specific element
 // that starts with 00-0F-AC 1, the key's index and a reserved byte.
-func findGroupKey(keyData []byte) (*groupKey, error) {
-	for e := range elements(keyData) {
-		if e.id == elemVendor && len(e.body) == 6+tkLen && bytes.Equal(e.body[:4], []byte{0x00, 0x0f, 0xac, 1}) {
-			return &groupKey{index: e.body[4] & 3, key: e.body[6:]}, nil
+func parseKeyData(b []byte) *keyData {
+	var kd keyData
+	for e := range elements(b) {
+		switch {
+		case e.id == elemRSN:
+			kd.rsnes = append(kd.rsnes, e.raw)
+		case e.id == elemVendor && len(e.body) == 6+tkLen && bytes.Equal(e.body[:4], []byte{0x00, 0x0f, 0xac, 1}):
+			kd.gtk = &groupKey{index: e.body[4] & 3, key: e.body[6:]}
 		}
 	}
-	return nil, errors.New("no group key in the key data")
+	return &kd
 }

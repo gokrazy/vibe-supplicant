@@ -167,7 +167,7 @@ func TestRecordedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gtk, err := findGroupKey(keyData)
+	gtk := parseKeyData(keyData).gtk
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,8 @@ func TestRecordedKeys(t *testing.T) {
 // and hence the MIC.
 func TestRecordedHandshake(t *testing.T) {
 	r := recording
-	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, ownRSNE)
+	// On mac80211_hwsim, hostapd's RSN element is the same as ours.
+	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, ownRSNE, ownRSNE)
 	h.snonce = recorded(t, r.msg2).Nonce
 	kck := &ptk{kck: unhex(t, r.kck)}
 	check := func(name string, got []byte, wantHex string) {

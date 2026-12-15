@@ -273,7 +273,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	s := &session{
 		drv:  nl,
 		ap:   ap.bssid,
-		hs:   newHandshake(c.pmk, ap.bssid, ifi.HardwareAddr, ownRSNE),
+		hs:   newHandshake(c.pmk, ap.bssid, ifi.HardwareAddr, ownRSNE, ap.rsnes[0]),
 		send: eapol.send,
 		logf: c.logf,
 	}

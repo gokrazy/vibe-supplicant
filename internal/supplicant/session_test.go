@@ -253,9 +253,10 @@ func TestSessionFatal(t *testing.T) {
 		st.connected()
 		st.frame(st.ap.message1())
 		st.ap.receiveMessage2(st.lastSent())
-		st.frame(st.ap.message3With(ownRSNE))
-		st.wantExit("no group key", causeAP)
-		st.wantCalls("send", "disconnect 1")
+		// Not the RSN element of the beacon.
+		st.frame(st.ap.message3With(ownRSNE, st.ap.gtkKDE()))
+		st.wantExit("downgrade attack?", causeAP)
+		st.wantCalls("send", "disconnect 17")
 	})
 }
 

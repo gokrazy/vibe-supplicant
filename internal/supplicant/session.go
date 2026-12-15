@@ -246,8 +246,8 @@ func (s *session) untilDisconnected() error {
 // It reports whether the first 4-way handshake completed with it.
 func (s *session) handleKey(frame []byte) (authorized bool, err error) {
 	resp, err := s.hs.handle(frame)
-	if _, fatal := errors.AsType[*fatalError](err); fatal {
-		return false, leave(reasonUnspecified, err)
+	if fatal, ok := errors.AsType[*fatalError](err); ok {
+		return false, leave(fatal.reason, err)
 	}
 	if err != nil {
 		s.logf("ignoring EAPOL frame: %v", err)

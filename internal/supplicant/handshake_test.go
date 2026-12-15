@@ -48,7 +48,7 @@ func newTestPair(t testing.TB) (*testAP, *handshake) {
 		anonce: [nonceLen]byte{0xa},
 		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, 16), rsc: [6]byte{0x2a}},
 	}
-	return ap, newHandshake(ap.pmk, ap.addr, ap.sta, ownRSNE)
+	return ap, newHandshake(ap.pmk, ap.addr, ap.sta, ownRSNE, apRSNE)
 }
 
 func (ap *testAP) message(info uint16) *keyFrame {
@@ -94,7 +94,7 @@ func (ap *testAP) receiveMessage2(frame []byte) {
 	}
 }
 
-func (ap *testAP) message3() []byte { return ap.message3With(ap.gtkKDE()) }
+func (ap *testAP) message3() []byte { return ap.message3With(apRSNE, ap.gtkKDE()) }
 
 // message3With returns message 3/4 with the given elements as key data.
 func (ap *testAP) message3With(elems ...[]byte) []byte {
@@ -261,6 +261,52 @@ func TestKeyReinstallation(t *testing.T) {
 	resp = mustHandle(t, sta, ap.groupMessage1())
 	if diff := cmp.Diff(&response{reply: resp.reply, groupKey: &ap.gtk}, resp, cmpResponse); diff != "" {
 		t.Errorf("response to group message 1/2 with a new index mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// An attacker who changes what we see of the AP's beacon
+// (e.g. removes WPA3 from a network that offers WPA2 and WPA3)
+// can make us choose weaker security.
+// Message 3/4 repeats the RSN element, authenticated.
+func TestDowngrade(t *testing.T) {
+	transition := unhex(t, "30180100000fac040100000fac040200000fac02000fac088c00")
+	assign := func(cipher byte) []byte {
+		return []byte{elemRSN, 18, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, cipher, 1, 0, 0x00, 0x0f, 0xac, 2}
+	}
+	for _, tt := range []struct {
+		name   string
+		rsnes  [][]byte
+		want   string // empty: accepted
+		reason uint16
+	}{
+		{name: "the beacon's", rsnes: [][]byte{apRSNE}},
+		{name: "another one", rsnes: [][]byte{transition}, want: "differs from the beacon's", reason: reasonIEIn4WayDiffers},
+		{name: "ours", rsnes: [][]byte{ownRSNE}, want: "differs from the beacon's", reason: reasonIEIn4WayDiffers},
+		{name: "none", want: "0 RSN elements", reason: reasonIEIn4WayDiffers},
+		{name: "the beacon's second", rsnes: [][]byte{transition, apRSNE}, want: "differs from the beacon's", reason: reasonIEIn4WayDiffers},
+		{name: "CCMP assigned", rsnes: [][]byte{apRSNE, assign(4)}},
+		{name: "TKIP assigned", rsnes: [][]byte{apRSNE, assign(2)}, want: "assigns pairwise ciphers", reason: reasonInvalidPairwise},
+		{name: "garbage assigned", rsnes: [][]byte{apRSNE, {elemRSN, 1, 1}}, want: "second RSN element", reason: reasonIEIn4WayDiffers},
+		{name: "three", rsnes: [][]byte{apRSNE, assign(4), assign(4)}, want: "3 RSN elements", reason: reasonIEIn4WayDiffers},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newTestPair(t)
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			resp, err := sta.handle(ap.message3With(append(tt.rsnes, ap.gtkKDE())...))
+			if tt.want == "" {
+				if err != nil || resp.pairwiseKey == nil {
+					t.Fatalf("handle() = %+v, %v, want keys", resp, err)
+				}
+				return
+			}
+			fatal, ok := errors.AsType[*fatalError](err)
+			if !ok || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("handle() = %v, want a fatal error containing %q", err, tt.want)
+			}
+			if fatal.reason != tt.reason {
+				t.Errorf("reason code %d, want %d", fatal.reason, tt.reason)
+			}
+		})
 	}
 }
 

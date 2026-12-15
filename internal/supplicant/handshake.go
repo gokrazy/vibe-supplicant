@@ -1,11 +1,13 @@
 package supplicant
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 )
 
 // handshake is the station's side of the two key handshakes.
@@ -36,6 +38,8 @@ type handshake struct {
 	aa   net.HardwareAddr // authenticator address: the AP
 	spa  net.HardwareAddr // supplicant address: us
 	rsne []byte           // our RSN element, for message 2/4
+	// The AP's RSN element, from its beacon or probe response.
+	apRSNE []byte
 
 	// state
 	snonce     [nonceLen]byte
@@ -56,8 +60,8 @@ type handshake struct {
 	installedGTK *groupKey
 }
 
-func newHandshake(pmk []byte, aa, spa net.HardwareAddr, rsne []byte) *handshake {
-	h := &handshake{pmk: pmk, aa: aa, spa: spa, rsne: rsne}
+func newHandshake(pmk []byte, aa, spa net.HardwareAddr, rsne, apRSNE []byte) *handshake {
+	h := &handshake{pmk: pmk, aa: aa, spa: spa, rsne: rsne, apRSNE: apRSNE}
 	rand.Read(h.snonce[:])
 	return h
 }
@@ -72,10 +76,17 @@ type response struct {
 }
 
 // A fatalError ends the connection.
-type fatalError struct{ err error }
+type fatalError struct {
+	reason uint16 // the reason code to disconnect with
+	err    error
+}
 
 func (e *fatalError) Error() string { return e.err.Error() }
 func (e *fatalError) Unwrap() error { return e.err }
+
+func fatalf(reason uint16, format string, a ...any) error {
+	return &fatalError{reason: reason, err: fmt.Errorf(format, a...)}
+}
 
 // handle processes an EAPOL-Key frame from the AP.
 // It returns a *fatalError if the connection must end,
@@ -119,7 +130,10 @@ func (h *handshake) message1(msg *keyFrame) (*response, error) {
 }
 
 func (h *handshake) message3(msg *keyFrame) (*response, error) {
-	gtk, err := h.authenticated(msg)
+	kd, err := h.authenticated(msg)
+	if err == nil {
+		err = h.checkRSNEs(kd.rsnes)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("message 3/4: %w", err)
 	}
@@ -127,7 +141,7 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	// the AP starts to decrypt only once it has seen it.
 	resp := &response{
 		reply:     h.ptk.sign(h.replyTo(msg, infoPairwise|infoSecure)),
-		groupKey:  h.newGroupKey(gtk),
+		groupKey:  h.newGroupKey(kd.gtk),
 		authorize: !h.authorized,
 	}
 	if subtle.ConstantTimeCompare(h.installedTK, h.ptk.tk) != 1 {
@@ -148,32 +162,60 @@ func (h *handshake) newGroupKey(gtk *groupKey) *groupKey {
 }
 
 func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
-	gtk, err := h.authenticated(msg)
+	kd, err := h.authenticated(msg)
 	if err != nil {
 		return nil, fmt.Errorf("group message 1/2: %w", err)
 	}
 	return &response{
 		reply:    h.ptk.sign(h.replyTo(msg, infoSecure)),
-		groupKey: h.newGroupKey(gtk),
+		groupKey: h.newGroupKey(kd.gtk),
 	}, nil
 }
 
-// authenticated verifies the MIC of msg and returns the group key it brings.
-func (h *handshake) authenticated(msg *keyFrame) (*groupKey, error) {
+// checkRSNEs compares the RSN elements of message 3/4 with the AP's beacon.
+// Nothing authenticates the beacon; message 3/4 is authentic.
+// If they differ, someone may have changed what we saw of the beacon
+// to make us choose weaker security than the AP offers,
+// and we must leave (IEEE 802.11-2020, 12.7.6.4).
+// Like wpa_supplicant, we compare the bytes:
+// no parser gets to decide what counts as the same.
+// An optional second RSN element assigns us a pairwise cipher.
+func (h *handshake) checkRSNEs(rsnes [][]byte) error {
+	if len(rsnes) == 0 || len(rsnes) > 2 {
+		return fatalf(reasonIEIn4WayDiffers, "%d RSN elements, want 1 or 2", len(rsnes))
+	}
+	if !bytes.Equal(rsnes[0], h.apRSNE) {
+		return fatalf(reasonIEIn4WayDiffers, "RSN element %x differs from the beacon's %x (downgrade attack?)", rsnes[0], h.apRSNE)
+	}
+	if len(rsnes) == 1 {
+		return nil
+	}
+	ri, err := parseRSNE(rsnes[1])
+	if err != nil {
+		return fatalf(reasonIEIn4WayDiffers, "second RSN element: %w", err)
+	}
+	if !slices.Equal(ri.pairwise, []uint32{cipherCCMP}) {
+		return fatalf(reasonInvalidPairwise, "the AP assigns pairwise ciphers %08x, want CCMP", ri.pairwise)
+	}
+	return nil
+}
+
+// authenticated verifies the MIC of msg and returns its decrypted key data.
+func (h *handshake) authenticated(msg *keyFrame) (*keyData, error) {
 	if h.ptk == nil || !h.ptk.verifies(msg) {
 		return nil, errors.New("invalid MIC")
 	}
 	h.counter, h.authentic = msg.ReplayCounter, true
 
 	// The MIC is valid: from here on, errors end the connection.
-	keyData, err := aesKeyUnwrap(h.ptk.kek, msg.data)
+	plain, err := aesKeyUnwrap(h.ptk.kek, msg.data)
 	if err != nil {
-		return nil, &fatalError{err}
+		return nil, fatalf(reasonUnspecified, "%w", err)
 	}
-	gtk, err := findGroupKey(keyData)
-	if err != nil {
-		return nil, &fatalError{err}
+	kd := parseKeyData(plain)
+	if kd.gtk == nil {
+		return nil, fatalf(reasonUnspecified, "no group key in the key data")
 	}
-	copy(gtk.rsc[:], msg.RSC[:])
-	return gtk, nil
+	copy(kd.gtk.rsc[:], msg.RSC[:])
+	return kd, nil
 }
