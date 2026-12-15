@@ -3,42 +3,106 @@ package eap
 import (
 	"bytes"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
+
+// PEAP and TTLS go up to TLS 1.2: with TLS 1.3, their keys are RFC 9427's,
+// which we do not derive. A server that does nothing but TLS 1.3
+// gets no handshake, rather than a peer with another key than its own.
+func TestTLS13Only(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	for _, typ := range []byte{typePEAP, typeTTLS} {
+		srv := newTestServer(t, pki, typ)
+		srv.only13 = true
+		peer := newTestPeer(t, pki.config(configName(typ)))
+		if res, err := srv.converse(peer); err == nil || res == Succeeded || srv.key != nil || peer.MSK() != nil {
+			t.Errorf("%s with a server that only does TLS 1.3: %v, %v, the server's key %x; want no handshake",
+				configName(typ), res, err, srv.key)
+		}
+	}
+	// EAP-TLS does TLS 1.3.
+	srv := newTestServer(t, pki, typeTLS)
+	srv.only13 = true
+	if res, err := srv.converse(newTestPeer(t, pki.config("tls"))); err != nil || res != Succeeded {
+		t.Errorf("EAP-TLS with a server that only does TLS 1.3: %v, %v; want success", res, err)
+	}
+}
 
 func TestConversation(t *testing.T) {
 	pki := newTestPKI(t, "radius.uni.example")
+	type identities struct{ Outer, Inner string }
 	for _, tt := range []struct {
 		name string
 		cfg  func(*Config)
 		srv  func(*testServer)
-		want string // the identity the server gets
+		typ  byte
+		want identities
 	}{
 		{
+			name: "PEAP",
+			typ:  typePEAP,
+			want: identities{"alice@uni.example", "alice@uni.example"},
+		},
+		{
+			name: "PEAPAnonymousIdentity",
+			cfg:  func(c *Config) { c.AnonymousIdentity = "@uni.example" },
+			typ:  typePEAP,
+			want: identities{"@uni.example", "alice@uni.example"},
+		},
+		{
+			name: "PEAPAfterNak",
+			typ:  typePEAP,
+			srv:  func(srv *testServer) { srv.nakFirst = typeTTLS },
+			want: identities{"alice@uni.example", "alice@uni.example"},
+		},
+		{
+			name: "TTLSMSCHAPv2",
+			typ:  typeTTLS,
+			want: identities{"alice@uni.example", "alice@uni.example"},
+		},
+		{
+			name: "TTLSPAP",
+			cfg: func(c *Config) {
+				c.Phase2, c.Password = "pap", "a password of more than 16 bytes"
+			},
+			typ: typeTTLS,
+			srv: func(srv *testServer) {
+				srv.phase2, srv.password = "pap", "a password of more than 16 bytes"
+			},
+			want: identities{"alice@uni.example", "alice@uni.example"},
+		},
+		{
+			// Each inner message in two TLS records.
+			name: "PEAPSplitRecords",
+			typ:  typePEAP,
+			srv:  func(srv *testServer) { srv.splitRecords = true },
+			want: identities{"alice@uni.example", "alice@uni.example"},
+		},
+		{
+			name: "TTLSSplitRecords",
+			typ:  typeTTLS,
+			srv:  func(srv *testServer) { srv.splitRecords = true },
+			want: identities{"alice@uni.example", "alice@uni.example"},
+		},
+		{
 			name: "TLS12",
-			want: "alice@uni.example",
+			typ:  typeTLS,
+			want: identities{Outer: "alice@uni.example"},
 		},
 		{
 			name: "TLS13",
+			typ:  typeTLS,
 			srv:  func(srv *testServer) { srv.tls13 = true },
-			want: "alice@uni.example",
-		},
-		{
-			name: "AnonymousIdentity",
-			cfg:  func(c *Config) { c.AnonymousIdentity = "@uni.example" },
-			want: "@uni.example",
-		},
-		{
-			name: "AfterNak",
-			srv:  func(srv *testServer) { srv.nakFirst = 4 }, // MD5-Challenge
-			want: "alice@uni.example",
+			want: identities{Outer: "alice@uni.example"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := pki.config("tls")
+			cfg := pki.config(configName(tt.typ))
 			if tt.cfg != nil {
 				tt.cfg(&cfg)
 			}
-			srv := newTestServer(t, pki, typeTLS)
+			srv := newTestServer(t, pki, tt.typ)
 			if tt.srv != nil {
 				tt.srv(srv)
 			}
@@ -50,8 +114,8 @@ func TestConversation(t *testing.T) {
 			if msk := peer.MSK(); len(msk) != 64 || !bytes.Equal(msk, srv.key) {
 				t.Errorf("peer's MSK %x, server's %x", msk, srv.key)
 			}
-			if srv.gotOuter != tt.want {
-				t.Errorf("the server got the identity %q, want %q", srv.gotOuter, tt.want)
+			if diff := cmp.Diff(tt.want, identities{srv.gotOuter, srv.gotInner}); diff != "" {
+				t.Errorf("identities the server got (-want +got):\n%s", diff)
 			}
 			peer.Close()
 			if msk := peer.MSK(); msk != nil {
@@ -61,12 +125,45 @@ func TestConversation(t *testing.T) {
 	}
 }
 
+// configName is Config.Method for an EAP type.
+func configName(typ byte) string {
+	return map[byte]string{typePEAP: "peap", typeTTLS: "ttls", typeTLS: "tls"}[typ]
+}
+
+func TestRejected(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	for _, tt := range []struct {
+		name   string
+		typ    byte
+		phase2 string
+	}{
+		{"PEAP", typePEAP, ""},
+		{"TTLSMSCHAPv2", typeTTLS, "mschapv2"},
+		{"TTLSPAP", typeTTLS, "pap"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := pki.config(configName(tt.typ))
+			cfg.Phase2, cfg.Password = tt.phase2, "wrong"
+			srv := newTestServer(t, pki, tt.typ)
+			srv.phase2 = tt.phase2
+			peer := newTestPeer(t, cfg)
+			res, err := srv.converse(peer)
+			if err != nil || res != Failed {
+				t.Fatalf("conversation: %v, %v; want failure", res, err)
+			}
+			if !peer.Started() || peer.MSK() != nil {
+				t.Errorf("Started() = %v, MSK() = %x; want a method that started, and no key", peer.Started(), peer.MSK())
+			}
+		})
+	}
+}
+
 // A retransmitted request gets the same response,
 // without going through the method again.
 func TestRetransmission(t *testing.T) {
 	pki := newTestPKI(t, "radius.uni.example")
-	srv := newTestServer(t, pki, typeTLS)
-	peer := newTestPeer(t, pki.config("tls"))
+	srv := newTestServer(t, pki, typePEAP)
+	peer := newTestPeer(t, pki.config("peap"))
 	if _, _, err := peer.Handle(srv.request(typeIdentity, nil)); err != nil {
 		t.Fatal(err)
 	}

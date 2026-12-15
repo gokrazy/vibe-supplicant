@@ -1,12 +1,14 @@
 package eap
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -95,12 +97,13 @@ func newTestPKI(t testing.TB, serverName string) *testPKI {
 	return p
 }
 
-// config returns a configuration for alice,
+// config returns a configuration for alice with the password "secret",
 // which the server of this PKI accepts.
 func (p *testPKI) config(method string) Config {
 	return Config{
 		Method:         method,
 		Identity:       "alice@uni.example",
+		Password:       "secret",
 		ClientCertFile: p.clientCert,
 		ClientKeyFile:  p.clientKey,
 	}
@@ -120,15 +123,22 @@ func newTestPeer(t testing.TB, cfg Config) *Peer {
 	return p
 }
 
-// testServer is the RADIUS server's side of EAP-TLS,
-// as far as the tests need it: with crypto/tls as the TLS server,
+// testServer is the RADIUS server's side of EAP, as far as the tests need it:
+// EAP-TLS, PEAP version 0 with EAP-MSCHAPv2, TTLS with PAP and MS-CHAPv2,
+// with crypto/tls as the TLS server,
 // over the same tunnel and framing as the peer.
 type testServer struct {
 	// config
 	method   byte
+	phase2   string // TTLS: "pap" or "mschapv2"
 	pki      *testPKI
-	tls13    bool // allow TLS 1.3
-	nakFirst byte // propose this method first (0: none)
+	identity string // the inner identity it knows…
+	password string // …and the password
+	tls13    bool   // allow TLS 1.3 (EAP-TLS)
+	only13   bool   // do nothing but TLS 1.3
+	nakFirst byte   // propose this method first (0: none)
+
+	splitRecords bool // PEAP, TTLS: write each inner message in two TLS records
 
 	// state of a conversation
 	id       byte
@@ -136,12 +146,15 @@ type testServer struct {
 	tunnel   *tunnel
 	key      []byte // the MSK, from the server's TLS side
 	accepted bool   // the server's TLS side accepted the peer
+	rejected bool   // …or rejected it
 	sentLast bool   // the server's TLS side has nothing more to say
 	gotOuter string
+	gotInner string
 }
 
+// newTestServer returns a server that knows alice with the password "secret".
 func newTestServer(t testing.TB, pki *testPKI, method byte) *testServer {
-	srv := &testServer{method: method, pki: pki}
+	srv := &testServer{method: method, phase2: "mschapv2", pki: pki, identity: "alice@uni.example", password: "secret"}
 	t.Cleanup(srv.close)
 	return srv
 }
@@ -216,19 +229,30 @@ func (srv *testServer) next(b []byte) ([]byte, error) {
 	}
 	if len(msg) == 0 && srv.sentLast {
 		// The peer's ACK of our last message.
-		return srv.final(codeSuccess), nil
+		switch {
+		case srv.accepted:
+			return srv.final(codeSuccess), nil
+		case srv.rejected:
+			return srv.final(codeFailure), nil
+		}
 	}
 	f, err := srv.tunnel.step(msg)
 	if err != nil {
 		return nil, err
 	}
 	if f.ended {
+		if srv.rejected {
+			return srv.final(codeFailure), nil
+		}
 		return nil, f.err
 	}
-	if len(f.out) == 0 && srv.accepted {
+	switch {
+	case len(f.out) == 0 && srv.accepted:
 		return srv.final(codeSuccess), nil
+	case len(f.out) == 0 && srv.rejected:
+		return srv.final(codeFailure), nil
 	}
-	srv.sentLast = srv.accepted
+	srv.sentLast = srv.accepted || srv.rejected
 	return srv.request(srv.method, srv.framing.send(f.out)), nil
 }
 
@@ -237,7 +261,7 @@ func (srv *testServer) start() []byte {
 	srv.close()
 	srv.framing = framing{}
 	srv.tunnel = newTunnel()
-	srv.accepted, srv.sentLast = false, false
+	srv.accepted, srv.rejected, srv.sentLast = false, false, false
 	cfg := &tls.Config{
 		Certificates: []tls.Certificate{srv.pki.server},
 		MinVersion:   tls.VersionTLS12,
@@ -246,8 +270,13 @@ func (srv *testServer) start() []byte {
 	if srv.tls13 {
 		cfg.MaxVersion = tls.VersionTLS13
 	}
-	cfg.ClientAuth = tls.RequireAndVerifyClientCert
-	cfg.ClientCAs = srv.pki.clientCA
+	if srv.only13 {
+		cfg.MinVersion, cfg.MaxVersion = tls.VersionTLS13, tls.VersionTLS13
+	}
+	if srv.method == typeTLS {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = srv.pki.clientCA
+	}
 	// The server's TLS side starts by reading the ClientHello:
 	// its first flush is empty.
 	if _, err := srv.tunnel.start(func(c net.Conn) *tls.Conn { return tls.Server(c, cfg) }, srv.runTLS); err != nil {
@@ -256,24 +285,190 @@ func (srv *testServer) start() []byte {
 	return srv.request(srv.method, []byte{flagStart})
 }
 
+// msk exports the MSK as the RFCs have it, not with the peer's keyMaterial,
+// which would only agree with itself:
+// RFC 5216, 2.3 and RFC 5281, 8, and with TLS 1.3 (EAP-TLS only)
+// RFC 9190, 2.3, where the context is the method's type, 13.
+func (srv *testServer) msk(cs tls.ConnectionState) ([]byte, error) {
+	label := map[byte]string{typeTLS: "client EAP encryption", typePEAP: "client EAP encryption", typeTTLS: "ttls keying material"}[srv.method]
+	var context []byte
+	if cs.Version == tls.VersionTLS13 {
+		label, context = "EXPORTER_EAP_TLS_Key_Material", []byte{13}
+	}
+	km, err := cs.ExportKeyingMaterial(label, context, 128)
+	if err != nil {
+		return nil, err
+	}
+	return km[:64], nil
+}
+
 // runTLS is the server's TLS side.
 func (srv *testServer) runTLS(conn *tls.Conn) error {
 	if err := conn.Handshake(); err != nil {
 		return err
 	}
 	cs := conn.ConnectionState()
-	key, err := keyMaterial(cs, "client EAP encryption", srv.method)
+	key, err := srv.msk(cs)
 	if err != nil {
 		return err
 	}
 	srv.key = key
+	switch srv.method {
+	case typeTLS:
+		return srv.runEAPTLS(conn, cs)
+	case typePEAP:
+		return srv.runPEAP(conn)
+	case typeTTLS:
+		return srv.runTTLS(conn, cs)
+	}
+	return fmt.Errorf("method %d", srv.method)
+}
+
+func (srv *testServer) runEAPTLS(conn *tls.Conn, cs tls.ConnectionState) error {
 	if cs.Version >= tls.VersionTLS13 {
 		if _, err := conn.Write([]byte{0}); err != nil {
 			return err
 		}
 	}
 	srv.accepted = true
-	_, err = conn.Read(make([]byte, 16))
+	_, err := conn.Read(make([]byte, 16))
+	return err
+}
+
+func (srv *testServer) runPEAP(conn *tls.Conn) error {
+	buf := make([]byte, maxMessage)
+	write := func(b []byte) error { return srv.write(conn, b) }
+	// Like FreeRADIUS: the identity request with its header.
+	if err := write(packet{code: codeRequest, id: 1, typ: typeIdentity}.marshal()); err != nil {
+		return err
+	}
+	n, err := conn.Read(buf)
+	if err != nil {
+		return err
+	}
+	if buf[0] != typeIdentity {
+		return fmt.Errorf("phase 2: expected identity, got %x", buf[:n])
+	}
+	srv.gotInner = string(buf[1:n])
+	// The EAP-MSCHAPv2 challenge, without header.
+	chal := make([]byte, challengeLen)
+	rand.Read(chal)
+	c := []byte{typeMSCHAPv2, opChallenge, 7, 0, 0, challengeLen}
+	c = append(c, chal...)
+	c = append(c, "testserver"...)
+	binary.BigEndian.PutUint16(c[3:], uint16(len(c)-1))
+	if err := write(c); err != nil {
+		return err
+	}
+	if n, err = conn.Read(buf); err != nil {
+		return err
+	}
+	r := buf[:n]
+	if len(r) < 1+4+1+49 || r[0] != typeMSCHAPv2 || r[1] != opResponse || r[2] != 7 {
+		return fmt.Errorf("phase 2: bad MS-CHAPv2 response %x", r)
+	}
+	val := r[6 : 6+49]
+	peerChal, ntResp, name := val[:16], val[24:48], string(r[6+49:])
+	if !bytes.Equal(ntResp, ntResponse(chal, peerChal, name, srv.password)) || name != srv.identity {
+		// Wrong password: failure, then the Result TLV with failure.
+		if err := write(append([]byte{typeMSCHAPv2, opFailure, 7, 0, 0}, "E=691 R=0 V=3 M=wrong"...)); err != nil {
+			return err
+		}
+		if _, err = conn.Read(buf); err != nil {
+			return err
+		}
+		srv.rejected = true
+		if err := write(packet{code: codeRequest, id: 9, typ: typeTLV, data: []byte{0x80, tlvResult, 0, 2, 0, tlvResultFailure}}.marshal()); err != nil {
+			return err
+		}
+		_, err = conn.Read(buf)
+		return err
+	}
+	// The peer does not check the authenticator response yet.
+	s := append([]byte{typeMSCHAPv2, opSuccess, 7, 0, 0}, "S=0000000000000000000000000000000000000000 M=welcome"...)
+	if err := write(s); err != nil {
+		return err
+	}
+	if n, err = conn.Read(buf); err != nil {
+		return err
+	}
+	if !bytes.Equal(buf[:n], []byte{typeMSCHAPv2, opSuccess}) {
+		return fmt.Errorf("phase 2: expected MS-CHAPv2 success response, got %x", buf[:n])
+	}
+	tlv := []byte{0x80, tlvResult, 0, 2, 0, tlvResultSuccess}
+	if err := write(packet{code: codeRequest, id: 8, typ: typeTLV, data: tlv}.marshal()); err != nil {
+		return err
+	}
+	if n, err = conn.Read(buf); err != nil {
+		return err
+	}
+	want := packet{code: codeResponse, id: 8, typ: typeTLV, data: tlv}.marshal()
+	if !bytes.Equal(buf[:n], want) {
+		return fmt.Errorf("phase 2: Result TLV response %x, want %x", buf[:n], want)
+	}
+	srv.accepted = true
+	_, err = conn.Read(buf)
+	return err
+}
+
+func (srv *testServer) runTTLS(conn *tls.Conn, cs tls.ConnectionState) error {
+	buf := make([]byte, maxMessage)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return err
+	}
+	avps := map[uint32][]byte{}
+	for b := buf[:n]; len(b) > 0; {
+		code, vendor, _, data, rest, err := nextAVP(b)
+		if err != nil {
+			return err
+		}
+		avps[vendor<<16|code] = bytes.Clone(data)
+		b = rest
+	}
+	srv.gotInner = string(avps[avpUserName])
+	ok := srv.gotInner == srv.identity
+	if srv.phase2 == "pap" {
+		ok = ok && string(bytes.TrimRight(avps[avpUserPassword], "\x00")) == srv.password && len(avps[avpUserPassword])%16 == 0
+		srv.accepted, srv.rejected = ok, !ok
+		_, err := conn.Read(buf)
+		return err
+	}
+	chal, err := cs.ExportKeyingMaterial("ttls challenge", nil, 17)
+	if err != nil {
+		return err
+	}
+	r := avps[vendorMicrosoft<<16|avpMSCHAP2Response]
+	if len(r) != 50 || r[0] != chal[16] || !bytes.Equal(avps[vendorMicrosoft<<16|avpMSCHAPChallenge], chal[:16]) {
+		return fmt.Errorf("bad MS-CHAP2-Response %x", r)
+	}
+	peerChal, ntResp := r[2:18], r[26:50]
+	if !ok || !bytes.Equal(ntResp, ntResponse(chal[:16], peerChal, srv.gotInner, srv.password)) {
+		srv.rejected = true
+		if _, err := conn.Write(appendAVP(nil, avpMSCHAPError, vendorMicrosoft, append([]byte{chal[16]}, "E=691 R=0"...))); err != nil {
+			return err
+		}
+		_, err := conn.Read(buf)
+		return err
+	}
+	success := append([]byte{chal[16]}, "S=0000000000000000000000000000000000000000"...)
+	if err := srv.write(conn, appendAVP(nil, avpMSCHAP2Success, vendorMicrosoft, success)); err != nil {
+		return err
+	}
+	srv.accepted = true
+	_, err = conn.Read(buf)
+	return err
+}
+
+// write writes b to the peer, in two TLS records with splitRecords.
+func (srv *testServer) write(conn *tls.Conn, b []byte) error {
+	if srv.splitRecords && len(b) > 1 {
+		if _, err := conn.Write(b[:len(b)/2]); err != nil {
+			return err
+		}
+		b = b[len(b)/2:]
+	}
+	_, err := conn.Write(b)
 	return err
 }
 

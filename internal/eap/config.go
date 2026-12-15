@@ -1,6 +1,7 @@
 package eap
 
 import (
+	"crypto/rand"
 	"crypto/tls"
 	"fmt"
 	"slices"
@@ -9,7 +10,8 @@ import (
 // Config says how we authenticate to the network's RADIUS server:
 // what an eduroam institution's configuration says.
 type Config struct {
-	// Method is "tls" (EAP-TLS, with a client certificate).
+	// Method is "peap" (with EAP-MSCHAPv2 inside), "ttls",
+	// or "tls" (EAP-TLS, with a client certificate).
 	Method string `json:"method"`
 
 	// Identity is the user name, e.g. "alice@uni.example".
@@ -20,10 +22,22 @@ type Config struct {
 	// Empty means Identity.
 	AnonymousIdentity string `json:"anonymous_identity"`
 
+	Password string `json:"password"`
+
+	// Phase2 is the inner authentication of TTLS:
+	// "mschapv2" (default) or "pap".
+	Phase2 string `json:"phase2"`
+
 	// ClientCertFile (with the intermediate certificates)
-	// and ClientKeyFile are PEM files.
+	// and ClientKeyFile are PEM files, for EAP-TLS.
 	ClientCertFile string `json:"client_cert_file"`
 	ClientKeyFile  string `json:"client_key_file"`
+}
+
+// String leaves out the password.
+func (c *Config) String() string {
+	return fmt.Sprintf("{Method:%s Identity:%q AnonymousIdentity:%q Phase2:%s ClientCertFile:%s}",
+		c.Method, c.Identity, c.AnonymousIdentity, c.Phase2, c.ClientCertFile)
 }
 
 type methodInfo struct {
@@ -32,11 +46,14 @@ type methodInfo struct {
 	name   string
 	label  string // of the key export with TLS 1.2
 	tls13  bool
+	tunnel bool // identity and password go inside the TLS tunnel
 	// inner returns what the method does in the tunnel after the handshake.
 	inner func(*method) func(*tls.Conn, tls.ConnectionState) error
 }
 
 var methods = []*methodInfo{
+	{config: "peap", typ: typePEAP, name: "PEAP (EAP-MSCHAPv2)", label: "client EAP encryption", tunnel: true, inner: newPEAP},
+	{config: "ttls", typ: typeTTLS, name: "EAP-TTLS", label: "ttls keying material", tunnel: true, inner: newTTLS},
 	{config: "tls", typ: typeTLS, name: "EAP-TLS", label: "client EAP encryption", tls13: true, inner: newEAPTLS},
 }
 
@@ -52,42 +69,68 @@ func methodOf(config string) *methodInfo {
 func (c *Config) Validate() error {
 	switch m := methodOf(c.Method); {
 	case m == nil:
-		return fmt.Errorf("EAP method %q: want \"tls\"", c.Method)
-	case c.ClientCertFile == "" || c.ClientKeyFile == "":
+		return fmt.Errorf("EAP method %q: want \"peap\", \"ttls\" or \"tls\"", c.Method)
+	case m.tunnel && (c.Identity == "" || c.Password == ""):
+		return fmt.Errorf("EAP method %q needs an identity and a password", c.Method)
+	case !m.tunnel && (c.ClientCertFile == "" || c.ClientKeyFile == ""):
 		return fmt.Errorf("EAP method %q needs a client certificate and key", c.Method)
-	case c.Identity == "" && c.AnonymousIdentity == "":
+	case !m.tunnel && c.Identity == "" && c.AnonymousIdentity == "":
 		return fmt.Errorf("EAP method %q needs an identity", c.Method)
+	}
+	switch c.Phase2 {
+	case "", "mschapv2":
+	case "pap":
+		if c.Method != "ttls" {
+			return fmt.Errorf("phase 2 %q only with EAP method \"ttls\"", c.Phase2)
+		}
+	default:
+		return fmt.Errorf("phase 2 %q: want \"mschapv2\" or \"pap\"", c.Phase2)
 	}
 	return nil
 }
 
 // Settings is a Config with its files read.
 type Settings struct {
-	method        *methodInfo
-	name          string // of the method, for messages
-	outerIdentity string
-	certs         []tls.Certificate
+	method                  *methodInfo
+	name                    string // of the method, for messages
+	outerIdentity, identity string
+	password                string
+	pap                     bool
+	certs                   []tls.Certificate
+	random                  func([]byte)
 }
 
 // Load reads the files of a configuration that Validate accepted.
 func (c *Config) Load() (*Settings, error) {
-	cert, err := tls.LoadX509KeyPair(c.ClientCertFile, c.ClientKeyFile)
-	if err != nil {
-		return nil, err
-	}
 	s := &Settings{
-		method:        methodOf(c.Method),
-		outerIdentity: c.AnonymousIdentity,
-		certs:         []tls.Certificate{cert},
+		method:   methodOf(c.Method),
+		identity: c.Identity,
+		password: c.Password,
+		pap:      c.Phase2 == "pap",
+		random:   func(b []byte) { rand.Read(b) },
 	}
 	s.name = s.method.name
+	switch {
+	case s.method.typ == typeTTLS && s.pap:
+		s.name += " (PAP)"
+	case s.method.typ == typeTTLS:
+		s.name += " (MS-CHAPv2)"
+	}
+	s.outerIdentity = c.AnonymousIdentity
 	if s.outerIdentity == "" {
 		s.outerIdentity = c.Identity
+	}
+	if !s.method.tunnel {
+		cert, err := tls.LoadX509KeyPair(c.ClientCertFile, c.ClientKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		s.certs = []tls.Certificate{cert}
 	}
 	return s, nil
 }
 
-// Method names the method, e.g. "EAP-TLS".
+// Method names the method, e.g. "PEAP (EAP-MSCHAPv2)".
 func (s *Settings) Method() string { return s.name }
 
 // OuterIdentity is the identity sent in the clear.

@@ -319,9 +319,12 @@ wpa_supplicant_conf() {
 # vibesup_eap prints the EAP settings of vibesup (see eap.Config).
 vibesup_eap() {
 	case $EAP in
-	tls*) method=tls ;;
+	peap) method=peap phase2= ;;
+	ttls) method=ttls phase2=mschapv2 ;;
+	ttls-pap) method=ttls phase2=pap ;;
+	tls*) method=tls phase2= ;;
 	esac
-	printf '{"method": "%s", "identity": "%s",\n' "$method" "$EAP_IDENTITY"
+	printf '{"method": "%s", "phase2": "%s", "identity": "%s", "password": "%s",\n' "$method" "$phase2" "$EAP_IDENTITY" "$TRY_PASSPHRASE"
 	printf ' "client_cert_file": "%s", "client_key_file": "%s"}\n' "$EAP_CERTS/alice.pem" "$EAP_CERTS/alice.key"
 }
 start_station() {

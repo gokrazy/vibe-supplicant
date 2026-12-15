@@ -1,6 +1,6 @@
 package eap
 
-// The TLS tunnel of EAP-TLS.
+// The TLS tunnel of EAP-TLS, PEAP and TTLS.
 // crypto/tls reads and writes a net.Conn as it pleases,
 // while EAP is strictly request and response.
 // So it runs in a goroutine of its own: when it wants to read
@@ -17,7 +17,9 @@ import (
 	"time"
 )
 
-// Flags of EAP-TLS messages (RFC 5216, 3.1).
+// Flags of EAP-TLS, PEAP and TTLS messages (RFC 5216, 3.1).
+// PEAP and TTLS put their version into the lowest 3 bits:
+// ours are 0, for version 0 of both, whatever the server proposes.
 const (
 	flagLength = 0x80 // a 4-byte total length follows
 	flagMore   = 0x40 // more fragments follow
@@ -29,8 +31,12 @@ const (
 	// and the AP's RADIUS packets need room for the rest
 	// (wpa_supplicant: 1398).
 	fragmentSize = 1300
+	// The largest message inside the tunnel that we read.
+	maxMessage = 64 << 10
 	// For crypto/tls to react: only computation, no network.
 	stepTimeout = 10 * time.Second
+
+	recordHeaderLen = 5 // of a TLS record: type, version, length
 
 	mskLen = 64
 )
@@ -105,8 +111,9 @@ type tunnel struct {
 	done    chan struct{}
 
 	// state of the goroutine
-	rbuf []byte // what is left of the current message
-	wbuf []byte // written since the last flush
+	rbuf    []byte // what is left of the current message
+	recLeft int    // what is left in rbuf of the TLS record that Read is in
+	wbuf    []byte // written since the last flush
 
 	// state of the EAP conversation
 	ended bool
@@ -138,10 +145,21 @@ func (t *tunnel) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 	}
+	// One TLS record at a time: crypto/tls then holds nothing of the next,
+	// and pending tells whether the message has more.
+	if t.recLeft == 0 && len(t.rbuf) >= recordHeaderLen {
+		t.recLeft = recordHeaderLen + int(binary.BigEndian.Uint16(t.rbuf[3:]))
+	}
+	if t.recLeft > 0 && len(b) > t.recLeft {
+		b = b[:t.recLeft]
+	}
 	n := copy(b, t.rbuf)
 	t.rbuf = t.rbuf[n:]
+	t.recLeft = max(t.recLeft-n, 0)
 	return n, nil
 }
+
+func (t *tunnel) pending() bool { return len(t.rbuf) > 0 }
 
 // flush reports false if the tunnel is closed.
 func (t *tunnel) flush(f flush) bool {
@@ -214,7 +232,7 @@ func (t *tunnel) close() {
 	}
 }
 
-// method is one run of EAP-TLS.
+// method is one run of EAP-TLS, PEAP or TTLS.
 type method struct {
 	// config
 	cfg   *Settings
@@ -256,6 +274,11 @@ func (m *method) process(data []byte) ([]byte, error) {
 	msg, complete, resp, err := m.framing.receive(data)
 	if err != nil || !complete {
 		return resp, err
+	}
+	if len(msg) == 0 {
+		// Cisco ACS ends PEAP with an empty message,
+		// which wpa_supplicant acknowledges, too.
+		return []byte{0}, nil
 	}
 	return m.respond(m.tunnel.step(msg))
 }
@@ -305,7 +328,7 @@ func (m *method) run(conn *tls.Conn) error {
 }
 
 // keyMaterial exports the MSK: with TLS 1.2, with the method's label
-// (RFC 5216, 2.3); with TLS 1.3, with RFC 9190's.
+// (RFC 5216, 2.3; RFC 5281, 8); with TLS 1.3, with RFC 9190's.
 // crypto/tls exports with TLS 1.2 only if the server supports
 // Extended Master Secret (RFC 7627), as OpenSSL does.
 func keyMaterial(cs tls.ConnectionState, label12 string, typ byte) ([]byte, error) {
@@ -322,7 +345,21 @@ func keyMaterial(cs tls.ConnectionState, label12 string, typ byte) ([]byte, erro
 	return km[:mskLen], nil
 }
 
-// The handshake, with our client certificate, is the whole authentication.
+// readMessage reads what the server's current EAP message carries
+// inside the tunnel, from all of its TLS records:
+// servers use one record, but nothing says they must.
+func (m *method) readMessage(conn *tls.Conn, buf []byte) (int, error) {
+	n, err := conn.Read(buf)
+	for err == nil && m.tunnel.pending() && n < len(buf) {
+		var k int
+		k, err = conn.Read(buf[n:])
+		n += k
+	}
+	return n, err
+}
+
+// EAP-TLS: the handshake, with our client certificate,
+// is the whole authentication.
 func newEAPTLS(m *method) func(*tls.Conn, tls.ConnectionState) error {
 	return func(conn *tls.Conn, _ tls.ConnectionState) error {
 		// With TLS 1.3, the server ends with one byte of application data

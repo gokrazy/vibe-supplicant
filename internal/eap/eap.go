@@ -2,7 +2,8 @@
 // EAP packets in, EAP packets out, and at the end the MSK,
 // whose first 256 bits are the PMK of the 4-way handshake.
 //
-// The method is EAP-TLS.
+// The methods are those of eduroam, all in a TLS tunnel:
+// EAP-TLS, PEAP with EAP-MSCHAPv2, and TTLS with MS-CHAPv2 or PAP.
 package eap
 
 import (
@@ -24,6 +25,10 @@ const (
 	typeNotification = 2
 	typeNak          = 3
 	typeTLS          = 13
+	typeTTLS         = 21
+	typePEAP         = 25
+	typeMSCHAPv2     = 26
+	typeTLV          = 33 // PEAP's Result TLV
 
 	headerLen = 4 // code, identifier, length
 )

@@ -1,20 +1,28 @@
 package eap
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestConfigValidate(t *testing.T) {
-	ok := Config{Method: "tls", Identity: "a@b", ClientCertFile: "c.pem", ClientKeyFile: "c.key"}
+	ok := Config{Method: "peap", Identity: "a@b", Password: "p"}
 	for _, tt := range []struct {
 		name    string
 		mod     func(*Config)
 		wantErr bool
 	}{
 		{name: "OK", mod: func(c *Config) {}},
-		{name: "AnonymousIdentityOnly", mod: func(c *Config) { c.Identity, c.AnonymousIdentity = "", "@b" }},
+		{name: "TTLSPAP", mod: func(c *Config) { c.Method, c.Phase2 = "ttls", "pap" }},
+		{name: "TLS", mod: func(c *Config) {
+			c.Method, c.Password, c.ClientCertFile, c.ClientKeyFile = "tls", "", "c.pem", "c.key"
+		}},
 		{name: "UnknownMethod", mod: func(c *Config) { c.Method = "md5" }, wantErr: true},
+		{name: "NoPassword", mod: func(c *Config) { c.Password = "" }, wantErr: true},
 		{name: "NoIdentity", mod: func(c *Config) { c.Identity = "" }, wantErr: true},
-		{name: "NoCert", mod: func(c *Config) { c.ClientCertFile = "" }, wantErr: true},
-		{name: "NoKey", mod: func(c *Config) { c.ClientKeyFile = "" }, wantErr: true},
+		{name: "PAPWithPEAP", mod: func(c *Config) { c.Phase2 = "pap" }, wantErr: true},
+		{name: "UnknownPhase2", mod: func(c *Config) { c.Method, c.Phase2 = "ttls", "chap" }, wantErr: true},
+		{name: "TLSNoCert", mod: func(c *Config) { c.Method = "tls" }, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := ok
@@ -23,5 +31,12 @@ func TestConfigValidate(t *testing.T) {
 				t.Errorf("Validate() = %v, want an error: %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestConfigString(t *testing.T) {
+	c := Config{Method: "peap", Identity: "a@b", Password: "hunter2"}
+	if s := c.String(); len(s) == 0 || strings.Contains(s, "hunter2") {
+		t.Errorf("String() = %s, want the configuration without the password", s)
 	}
 }

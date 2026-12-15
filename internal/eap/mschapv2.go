@@ -1,0 +1,160 @@
+package eap
+
+// MS-CHAPv2 (RFC 2759), the inner authentication of PEAP and TTLS.
+// On its own it is broken: whoever records an exchange recovers
+// the MD4 hash of the password, which is as good as the password.
+// Only the TLS tunnel protects it.
+
+import (
+	"crypto/des"
+	"crypto/sha1"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf16"
+
+	//lint:ignore SA1019 MS-CHAPv2 hashes the password with MD4 (RFC 2759).
+	"golang.org/x/crypto/md4"
+)
+
+const (
+	challengeLen  = 16
+	ntResponseLen = 24
+)
+
+// ntPasswordHash is MD4 over the password in UTF-16LE (RFC 2759, 8.3).
+func ntPasswordHash(password string) []byte {
+	h := md4.New()
+	for _, c := range utf16.Encode([]rune(password)) {
+		h.Write([]byte{byte(c), byte(c >> 8)})
+	}
+	return h.Sum(nil)
+}
+
+// userName is the identity without a Windows domain ("DOMAIN\user"),
+// like wpa_supplicant. A realm ("user@realm") stays.
+func userName(identity string) string {
+	if i := strings.IndexByte(identity, '\\'); i >= 0 {
+		return identity[i+1:]
+	}
+	return identity
+}
+
+// challengeHash is RFC 2759, 8.2.
+func challengeHash(peerChallenge, authChallenge []byte, userName string) []byte {
+	h := sha1.New()
+	h.Write(peerChallenge)
+	h.Write(authChallenge)
+	h.Write([]byte(userName))
+	return h.Sum(nil)[:8]
+}
+
+// ntResponse is GenerateNTResponse (RFC 2759, 8.1).
+func ntResponse(authChallenge, peerChallenge []byte, userName, password string) []byte {
+	return challengeResponse(challengeHash(peerChallenge, authChallenge, userName), ntPasswordHash(password))
+}
+
+// challengeResponse is RFC 2759, 8.5.
+func challengeResponse(challenge, passwordHash []byte) []byte {
+	var z [21]byte
+	copy(z[:], passwordHash)
+	resp := make([]byte, 0, ntResponseLen)
+	for i := range 3 {
+		c, err := des.NewCipher(desKey(z[7*i : 7*i+7]))
+		if err != nil {
+			panic(err) // cannot happen: the key has 8 bytes
+		}
+		var out [8]byte
+		c.Encrypt(out[:], challenge)
+		resp = append(resp, out[:]...)
+	}
+	return resp
+}
+
+// desKey spreads 56 bits over the 8 bytes of a DES key, 7 bits each.
+func desKey(k []byte) []byte {
+	v := uint64(0)
+	for _, b := range k {
+		v = v<<8 | uint64(b)
+	}
+	out := make([]byte, 8)
+	for i := range out {
+		out[i] = byte(v>>(56-7*(i+1))) << 1
+	}
+	return out
+}
+
+type mschapv2 struct {
+	identity, password string
+	random             func([]byte)
+}
+
+func (m *mschapv2) respond(authChallenge []byte) (peerChallenge, ntResp []byte) {
+	peerChallenge = make([]byte, challengeLen)
+	m.random(peerChallenge)
+	return peerChallenge, ntResponse(authChallenge, peerChallenge, userName(m.identity), m.password)
+}
+
+// failure describes a failure message ("E=691 R=0 C=… V=3 M=…", RFC 2759, 6).
+func failure(msg []byte) string {
+	s := string(msg)
+	code := ""
+	for _, f := range strings.Fields(s) {
+		if v, ok := strings.CutPrefix(f, "E="); ok {
+			code = v
+		}
+	}
+	switch code {
+	case "691":
+		return fmt.Sprintf("MS-CHAPv2: authentication failed (wrong user name or password): %q", s)
+	case "648":
+		return fmt.Sprintf("MS-CHAPv2: the password has expired: %q", s)
+	}
+	return fmt.Sprintf("MS-CHAPv2: failure %q", s)
+}
+
+// EAP-MSCHAPv2 (draft-kamath-pppext-eap-mschapv2-02), inside PEAP:
+// opcode, MS-CHAPv2 identifier, MS-Length, then the message.
+const (
+	opChallenge = 1
+	opResponse  = 2
+	opSuccess   = 3
+	opFailure   = 4
+
+	responseValueLen = 49 // peer challenge, 8 reserved bytes, NT-Response, flags
+)
+
+func (m *mschapv2) handleEAP(data []byte, logf func(string, ...any)) ([]byte, error) {
+	if len(data) < 4 {
+		return nil, errors.New("EAP-MSCHAPv2 request too short")
+	}
+	op, id := data[0], data[1]
+	if msLen := int(binary.BigEndian.Uint16(data[2:])); msLen > len(data) {
+		return nil, errors.New("EAP-MSCHAPv2: inconsistent MS-Length")
+	}
+	body := data[4:]
+	switch op {
+	case opChallenge:
+		if len(body) < 1+challengeLen || body[0] != challengeLen {
+			return nil, errors.New("EAP-MSCHAPv2 challenge: invalid value size")
+		}
+		peerChallenge, ntResp := m.respond(body[1 : 1+challengeLen])
+		resp := []byte{opResponse, id, 0, 0, responseValueLen}
+		resp = append(resp, peerChallenge...)
+		resp = append(resp, make([]byte, 8)...)
+		resp = append(resp, ntResp...)
+		resp = append(resp, 0) // flags
+		// The name with its domain, like wpa_supplicant's (eap_mschapv2_challenge_reply):
+		// only the hashes leave it out, and a server may need it to find the user.
+		resp = append(resp, m.identity...)
+		binary.BigEndian.PutUint16(resp[2:], uint16(len(resp)))
+		return resp, nil
+	case opSuccess:
+		return []byte{opSuccess}, nil
+	case opFailure:
+		logf("EAP: %s", failure(body))
+		return []byte{opFailure}, nil
+	}
+	return nil, fmt.Errorf("EAP-MSCHAPv2: unexpected opcode %d", op)
+}
