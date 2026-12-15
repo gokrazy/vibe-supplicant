@@ -26,6 +26,7 @@ type testAP struct {
 	ptk      *ptk
 	gtk      groupKey
 	renewing bool // sent a message 3/4 before
+	secure   bool // the last message 2/4 had the Secure bit
 	station  *handshake
 }
 
@@ -79,7 +80,9 @@ func (ap *testAP) receiveMessage2(frame []byte) {
 	if err != nil {
 		ap.t.Fatal(err)
 	}
-	if want := uint16(infoHMACSHA1 | infoPairwise | infoMIC); m.Info != want {
+	// Secure: the station renews the pairwise key (see TestPTKRekey).
+	ap.secure = m.Info&infoSecure != 0
+	if want := uint16(infoHMACSHA1 | infoPairwise | infoMIC); m.Info&^infoSecure != want {
 		ap.t.Fatalf("message 2/4: key info %#04x, want %#04x", m.Info, want)
 	}
 	if m.ReplayCounter != ap.counter {
@@ -214,11 +217,18 @@ func TestHandshakes(t *testing.T) {
 func TestPTKRekey(t *testing.T) {
 	ap, sta := newTestPair(t)
 	first := ap.complete(sta)
+	if ap.secure {
+		t.Error("the first message 2/4 has the Secure bit")
+	}
 
 	ap.anonce = [nonceLen]byte{0xb}
 	resp := ap.complete(sta)
 	if bytes.Equal(resp.pairwiseKey, first.pairwiseKey) {
 		t.Error("the same pairwise key after renewing it")
+	}
+	// Like wpa_supplicant's.
+	if !ap.secure {
+		t.Error("message 2/4 of the renewal lacks the Secure bit")
 	}
 	// The group key is still the same one.
 	want := &response{reply: resp.reply, pairwiseKey: ap.ptk.tk}
@@ -244,8 +254,6 @@ func TestKeyReinstallation(t *testing.T) {
 
 	noKeys("a retransmitted message 3/4", mustHandle(t, sta, ap.message3()))
 	noKeys("a retransmitted group message 1/2", mustHandle(t, sta, ap.groupMessage1()))
-	// The 4-way handshake once more, with the same nonces.
-	noKeys("message 3/4 after a retransmitted message 1/4", ap.complete(sta))
 
 	// A new group key under the index of the old one is a new key.
 	ap.gtk.key = bytes.Repeat([]byte{0x49}, 16)
@@ -307,6 +315,79 @@ func TestDowngrade(t *testing.T) {
 				t.Errorf("reason code %d, want %d", fatal.reason, tt.reason)
 			}
 		})
+	}
+}
+
+// Message 1/4 has no MIC: anyone can send one.
+func TestForgedMessage1(t *testing.T) {
+	ap, sta := newTestPair(t)
+	forged := func() []byte {
+		m := ap.message(infoPairwise)
+		ap.counter-- // not the AP's
+		m.ReplayCounter = 1 << 40
+		m.Nonce = [nonceLen]byte{0xba, 0xd}
+		return m.marshal()
+	}
+
+	// During a handshake, the AP's message 3/4 must still verify:
+	// the AP does not start over, it retransmits message 3/4 and gives up.
+	ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+	mustHandle(t, sta, forged())
+	resp := mustHandle(t, sta, ap.message3())
+	if !bytes.Equal(resp.pairwiseKey, ap.ptk.tk) || !resp.authorize {
+		t.Fatalf("response to message 3/4 after a forged message 1/4: %+v, want the AP's keys", resp)
+	}
+
+	// After it, the keys in use stay.
+	mustHandle(t, sta, forged())
+	ap.gtk.index = 2
+	if resp := mustHandle(t, sta, ap.groupMessage1()); resp.groupKey == nil {
+		t.Error("no group key from the group key handshake after a forged message 1/4")
+	}
+	// Our message 4/4 got lost: the AP retransmits message 3/4,
+	// and gets its reply, under the keys in use.
+	resp = mustHandle(t, sta, ap.message3())
+	m4, err := parseKeyFrame(resp.reply)
+	if err != nil || !ap.ptk.verifies(m4) || resp.pairwiseKey != nil || resp.groupKey != nil {
+		t.Errorf("response to a retransmitted message 3/4 after a forged message 1/4: %+v (%v), want a message 4/4 and no keys", resp, err)
+	}
+	// And the AP can still renew the pairwise key.
+	if resp := ap.complete(sta); resp.pairwiseKey == nil {
+		t.Error("no pairwise key from the AP's next 4-way handshake")
+	}
+}
+
+// Each 4-way handshake gets its own SNonce, and with it a fresh PTK,
+// even if the AP uses its ANonce again.
+// Within a handshake, the SNonce stays:
+// the AP may have received any of our replies to its retransmissions.
+func TestSNonce(t *testing.T) {
+	ap, sta := newTestPair(t)
+	snonce := func() [nonceLen]byte {
+		t.Helper()
+		reply := mustHandle(t, sta, ap.message1()).reply
+		ap.receiveMessage2(reply)
+		m, err := parseKeyFrame(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Nonce
+	}
+	first := snonce()
+	if first == [nonceLen]byte{} {
+		t.Fatal("SNonce is zero")
+	}
+	if retransmitted := snonce(); retransmitted != first {
+		t.Error("another SNonce in the reply to a retransmitted message 1/4")
+	}
+	tk := mustHandle(t, sta, ap.message3()).pairwiseKey
+
+	if second := snonce(); second == first {
+		t.Error("the same SNonce in the next 4-way handshake")
+	}
+	resp := mustHandle(t, sta, ap.message3())
+	if resp.pairwiseKey == nil || bytes.Equal(resp.pairwiseKey, tk) {
+		t.Error("the next 4-way handshake, with the same ANonce, did not bring a new pairwise key")
 	}
 }
 
@@ -372,7 +453,7 @@ func TestIgnored(t *testing.T) {
 		{"message 3/4 first", func(ap *testAP, _ *handshake) []byte {
 			ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
 			return ap.message3()
-		}, "invalid MIC"},
+		}, "without message 1/4"},
 		{"group message 1/2 first", func(ap *testAP, _ *handshake) []byte {
 			ap.ptk = derivePTK(ap.pmk, ap.addr, ap.sta, ap.anonce, [nonceLen]byte{})
 			return ap.groupMessage1()
@@ -393,6 +474,12 @@ func TestIgnored(t *testing.T) {
 			b := ap.message3()
 			b[micOffset+micLen-1] ^= 1
 			return b
+		}, "invalid MIC"},
+		// The PTK is that of the ANonce in message 3/4.
+		{"message 3/4 with another ANonce than its MIC's", func(ap *testAP, sta *handshake) []byte {
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			ap.anonce[0]++
+			return ap.message3()
 		}, "invalid MIC"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -422,8 +509,14 @@ func TestFatal(t *testing.T) {
 		{"message 3/4 with a group key of another length", func(ap *testAP) []byte {
 			return ap.message3With(gtkKDE(1, make([]byte, 5)))
 		}, "no group key"},
+		{"message 3/4 retransmitted with another ANonce", func(ap *testAP) []byte {
+			mustHandle(ap.t, ap.station, ap.message3())
+			ap.anonce[0]++
+			return ap.message3()
+		}, "ANonce differs"},
 		{"message 3/4 with key data that does not unwrap", func(ap *testAP) []byte {
 			m := ap.message(infoPairwise | infoInstall | infoMIC | infoSecure | infoEncrypted)
+			m.Nonce = ap.anonce
 			m.data = make([]byte, 24)
 			return ap.ptk.sign(m)
 		}, "integrity check failed"},

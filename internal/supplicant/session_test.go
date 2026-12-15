@@ -184,6 +184,28 @@ func TestSessionWrongPassphrase(t *testing.T) {
 	})
 }
 
+// Anyone can send a message 1/4 with another ANonce after the AP's.
+// The handshake must complete all the same.
+// Otherwise the AP retransmits message 3/4, then gives up with reason 15,
+// which we take for a wrong passphrase, and back off.
+func TestSessionForgedMessage1(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := startSession(t, t.Context())
+		st.connected()
+		st.frame(st.ap.message1())
+		st.ap.receiveMessage2(st.lastSent())
+		forged := st.ap.message(infoPairwise)
+		st.ap.counter-- // not the AP's
+		forged.ReplayCounter = 1 << 40
+		forged.Nonce = [nonceLen]byte{0xba, 0xd}
+		st.frame(forged.marshal())
+		st.frame(st.ap.message3())
+		st.wantCalls("send", "send", "send", "pairwise key", "group key 1", "authorize")
+		st.events <- disconnect(reasonDeauthLeaving, true)
+		st.wantExit("disconnected by the AP", causeAP)
+	})
+}
+
 // After the first handshake, reason 15 says nothing about the passphrase.
 func TestSessionDisconnectedLater(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

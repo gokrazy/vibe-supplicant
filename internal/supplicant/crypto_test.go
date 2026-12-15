@@ -184,7 +184,7 @@ func TestRecordedHandshake(t *testing.T) {
 	r := recording
 	// On mac80211_hwsim, hostapd's RSN element is the same as ours.
 	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, ownRSNE, ownRSNE)
-	h.snonce = recorded(t, r.msg2).Nonce
+	h.snonce, h.haveSNonce = recorded(t, r.msg2).Nonce, true
 	kck := &ptk{kck: unhex(t, r.kck)}
 	check := func(name string, got []byte, wantHex string) {
 		t.Helper()

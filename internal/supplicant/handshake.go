@@ -42,11 +42,19 @@ type handshake struct {
 	apRSNE []byte
 
 	// state
+	// The SNonce stays while a 4-way handshake is in progress (haveSNonce),
+	// so that message 3/4 verifies
+	// whichever of our replies to a message 1/4 the AP got
+	// (see authenticateMessage3).
+	// The next handshake gets a new one:
+	// a fresh PTK even if the AP uses its ANonce again.
 	snonce     [nonceLen]byte
-	ptk        *ptk
-	counter    uint64 // the replay counter of the last message with a valid MIC
-	authentic  bool   // there was one
-	authorized bool   // the first 4-way handshake completed
+	haveSNonce bool
+	ptk        *ptk           // confirmed by the MIC of a message 3/4
+	anonce     [nonceLen]byte // the ANonce that ptk came from
+	counter    uint64         // the replay counter of the last message with a valid MIC
+	authentic  bool           // there was one
+	authorized bool           // the first 4-way handshake completed
 
 	// The keys we handed out for installation most recently.
 	// Installing a key again resets its packet number.
@@ -61,9 +69,7 @@ type handshake struct {
 }
 
 func newHandshake(pmk []byte, aa, spa net.HardwareAddr, rsne, apRSNE []byte) *handshake {
-	h := &handshake{pmk: pmk, aa: aa, spa: spa, rsne: rsne, apRSNE: apRSNE}
-	rand.Read(h.snonce[:])
-	return h
+	return &handshake{pmk: pmk, aa: aa, spa: spa, rsne: rsne, apRSNE: apRSNE}
 }
 
 // response says what to do about a message, in this order:
@@ -121,16 +127,40 @@ func (h *handshake) replyTo(msg *keyFrame, info uint16) *keyFrame {
 	}}
 }
 
+// Message 1/4 has no MIC: anyone can send one.
+// It gets an answer, but changes nothing that we rely on.
+// The keys in use stay
+// until a message 3/4 proves that the AP derived the same new ones.
+// Nor does a forged one harm a handshake in progress:
+// the PTK of a message 1/4 only signs our reply,
+// and message 3/4 says itself which ANonce the AP used
+// (see authenticateMessage3).
 func (h *handshake) message1(msg *keyFrame) (*response, error) {
-	h.ptk = derivePTK(h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
-	reply := h.replyTo(msg, infoPairwise)
+	if !h.haveSNonce {
+		rand.Read(h.snonce[:])
+		h.haveSNonce = true
+	}
+	p := derivePTK(h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
+	info := uint16(infoPairwise)
+	if h.ptk != nil {
+		info |= infoSecure // renewing the pairwise key, like wpa_supplicant
+	}
+	reply := h.replyTo(msg, info)
 	reply.Nonce = h.snonce
 	reply.data = h.rsne
-	return &response{reply: h.ptk.sign(reply)}, nil
+	return &response{reply: p.sign(reply)}, nil
 }
 
 func (h *handshake) message3(msg *keyFrame) (*response, error) {
-	kd, err := h.authenticated(msg)
+	if err := h.authenticateMessage3(msg); err != nil {
+		return nil, fmt.Errorf("message 3/4: %w", err)
+	}
+	// The MIC is valid: from here on, errors end the connection.
+	if msg.Nonce != h.anonce {
+		// Only a retransmission can get here.
+		return nil, fatalf(reasonUnspecified, "message 3/4: ANonce differs from the one of its pairwise key")
+	}
+	kd, err := h.keyData(msg)
 	if err == nil {
 		err = h.checkRSNEs(kd.rsnes)
 	}
@@ -162,7 +192,11 @@ func (h *handshake) newGroupKey(gtk *groupKey) *groupKey {
 }
 
 func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
-	kd, err := h.authenticated(msg)
+	if h.ptk == nil || !h.authenticate(msg, h.ptk) {
+		return nil, errors.New("group message 1/2: invalid MIC")
+	}
+	// The MIC is valid: from here on, errors end the connection.
+	kd, err := h.keyData(msg)
 	if err != nil {
 		return nil, fmt.Errorf("group message 1/2: %w", err)
 	}
@@ -200,14 +234,56 @@ func (h *handshake) checkRSNEs(rsnes [][]byte) error {
 	return nil
 }
 
-// authenticated verifies the MIC of msg and returns its decrypted key data.
-func (h *handshake) authenticated(msg *keyFrame) (*keyData, error) {
-	if h.ptk == nil || !h.ptk.verifies(msg) {
-		return nil, errors.New("invalid MIC")
+// authenticate reports whether msg has a valid MIC for p,
+// and if so, moves the replay counter.
+// Only authentic messages may move it:
+// a forged one with the largest counter
+// would make us ignore the AP for the rest of the connection.
+func (h *handshake) authenticate(msg *keyFrame, p *ptk) bool {
+	if !p.verifies(msg) {
+		return false
 	}
 	h.counter, h.authentic = msg.ReplayCounter, true
+	return true
+}
 
-	// The MIC is valid: from here on, errors end the connection.
+// authenticateMessage3 verifies the MIC of message 3/4.
+//
+// While a 4-way handshake is in progress,
+// with the PTK that the message's own ANonce gives with our SNonce,
+// which that confirms.
+// Not with the PTK of the last message 1/4:
+// anyone can send one with another ANonce after the AP's,
+// and the AP's message 3/4 would then never verify
+// (He and Mitchell, "Analysis of the 802.11i 4-Way Handshake", 2004).
+// The MIC proves what comparing the ANonce with that of message 1/4 would
+// (IEEE 802.11-2020, 12.7.6.4):
+// the AP derived this PTK from a message 2/4 whose MIC it verified with it,
+// our reply to a message 1/4 with this ANonce.
+//
+// Otherwise, or if that fails, with the confirmed PTK:
+// a retransmission after the handshake (our message 4/4 got lost).
+func (h *handshake) authenticateMessage3(msg *keyFrame) error {
+	if h.haveSNonce {
+		p := derivePTK(h.pmk, h.aa, h.spa, msg.Nonce, h.snonce)
+		if h.authenticate(msg, p) {
+			h.ptk, h.anonce = p, msg.Nonce
+			h.haveSNonce = false
+			return nil
+		}
+	}
+	switch {
+	case h.ptk != nil && h.authenticate(msg, h.ptk):
+		return nil
+	case h.ptk == nil && !h.haveSNonce:
+		return errors.New("without message 1/4 before")
+	}
+	return errors.New("invalid MIC")
+}
+
+// keyData decrypts the key data of a message with a valid MIC:
+// we only ever decrypt what comes from someone who knows the PMK.
+func (h *handshake) keyData(msg *keyFrame) (*keyData, error) {
 	plain, err := aesKeyUnwrap(h.ptk.kek, msg.data)
 	if err != nil {
 		return nil, fatalf(reasonUnspecified, "%w", err)
