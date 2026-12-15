@@ -30,6 +30,8 @@
 //   - Where EAPOL frames come over a packet socket (brcmfmac),
 //     forged EAP packets can hold up or break a reauthentication,
 //     after which the AP disconnects us.
+//   - Roaming without IEEE 802.11r, k or v:
+//     we find other APs by scanning, and connect to them anew.
 //   - The last time we saw the clock right, which the state file keeps,
 //     has no upper bound: after a clock that ran ahead,
 //     every certificate is refused as expired until the file is corrected.
@@ -90,6 +92,11 @@ type Config struct {
 	// "nl80211", "packet" (a packet socket on the interface),
 	// or "" for what the driver supports. For testing.
 	EAPOLTransport string
+
+	// RoamThreshold is the AP's signal (dBm) below which we look
+	// for a better AP of the network (see roam.go; 0: -70 dBm).
+	// Setting it is only useful for testing.
+	RoamThreshold int
 
 	// NoPTKRekey treats the driver as one
 	// that cannot replace the pairwise key safely, as most cannot:
@@ -223,10 +230,13 @@ type conn struct {
 	floor time.Time
 
 	// state
-	knownTime time.Time            // the last one in the state file (see rememberTime)
-	pmksa     *pmksa               // of the last EAP authentication, to offer the network's APs
-	avoids    map[string]time.Time // BSSID → until when to prefer other APs
-	ifindex   int                  // 0: none yet
+	knownTime time.Time // the last one in the state file (see rememberTime)
+	pmksa     *pmksa    // of the last EAP authentication, to offer the network's APs
+	// roamTo is the AP to connect to next, without a scan:
+	// the last connection ended to roam to it (see roam.go).
+	roamTo  *bss
+	avoids  map[string]time.Time // BSSID → until when to prefer other APs
+	ifindex int                  // 0: none yet
 	// saeOnly is set once an AP of the network disabled WPA3 transition mode
 	// (Transition Disable KDE in a message 3/4 of a connection with SAE):
 	// the network's operator says that all its APs do SAE.
@@ -283,6 +293,16 @@ func (c *conn) run(ctx context.Context) error {
 			radioOff = false
 		}
 		c.finished(res)
+		if res.roamTo != nil {
+			c.logf("%v", err)
+			c.roamTo, local = res.roamTo, 0
+			if res.lasted {
+				// As after any connection that lasted:
+				// should the new AP fail, the failures before do not count.
+				*b = *newBackoff()
+			}
+			continue
+		}
 		if failedOnOurSide(res, err) {
 			if local++; local >= maxLocalFailures {
 				return fmt.Errorf("%d connection attempts in a row failed on our side, the last one with: %w", local, err)
@@ -359,6 +379,7 @@ type result struct {
 	// and whether we offered one this time.
 	pmksa      *pmksa
 	offeredPMK bool
+	roamTo     *bss // the connection ended to roam to this AP (see roam.go)
 }
 
 // backoff decides how long Run waits before the next attempt:
@@ -403,7 +424,7 @@ func failedOnOurSide(res result, err error) bool {
 func (c *conn) finished(res result) {
 	now := time.Now()
 	maps.DeleteFunc(c.avoids, func(_ string, until time.Time) bool { return now.After(until) })
-	failedWithAP := res.ap != nil && !res.lasted && res.cause != causeLocal
+	failedWithAP := res.ap != nil && !res.lasted && res.cause != causeLocal && res.roamTo == nil
 	if failedWithAP {
 		c.avoids[string(res.ap)] = now.Add(avoidFailedAP)
 	}
@@ -502,22 +523,24 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	forwarding.Go(func() { nl.forwardEvents(events, done) })
 	labor := newLabor(w, nl, c.cfg)
 
-	c.logf("scanning for SSID %q", c.ssid)
-	probe := []byte{}
-	if c.cfg.Hidden {
-		probe = c.ssid
-	}
-	maxAge, err := nl.scan(ctx, probe, events)
-	if err != nil {
-		return res, err
-	}
-	bsses, err := nl.scanResults()
-	if err != nil {
-		return res, err
-	}
-	ap, err := c.chooseAP(bsses, maxAge, c.capabilities(w, labor))
-	if err != nil {
-		return res, err
+	ap := c.roamTarget(c.capabilities(w, labor))
+	if ap == nil {
+		c.logf("scanning for SSID %q", c.ssid)
+		probe := []byte{}
+		if c.cfg.Hidden {
+			probe = c.ssid
+		}
+		maxAge, err := nl.scan(ctx, probe, events)
+		if err != nil {
+			return res, err
+		}
+		bsses, err := nl.scanResults()
+		if err != nil {
+			return res, err
+		}
+		if ap, err = c.chooseAP(bsses, maxAge, c.capabilities(w, labor)); err != nil {
+			return res, err
+		}
 	}
 
 	send := func(frame []byte, inClear bool) error {
@@ -585,6 +608,9 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		// The PMK comes from EAP, after the association.
 		s.eap, s.eapMethod, s.eapIdentity = eap.NewPeer(c.eap, c.logf), c.eap.Method(), c.eap.OuterIdentity()
 	}
+	if labor.roams() {
+		s.roam = c.newRoaming(nl, ap, func() capabilities { return c.capabilities(w, labor) })
+	}
 	if cached != nil {
 		// Unless the AP starts EAP: it then no longer has the PMK.
 		s.hs.pmk, s.cached = cached.pmk, cached
@@ -596,6 +622,9 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	}
 	res.ap, res.sae = ap.bssid, ap.n.akm.sae
 	err = s.run(ctx, events)
+	if rt, ok := errors.AsType[*roamTo](err); ok {
+		res.roamTo = rt.cand.bss
+	}
 	c.rememberTime(time.Now())
 	res.rekeys = s.rekeys.memory(ap.bssid)
 	res.authorized = !s.authorizedAt.IsZero()

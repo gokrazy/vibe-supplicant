@@ -116,6 +116,10 @@ func (l labor) rsnOverriding() bool { return !l.firmwareJoins }
 // That firmware does SA Query itself.
 func (l labor) asksSAQuery() bool { return l.saQueryErr == nil && !l.firmwareJoins }
 
+// roams reports whether we roam (see roam.go).
+// A firmware that joins roams on its own.
+func (l labor) roams() bool { return !l.firmwareJoins }
+
 // cachesPMKs reports whether we offer the AP a cached PMK (see pmksa.go).
 // A firmware that joins builds its own association request,
 // and has its own cache (NL80211_CMD_SET_PMKSA), which we leave alone.

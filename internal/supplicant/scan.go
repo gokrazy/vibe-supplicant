@@ -25,22 +25,11 @@ const scanTimeout = 15 * time.Second
 // Probing for a network's SSID finds it even if it is hidden,
 // but tells everyone in range which network we look for, wherever we are.
 func (nl *nl80211) scan(ctx context.Context, ssid []byte, events <-chan event) (maxAge time.Duration, _ error) {
-	if err := nl.joinGroup("scan"); err != nil {
-		return 0, err
-	}
-	// The scans of all interfaces would otherwise
-	// keep waking us up for the rest of the connection.
-	defer nl.leaveGroup("scan")
 	start := time.Now()
-	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) {
-		ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
-			ae.Bytes(1, ssid) // a list: the type is the position
-			return nil
-		})
-	})
-	if err != nil {
+	if err := nl.triggerScan(ssid); err != nil {
 		return 0, fmt.Errorf("starting scan: %w", err)
 	}
+	defer nl.scanEnded()
 	timeout := time.After(scanTimeout)
 	for {
 		select {
@@ -49,8 +38,7 @@ func (nl *nl80211) scan(ctx context.Context, ssid []byte, events <-chan event) (
 			case ev.err != nil:
 				return 0, fmt.Errorf("waiting for scan results: %w", ev.err)
 			case ev.cmd == unix.NL80211_CMD_NEW_SCAN_RESULTS:
-				// The kernel counts the age in jiffies, which can round up.
-				return time.Since(start) + time.Second, nil
+				return scanAge(start), nil
 			case ev.cmd == unix.NL80211_CMD_SCAN_ABORTED:
 				return 0, errors.New("scan aborted")
 			}
@@ -61,6 +49,33 @@ func (nl *nl80211) scan(ctx context.Context, ssid []byte, events <-chan event) (
 		}
 	}
 }
+
+// triggerScan starts a scan of all channels,
+// and joins the scan group for the events of its progress, until scanEnded.
+func (nl *nl80211) triggerScan(ssid []byte) error {
+	if err := nl.joinGroup("scan"); err != nil {
+		return err
+	}
+	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) {
+		ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
+			ae.Bytes(1, ssid) // a list: the type is the position
+			return nil
+		})
+	})
+	if err != nil {
+		nl.leaveGroup("scan")
+	}
+	return err
+}
+
+// The scans of all interfaces would otherwise
+// keep waking us up for the rest of the connection.
+func (nl *nl80211) scanEnded() { nl.leaveGroup("scan") }
+
+// scanAge returns up to which age a result can be from a scan
+// that started at start and has just ended.
+// The kernel counts the age in jiffies, which can round up.
+func scanAge(start time.Time) time.Duration { return time.Since(start) + time.Second }
 
 // bss is a scan result: an AP ("basic service set").
 type bss struct {

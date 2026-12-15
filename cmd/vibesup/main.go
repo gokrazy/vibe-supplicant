@@ -30,6 +30,7 @@ func main() {
 	eapFile := flag.String("eap", "", "JSON file with the EAP settings of a WPA2/WPA3-Enterprise network (see eap.Config), instead of PASSPHRASE")
 	stateFile := flag.String("state-file", "", "remember here which networks disabled WPA3 transition mode")
 	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
+	roamThreshold := flag.Int("roam-threshold", 0, "look for a better AP when the signal is below this many dBm (default: -70; for testing)")
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
 	flag.Parse()
 
@@ -44,15 +45,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
 	defer stop()
 	err := supplicant.Run(ctx, supplicant.Config{
-		Interface:  *ifname,
-		SSID:       *ssid,
-		Passphrase: os.Getenv("PASSPHRASE"),
-		EAP:        eapConfig,
-		Hidden:     *hidden,
-		RequireSAE: *requireSAE,
-		RequireMFP: *requireMFP,
-		StateFile:  *stateFile,
-		NoPTKRekey: *noPTKRekey,
+		Interface:     *ifname,
+		SSID:          *ssid,
+		Passphrase:    os.Getenv("PASSPHRASE"),
+		EAP:           eapConfig,
+		Hidden:        *hidden,
+		RequireSAE:    *requireSAE,
+		RequireMFP:    *requireMFP,
+		StateFile:     *stateFile,
+		NoPTKRekey:    *noPTKRekey,
+		RoamThreshold: *roamThreshold,
 
 		EAPOLTransport: *eapol,
 	})

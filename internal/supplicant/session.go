@@ -78,6 +78,8 @@ type session struct {
 
 	// state
 	authorizedAt time.Time // zero: not yet
+	// roam looks for a better AP once we are connected (nil: not; see roam.go).
+	roam *roaming
 	// cached is the PMK that we offered the AP (nil: none; see pmksa.go).
 	cached *pmksa
 	eapAt  time.Time // when EAP last succeeded (zero: not in this session)
@@ -133,6 +135,9 @@ func (s *session) run(ctx context.Context, events <-chan event) error {
 	if s.eap != nil {
 		timeout = eapHandshakeTimeout
 		defer s.eap.Close()
+	}
+	if s.roam != nil {
+		defer s.roam.stop()
 	}
 	deadline := time.Now().Add(timeout)
 	join := s.untilAssociated
@@ -618,6 +623,12 @@ func (s *session) untilFirmwareAuthorized(deadline time.Time) error {
 
 // untilDisconnected keeps the connection's keys current.
 func (s *session) untilDisconnected() error {
+	if s.roam != nil {
+		if err := s.roam.start(); err != nil {
+			s.logf("not roaming: %v", err)
+			s.roam = nil
+		}
+	}
 	// The checks that find a connection that died silently,
 	// each at its interval (zero: not done).
 	var checkAt, probeAt time.Time
@@ -630,8 +641,11 @@ func (s *session) untilDisconnected() error {
 	var checkFailed, probeFailed bool // the last one failed (and we logged it)
 	var asked time.Time
 	for {
-		ev, err := s.next(soonest(s.rekeys.deadline, checkAt, probeAt))
+		ev, err := s.next(soonest(s.rekeys.deadline, checkAt, probeAt, s.roam.due()))
 		switch {
+		case err == errDeadline && due(s.roam.due()):
+			s.roam.timer()
+			continue
 		case err == errDeadline && due(probeAt):
 			probeAt = probeAt.Add(apProbeInterval)
 			s.sendAPProbe(&probeFailed)
@@ -663,15 +677,23 @@ func (s *session) untilDisconnected() error {
 // whileConnected reacts to what happens to an authorized connection:
 // the AP renews keys.
 func (s *session) whileConnected(ev event) error {
-	if ev.frame == nil {
-		return nil
+	switch {
+	case ev.frame != nil:
+		// The AP may ask us to authenticate again at any time.
+		if version, typ, packet, err := parseEAPOL(ev.frame); err == nil && typ == eapolEAP {
+			return s.handleEAP(version, packet, ev.enc)
+		}
+		_, err := s.handleKey(&ev)
+		return err
+	case s.roam == nil:
+	case ev.cmd == unix.NL80211_CMD_NOTIFY_CQM:
+		s.roam.cqm(ev.attrs)
+	case ev.cmd == unix.NL80211_CMD_NEW_SCAN_RESULTS, ev.cmd == unix.NL80211_CMD_SCAN_ABORTED:
+		if cand := s.roam.scanEvent(ev.cmd); cand != nil {
+			return leave(reasonDeauthLeaving, &roamTo{cand})
+		}
 	}
-	// The AP may ask us to authenticate again at any time.
-	if version, typ, packet, err := parseEAPOL(ev.frame); err == nil && typ == eapolEAP {
-		return s.handleEAP(version, packet, ev.enc)
-	}
-	_, err := s.handleKey(&ev)
-	return err
+	return nil
 }
 
 // handleKey reacts to an EAPOL-Key frame from the AP.
