@@ -23,10 +23,12 @@ const scanTimeout = 15 * time.Second
 // It returns up to which age a result can be from this scan.
 func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, events <-chan event) (maxAge time.Duration, _ error) {
 	start := time.Now()
-	if err := nl.triggerScan(ssids, freqs); err != nil {
+	busy, err := nl.triggerScan(ssids, freqs)
+	if err != nil {
 		return 0, fmt.Errorf("starting scan: %w", err)
 	}
 	defer nl.scanEnded()
+	wait := newScanWait(start, busy)
 	timeout := time.After(scanTimeout)
 	for {
 		select {
@@ -34,12 +36,17 @@ func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, eve
 			switch {
 			case ev.err != nil:
 				return 0, fmt.Errorf("waiting for scan results: %w", ev.err)
-			case ev.cmd == unix.NL80211_CMD_NEW_SCAN_RESULTS:
-				return scanAge(start), nil
+			case !wait.over(ev.cmd):
 			case ev.cmd == unix.NL80211_CMD_SCAN_ABORTED:
 				return 0, errors.New("scan aborted")
+			default:
+				return scanAge(wait.start), nil
 			}
 		case <-timeout:
+			// While it runs, the next attempt's scan would wait for it again.
+			if err := nl.abortScan(); err != nil {
+				return 0, fmt.Errorf("scan did not complete in time, and aborting it failed: %w", err)
+			}
 			return 0, errors.New("scan did not complete in time")
 		case <-ctx.Done():
 			return 0, ctx.Err()
@@ -79,15 +86,64 @@ func scanBatches(ssids [][]byte, max int) [][][]byte {
 
 // triggerScan starts a scan of the channels freqs (nil: all),
 // and joins the scan group for the events of its progress, until scanEnded.
-func (nl *nl80211) triggerScan(ssids [][]byte, freqs []uint32) error {
+//
+// busy: another program is scanning already,
+// and the kernel runs one scan at a time (EBUSY).
+// Its results will do, and its events are the ones to wait for:
+// if it did not probe for our hidden network, we find none, and try again.
+func (nl *nl80211) triggerScan(ssids [][]byte, freqs []uint32) (busy bool, _ error) {
 	if err := nl.joinGroup("scan"); err != nil {
-		return err
+		return false, err
 	}
 	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) { encodeScan(ae, ssids, freqs) })
-	if err != nil {
+	switch {
+	case errors.Is(err, unix.EBUSY):
+		return true, nil
+	case err != nil:
 		nl.leaveGroup("scan")
+		return false, err
 	}
-	return err
+	return false, nil
+}
+
+// scanWait tells from the kernel's scan events
+// when the scan that we wait for is over.
+type scanWait struct {
+	// start is when the scan started, at the earliest:
+	// its results are no older (see scanAge).
+	start time.Time
+	// announced: the kernel said that the scan started.
+	announced bool
+}
+
+// newScanWait is for the scan that triggerScan started at now,
+// or found running (busy).
+// Another program's scan started before ours would have,
+// but less than scanTimeout before: no scan takes that long.
+func newScanWait(now time.Time, busy bool) scanWait {
+	if busy {
+		return scanWait{start: now.Add(-scanTimeout), announced: true}
+	}
+	return scanWait{start: now}
+}
+
+// over reports whether the event cmd ends the scan,
+// with results (NL80211_CMD_NEW_SCAN_RESULTS) or without (NL80211_CMD_SCAN_ABORTED).
+//
+// The kernel announces our scan before triggerScan returns
+// (NL80211_CMD_TRIGGER_SCAN, see nl80211_trigger_scan).
+// What ended before that is another program's scan,
+// which ended between our joining the scan group and our scan's start:
+// ours is still running, and its results are not in yet.
+func (w *scanWait) over(cmd uint8) bool {
+	switch {
+	case cmd == unix.NL80211_CMD_TRIGGER_SCAN:
+		w.announced = true
+	case !w.announced:
+	case cmd == unix.NL80211_CMD_NEW_SCAN_RESULTS, cmd == unix.NL80211_CMD_SCAN_ABORTED:
+		return true
+	}
+	return false
 }
 
 // In the lists, the attribute type is the position, from 1.
@@ -112,6 +168,8 @@ func encodeScan(ae *netlink.AttributeEncoder, ssids [][]byte, freqs []uint32) {
 // The scans of all interfaces would otherwise
 // keep waking us up for the rest of the connection.
 func (nl *nl80211) scanEnded() { nl.leaveGroup("scan") }
+
+func (nl *nl80211) abortScan() error { return nl.command(unix.NL80211_CMD_ABORT_SCAN, nil) }
 
 // scanAge returns up to which age a result can be from a scan
 // that started at start and has just ended.

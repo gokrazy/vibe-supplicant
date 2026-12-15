@@ -697,7 +697,7 @@ func (s *session) whileConnected(ev event) error {
 	case s.roam == nil:
 	case ev.cmd == unix.NL80211_CMD_NOTIFY_CQM:
 		s.roam.cqm(ev.attrs)
-	case ev.cmd == unix.NL80211_CMD_NEW_SCAN_RESULTS, ev.cmd == unix.NL80211_CMD_SCAN_ABORTED:
+	case ev.cmd == unix.NL80211_CMD_TRIGGER_SCAN, ev.cmd == unix.NL80211_CMD_NEW_SCAN_RESULTS, ev.cmd == unix.NL80211_CMD_SCAN_ABORTED:
 		if cand := s.roam.scanEvent(ev.cmd); cand != nil {
 			return leave(reasonDeauthLeaving, &roamTo{cand})
 		}

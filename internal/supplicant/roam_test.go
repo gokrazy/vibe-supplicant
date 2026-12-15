@@ -18,7 +18,11 @@ import (
 // fakeRoamDriver records what roaming asks of the kernel,
 // among the calls of a fakeDriver.
 type fakeRoamDriver struct {
-	drv     *fakeDriver
+	drv    *fakeDriver
+	events chan<- event
+	busy   bool // another program is scanning
+	// late: the test sends the kernel's announcement of our scan.
+	late    bool
 	results []*bss
 }
 
@@ -26,11 +30,16 @@ func (d *fakeRoamDriver) setCQM(threshold int32, hyst uint32) error {
 	return d.drv.call(fmt.Sprintf("cqm %d %d", threshold, hyst))
 }
 
-func (d *fakeRoamDriver) triggerScan(ssids [][]byte, _ []uint32) error {
-	return d.drv.call(fmt.Sprintf("scan %q", ssids))
+func (d *fakeRoamDriver) triggerScan(ssids [][]byte, _ []uint32) (bool, error) {
+	err := d.drv.call(fmt.Sprintf("scan %q", ssids))
+	if err == nil && !d.busy && !d.late {
+		go func() { d.events <- scanStarted }()
+	}
+	return d.busy, err
 }
 
 func (d *fakeRoamDriver) scanEnded()                   { d.drv.call("scan ended") }
+func (d *fakeRoamDriver) abortScan() error             { return d.drv.call("abort scan") }
 func (d *fakeRoamDriver) scanResults() ([]*bss, error) { return d.results, nil }
 
 func cqmEvent(encode func(ae *netlink.AttributeEncoder)) event {
@@ -59,7 +68,10 @@ func signalHigh(dBm int32) event {
 	return signalEvent(unix.NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH, dBm)
 }
 
-var scanDone = event{cmd: unix.NL80211_CMD_NEW_SCAN_RESULTS}
+var (
+	scanStarted = event{cmd: unix.NL80211_CMD_TRIGGER_SCAN}
+	scanDone    = event{cmd: unix.NL80211_CMD_NEW_SCAN_RESULTS}
+)
 
 func testBSS(addr net.HardwareAddr, dBm int32) *bss {
 	return &bss{bssid: addr, freqMHz: 5180, signal: dBm * 100, ssid: []byte("vibe"), rsnes: [][]byte{apRSNE}}
@@ -79,7 +91,7 @@ func strongest(bsses []*bss, maxAge time.Duration) *candidate {
 // startRoaming runs a session with roaming up to its authorization.
 func startRoaming(t *testing.T) (*sessionTest, *fakeRoamDriver) {
 	st := newSessionTest(t)
-	rd := &fakeRoamDriver{drv: st.drv}
+	rd := &fakeRoamDriver{drv: st.drv, events: st.events}
 	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, probes: [][]byte{{}}, choose: strongest}
 	st.start(t.Context())
 	st.connected()
@@ -172,9 +184,10 @@ func TestRoamScanTimeout(t *testing.T) {
 		st.events <- signalLow(-75)
 		st.wantCalls(`scan [""]`)
 		time.Sleep(scanTimeout)
-		st.wantCalls("scan ended")
+		st.wantCalls("abort scan", "scan ended")
 
 		// What ends later is not the scan we gave up on.
+		st.events <- event{cmd: unix.NL80211_CMD_SCAN_ABORTED}
 		st.events <- scanDone
 		st.wantCalls()
 
@@ -188,10 +201,62 @@ func TestRoamScanTimeout(t *testing.T) {
 	})
 }
 
+// Another program's scan keeps ours from starting:
+// we take its results, which can be older than ours would be.
+func TestRoamScanBusy(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		busy bool
+	}{
+		{"another program's scan", true},
+		// What was found 10 s before our scan started is not from it.
+		{"our scan", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st, rd := startRoaming(t)
+				rd.busy = tt.busy
+				other := testBSS(otherAP, -40)
+				other.seenAgo = 10 * time.Second
+				rd.results = []*bss{testBSS(st.ap.addr, -75), other}
+				st.events <- signalLow(-75)
+				st.wantCalls(`scan [""]`)
+				st.events <- scanDone
+				if !tt.busy {
+					st.wantCalls("scan ended")
+					st.leave()
+					return
+				}
+				st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
+				st.wantCalls("scan ended", "disconnect 3")
+			})
+		})
+	}
+}
+
+// Another program's scan ended just before ours started:
+// its end is not the end of ours.
+func TestRoamScanNotOurs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		rd.late = true
+		rd.results = []*bss{testBSS(st.ap.addr, -75), testBSS(otherAP, -40)}
+		st.events <- signalLow(-75)
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantCalls()
+
+		st.events <- scanStarted
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
+		st.wantCalls("scan ended", "disconnect 3")
+	})
+}
+
 func TestRoamScanFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st, _ := startRoaming(t)
-		st.drv.fail[`scan [""]`] = unix.EBUSY
+		st.drv.fail[`scan [""]`] = unix.ENETDOWN
 		st.events <- signalLow(-75)
 		st.wantCalls(`scan [""]`)
 		time.Sleep(roamScanInterval)
@@ -204,7 +269,7 @@ func TestRoamScanFails(t *testing.T) {
 func TestRoamNoCQM(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := newSessionTest(t)
-		rd := &fakeRoamDriver{drv: st.drv}
+		rd := &fakeRoamDriver{drv: st.drv, events: st.events}
 		st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, threshold: -60, choose: strongest}
 		st.drv.fail["cqm -60 4"] = unix.EOPNOTSUPP
 		st.start(t.Context())

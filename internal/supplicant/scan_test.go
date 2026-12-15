@@ -320,6 +320,39 @@ func TestElements(t *testing.T) {
 	}
 }
 
+func TestScanWait(t *testing.T) {
+	const (
+		started = unix.NL80211_CMD_TRIGGER_SCAN
+		results = unix.NL80211_CMD_NEW_SCAN_RESULTS
+		aborted = unix.NL80211_CMD_SCAN_ABORTED
+	)
+	for _, tt := range []struct {
+		name   string
+		busy   bool
+		events []uint8
+		want   []bool // whether the scan is over after each event
+	}{
+		{name: "our scan", events: []uint8{started, results}, want: []bool{false, true}},
+		{name: "our scan, aborted", events: []uint8{started, aborted}, want: []bool{false, true}},
+		// It ended after we joined the scan group, before our scan started.
+		{name: "another program's earlier scan", events: []uint8{results, started, results}, want: []bool{false, false, true}},
+		// Ours did not start: there is no announcement to wait for.
+		{name: "another program's scan is running", busy: true, events: []uint8{results}, want: []bool{true}},
+		{name: "other events", events: []uint8{started, unix.NL80211_CMD_NOTIFY_CQM, results}, want: []bool{false, false, true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newScanWait(time.Now(), tt.busy)
+			var got []bool
+			for _, cmd := range tt.events {
+				got = append(got, w.over(cmd))
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("over() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func encodeAttrs(t testing.TB, fn func(ae *netlink.AttributeEncoder)) []byte {
 	ae := netlink.NewAttributeEncoder()
 	fn(ae)

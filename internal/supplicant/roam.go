@@ -78,8 +78,11 @@ func roamMinGain(current int) int {
 // roamDriver is what roaming needs from the kernel, besides events.
 type roamDriver interface {
 	setCQM(thresholdDBm int32, hystDB uint32) error
-	triggerScan(ssids [][]byte, freqs []uint32) error // and receive scan events
-	scanEnded()                                       // stop receiving them
+	// triggerScan also makes us receive scan events.
+	// busy: another program's scan is running instead of ours.
+	triggerScan(ssids [][]byte, freqs []uint32) (busy bool, _ error)
+	scanEnded() // stop receiving them
+	abortScan() error
 	scanResults() ([]*bss, error)
 }
 
@@ -98,7 +101,7 @@ type roaming struct {
 	// state
 	weak       bool          // the AP's signal is below the threshold
 	signal     int           // dBm: the AP's signal, as last reported (0: unknown)
-	scanStart  time.Time     // of our scan (zero: none running)
+	scanning   *scanWait     // the scan that we wait for (nil: none)
 	next       time.Time     // the next scan, or the end of the running one (zero: none)
 	nextIsScan bool          // next starts a scan, rather than giving up on one
 	interval   time.Duration // between scans while weak (0: roamScanInterval)
@@ -121,9 +124,9 @@ func (r *roaming) start() error {
 
 func (r *roaming) stop() {
 	r.next = time.Time{}
-	if !r.scanStart.IsZero() {
+	if r.scanning != nil {
 		r.drv.scanEnded()
-		r.scanStart = time.Time{}
+		r.scanning = nil
 	}
 }
 
@@ -145,9 +148,14 @@ func (r *roaming) timer() {
 		r.scan()
 		return
 	}
-	r.logf("roaming: the scan did not complete in time")
+	// While it runs, the next scan would wait for it again.
+	if err := r.drv.abortScan(); err != nil {
+		r.logf("roaming: the scan did not complete in time, and aborting it failed: %v", err)
+	} else {
+		r.logf("roaming: the scan did not complete in time")
+	}
 	r.drv.scanEnded()
-	r.scanStart = time.Time{}
+	r.scanning = nil
 	r.afterScan()
 }
 
@@ -172,7 +180,7 @@ func (r *roaming) cqm(a attrs) {
 			r.logf("roaming: the AP's signal fell below %d dBm%s: looking for a better AP", r.threshold, level)
 		}
 		r.weak = true
-		if r.scanStart.IsZero() && (r.next.IsZero() || !r.nextIsScan) {
+		if r.scanning == nil && (r.next.IsZero() || !r.nextIsScan) {
 			r.scan()
 		}
 	case crossed && event == unix.NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH:
@@ -192,7 +200,7 @@ func (r *roaming) cqm(a attrs) {
 		// is from before the beacons stopped,
 		// and an AP that is gone will not be in the scan results.
 		r.signal = beaconLossSignal
-		if r.scanStart.IsZero() {
+		if r.scanning == nil {
 			r.scan()
 		}
 	}
@@ -200,12 +208,13 @@ func (r *roaming) cqm(a attrs) {
 
 func (r *roaming) scan() {
 	start := time.Now()
-	if err := r.drv.triggerScan(r.probes, nil); err != nil {
+	busy, err := r.drv.triggerScan(r.probes, nil)
+	if err != nil {
 		r.logf("roaming: starting a scan: %v", err)
 		r.afterScan()
 		return
 	}
-	r.scanStart = start
+	r.scanning = new(newScanWait(start, busy))
 	r.setTimer(scanTimeout, false)
 }
 
@@ -219,12 +228,12 @@ func (r *roaming) afterScan() {
 // scanEvent reacts to the end of a scan,
 // and returns the AP to roam to if ours found one.
 func (r *roaming) scanEvent(cmd uint8) *candidate {
-	if r.scanStart.IsZero() || cmd != unix.NL80211_CMD_NEW_SCAN_RESULTS && cmd != unix.NL80211_CMD_SCAN_ABORTED {
+	if r.scanning == nil || !r.scanning.over(cmd) {
 		return nil
 	}
-	maxAge := scanAge(r.scanStart)
+	maxAge := scanAge(r.scanning.start)
 	r.drv.scanEnded()
-	r.scanStart = time.Time{}
+	r.scanning = nil
 	r.next = time.Time{}
 	if cmd == unix.NL80211_CMD_SCAN_ABORTED {
 		r.logf("roaming: scan aborted")
