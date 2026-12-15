@@ -1,0 +1,292 @@
+package supplicant
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// driver is what a session needs from nl80211.
+type driver interface {
+	installPairwiseKey(ap net.HardwareAddr, tk []byte) error
+	installGroupKey(g *groupKey) error
+	authorize(ap net.HardwareAddr) error
+	disconnect(reason uint16) error
+}
+
+// session is one connection, from the request to connect until it ends.
+//
+// run is written in the order in which a connection happens:
+// associate, get the connection authorized (the 4-way handshake),
+// then stay connected until something ends it.
+// Where the connection is, is where run is.
+// All waiting goes through next: the next event, or a deadline.
+type session struct {
+	// config
+	drv  driver
+	pmk  []byte
+	own  net.HardwareAddr
+	send func(ap net.HardwareAddr, frame []byte) error
+	logf func(string, ...any)
+
+	// state
+	ap           net.HardwareAddr // once associated
+	hs           *handshake
+	authorizedAt time.Time // zero: not yet
+	ctx          context.Context
+	events       <-chan event
+}
+
+const (
+	// For the association and the first 4-way handshake,
+	// the AP's retransmissions included. Arbitrary.
+	handshakeTimeout = 15 * time.Second
+	// For the kernel to confirm our disconnect. Arbitrary.
+	disconnectWait = time.Second
+)
+
+// run follows the connection until it ends, or until ctx is canceled.
+func (s *session) run(ctx context.Context, events <-chan event) error {
+	s.ctx, s.events = ctx, events
+	deadline := time.Now().Add(handshakeTimeout)
+	early, err := s.untilAssociated(deadline)
+	if err == nil {
+		err = s.untilAuthorized(deadline, early)
+	}
+	if err == nil {
+		err = s.untilDisconnected()
+	}
+	return s.end(err)
+}
+
+// ending is how a session ends when we end it:
+// run disconnects with the reason code (see end).
+// Any other error means that the connection is gone already.
+type ending struct {
+	reason uint16
+	err    error
+}
+
+func (e *ending) Error() string { return e.err.Error() }
+func (e *ending) Unwrap() error { return e.err }
+
+func leave(reason uint16, err error) error { return &ending{reason: reason, err: err} }
+
+var errDeadline = errors.New("deadline passed")
+
+// next returns the next event,
+// or errDeadline once deadline (zero: none) has passed.
+// What can end a connection at any time, it returns as the error that ends it.
+func (s *session) next(deadline time.Time) (event, error) {
+	for {
+		ev, err := s.receive(deadline)
+		switch {
+		case err != nil:
+			return event{}, err
+		case ev.err != nil:
+			return event{}, ev.err
+		case ev.frame != nil && s.ap != nil && !bytes.Equal(ev.from, s.ap):
+			// Not from our AP.
+		case ev.cmd == unix.NL80211_CMD_DISCONNECT:
+			return event{}, s.disconnected(ev)
+		default:
+			return ev, nil
+		}
+	}
+}
+
+func (s *session) receive(deadline time.Time) (event, error) {
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case <-s.ctx.Done():
+		return event{}, leave(reasonDeauthLeaving, s.ctx.Err())
+	case <-timeout:
+		return event{}, errDeadline
+	case ev := <-s.events:
+		return ev, nil
+	}
+}
+
+// disconnected says why the kernel disconnected us.
+func (s *session) disconnected(ev event) error {
+	reason, _ := ev.attrs.uint16(unix.NL80211_ATTR_REASON_CODE)
+	if reason == reason4WayHandshakeTimeout && s.authorizedAt.IsZero() {
+		// The AP could not verify the MIC of our message 2/4.
+		return errors.New("the AP gave up on the 4-way handshake: wrong passphrase?")
+	}
+	by := "the kernel or the driver"
+	if _, ok := ev.attrs[unix.NL80211_ATTR_DISCONNECTED_BY_AP]; ok {
+		by = "the AP"
+	}
+	return fmt.Errorf("disconnected by %s, reason: %v", by, reasonCode(reason))
+}
+
+// end ends the connection if we are the ones who end it (an *ending),
+// and returns why it ended.
+// It waits briefly for the kernel to confirm,
+// so that whatever comes next does not start
+// while the old connection is being taken down.
+func (s *session) end(err error) error {
+	e, ok := errors.AsType[*ending](err)
+	if !ok {
+		return err
+	}
+	if s.drv.disconnect(e.reason) != nil {
+		return e.err
+	}
+	timeout := time.After(disconnectWait)
+	for {
+		select {
+		case ev := <-s.events:
+			if ev.err != nil || ev.cmd == unix.NL80211_CMD_DISCONNECT {
+				return e.err
+			}
+		case <-timeout:
+			return e.err
+		}
+	}
+}
+
+// untilAssociated waits until the kernel reports the association.
+// It returns the latest EAPOL frame that arrived before (nil: none).
+//
+// Message 1/4 can overtake the kernel's report,
+// which comes from a workqueue,
+// and the kernel refuses keys until it has made the report.
+// Like wpa_supplicant and iwd, we keep the frame for later.
+func (s *session) untilAssociated(deadline time.Time) (early *event, err error) {
+	for {
+		ev, err := s.next(deadline)
+		switch {
+		case err == errDeadline:
+			return nil, leave(reasonUnspecified, errors.New("the association did not complete in time"))
+		case err != nil:
+			return nil, err
+		case ev.frame != nil:
+			early = &ev
+		case ev.cmd == unix.NL80211_CMD_CONNECT:
+			if err := s.associated(ev); err != nil {
+				return nil, err
+			}
+			if early != nil && !bytes.Equal(early.from, s.ap) {
+				early = nil
+			}
+			return early, nil
+		}
+	}
+}
+
+// associated checks the kernel's report of the association.
+func (s *session) associated(ev event) error {
+	if _, ok := ev.attrs[unix.NL80211_ATTR_TIMED_OUT]; ok {
+		return errors.New("the association timed out")
+	}
+	if status, _ := ev.attrs.uint16(unix.NL80211_ATTR_STATUS_CODE); status != statusSuccess {
+		return fmt.Errorf("could not associate (no AP in range?), status: %v", statusCode(status))
+	}
+	ap := net.HardwareAddr(ev.attrs[unix.NL80211_ATTR_MAC])
+	if len(ap) != 6 {
+		return leave(reasonUnspecified, errors.New("the kernel did not say which AP it associated with"))
+	}
+	s.ap = ap
+	s.hs = newHandshake(s.pmk, ap, s.own, rsne)
+	return nil
+}
+
+// untilAuthorized runs the first 4-way handshake.
+func (s *session) untilAuthorized(deadline time.Time, early *event) error {
+	s.logf("associated with %v, waiting for the 4-way handshake", s.ap)
+	for {
+		ev := early
+		if ev == nil {
+			got, err := s.next(deadline)
+			switch {
+			case err == errDeadline:
+				return leave(reason4WayHandshakeTimeout, errors.New("the 4-way handshake did not complete in time"))
+			case err != nil:
+				return err
+			}
+			ev = &got
+		}
+		early = nil
+		if ev.frame == nil {
+			continue
+		}
+		done, err := s.handleKey(ev.frame)
+		if err != nil {
+			return err
+		}
+		if done {
+			s.logf("4-way handshake completed, connection authorized")
+			s.authorizedAt = time.Now()
+			return nil
+		}
+	}
+}
+
+// untilDisconnected keeps the connection's keys current.
+func (s *session) untilDisconnected() error {
+	for {
+		ev, err := s.next(time.Time{})
+		if err != nil {
+			return err
+		}
+		if ev.frame == nil {
+			continue
+		}
+		if _, err := s.handleKey(ev.frame); err != nil {
+			return err
+		}
+	}
+}
+
+// handleKey reacts to an EAPOL-Key frame from the AP.
+// It reports whether the first 4-way handshake completed with it.
+func (s *session) handleKey(frame []byte) (authorized bool, err error) {
+	resp, err := s.hs.handle(frame)
+	if _, fatal := errors.AsType[*fatalError](err); fatal {
+		return false, leave(reasonUnspecified, err)
+	}
+	if err != nil {
+		s.logf("ignoring EAPOL frame: %v", err)
+		return false, nil
+	}
+	return resp.authorize, s.apply(resp)
+}
+
+// apply carries out a handshake response.
+// The reply goes out before the pairwise key is installed:
+// the AP starts to decrypt only once it has seen message 4/4.
+func (s *session) apply(resp *response) error {
+	if err := s.send(s.ap, resp.reply); err != nil {
+		return fmt.Errorf("sending EAPOL frame: %w", err)
+	}
+	if resp.pairwiseKey != nil {
+		if err := s.drv.installPairwiseKey(s.ap, resp.pairwiseKey); err != nil {
+			return leave(reasonUnspecified, fmt.Errorf("installing the pairwise key: %w", err))
+		}
+		s.logf("installed the pairwise key")
+	}
+	if g := resp.groupKey; g != nil {
+		if err := s.drv.installGroupKey(g); err != nil {
+			return leave(reasonUnspecified, fmt.Errorf("installing the group key: %w", err))
+		}
+		s.logf("installed group key %d", g.index)
+	}
+	if resp.authorize {
+		if err := s.drv.authorize(s.ap); err != nil {
+			return leave(reasonUnspecified, fmt.Errorf("authorizing the connection: %w", err))
+		}
+	}
+	return nil
+}
