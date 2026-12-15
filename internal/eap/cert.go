@@ -39,9 +39,10 @@ func (v *verifier) verify(cs tls.ConnectionState) error {
 	}
 	err := verifyServer(cs.PeerCertificates, v.roots, v.serverNames, v.exactNames, at)
 	if inv, ok := errors.AsType[x509.CertificateInvalidError](err); ok && inv.Reason == x509.Expired && !at.Equal(now) {
-		// crypto/x509 names the time, but not that it is not the clock's.
-		return fmt.Errorf("%w (checked as of that time, not the clock's %s: the clock cannot be before %s, when this program was built)",
-			err, now.Format(time.RFC3339), v.floor.UTC().Format(time.RFC3339))
+		// crypto/x509 names the time, but not that it is not the clock's:
+		// a floor that is wrong (a clock that once ran ahead) refuses every certificate.
+		return fmt.Errorf("%w (checked as of that time, not the clock's %s: the clock cannot be before %s, %s)",
+			err, now.Format(time.RFC3339), v.floor.UTC().Format(time.RFC3339), floorOrigin(v.floor))
 	}
 	if err != nil {
 		return err
@@ -227,6 +228,15 @@ var BuildFloor = sync.OnceValue(func() time.Time {
 	}
 	return floor
 })
+
+// floorOrigin says for messages where a floor comes from:
+// a later one than the build's is the caller's (see Settings.SetFloor).
+func floorOrigin(floor time.Time) string {
+	if floor.After(BuildFloor()) {
+		return "the last time this device knew, which it keeps across restarts"
+	}
+	return "when this program was built"
+}
 
 const newCertWindow = 30 * 24 * time.Hour
 

@@ -45,6 +45,9 @@ type session struct {
 	logf func(string, ...any)
 	// authorized is called once the connection is authorized (nil: nothing).
 	authorized func()
+	// clockRight is called when the session finds the clock right
+	// (see recheckCert; nil: nothing).
+	clockRight func()
 	// disableTransition is called, with every 4-way handshake,
 	// when the AP disabled WPA3 transition mode (see conn.saeOnly).
 	disableTransition func()
@@ -477,6 +480,9 @@ func (s *session) recheckCert() error {
 		return nil
 	}
 	s.recheckAt = time.Time{}
+	if s.clockRight != nil {
+		s.clockRight()
+	}
 	if err != nil {
 		return fmt.Errorf("the clock is right now, and the RADIUS server's certificate, accepted while it was not, is not valid: %w", err)
 	}

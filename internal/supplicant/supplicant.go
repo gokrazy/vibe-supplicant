@@ -25,6 +25,9 @@
 //   - EAP-TLS takes no encrypted client key.
 //   - Nothing asks whether the server's certificate was revoked
 //     (OCSP, CRL).
+//   - The last time we saw the clock right, which the state file keeps,
+//     has no upper bound: after a clock that ran ahead,
+//     every certificate is refused as expired until the file is corrected.
 package supplicant
 
 import (
@@ -154,6 +157,13 @@ func newConn(cfg Config) (*conn, error) {
 	if err != nil {
 		c.logf("reading %s: %v", cfg.StateFile, err)
 	}
+	c.floor, c.knownTime = eap.BuildFloor(), st.KnownTime
+	if c.knownTime.After(c.floor) {
+		c.floor = c.knownTime
+	}
+	if c.eap != nil {
+		c.eap.SetFloor(c.floor)
+	}
 	if slices.Contains(st.SAEOnly, hex.EncodeToString(c.ssid)) {
 		c.saeOnly, c.saeOnlySaved = true, true
 		c.logf("the network disabled WPA3 transition mode earlier: using only SAE (to allow WPA2 again, delete %s)", cfg.StateFile)
@@ -204,10 +214,13 @@ type conn struct {
 	password []byte        // for SAE (nil: we only have the PSK)
 	eap      *eap.Settings // for WPA2/WPA3-Enterprise (nil: a network with a passphrase)
 	logf     func(string, ...any)
+	// floor is a time before which the clock cannot be right.
+	floor time.Time
 
 	// state
-	avoids  map[string]time.Time // BSSID → until when to prefer other APs
-	ifindex int                  // 0: none yet
+	knownTime time.Time            // the last one in the state file (see rememberTime)
+	avoids    map[string]time.Time // BSSID → until when to prefer other APs
+	ifindex   int                  // 0: none yet
 	// saeOnly is set once an AP of the network disabled WPA3 transition mode
 	// (Transition Disable KDE in a message 3/4 of a connection with SAE):
 	// the network's operator says that all its APs do SAE.
@@ -519,11 +532,15 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
 	s := &session{
-		drv:        nl,
-		ap:         ap.bssid,
-		send:       send,
-		logf:       c.logf,
-		authorized: func() { c.setOperstate(linkModeDormant, operUp) },
+		drv:  nl,
+		ap:   ap.bssid,
+		send: send,
+		logf: c.logf,
+		authorized: func() {
+			c.setOperstate(linkModeDormant, operUp)
+			c.rememberTime(time.Now())
+		},
+		clockRight: func() { c.rememberTime(time.Now()) },
 
 		disableTransition: c.disableTransition,
 		saQuery:           ap.n.mfp && labor.asksSAQuery(),
@@ -555,6 +572,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	}
 	res.ap, res.sae = ap.bssid, ap.n.akm.sae
 	err = s.run(ctx, events)
+	c.rememberTime(time.Now())
 	res.rekeys = s.rekeys.memory(ap.bssid)
 	res.authorized = !s.authorizedAt.IsZero()
 	res.lasted = res.authorized && time.Since(s.authorizedAt) >= minSessionTime

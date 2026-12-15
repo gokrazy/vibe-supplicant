@@ -129,7 +129,7 @@ type Settings struct {
 	serverNames             []string
 	serverNamesExact        []string
 	certs                   []tls.Certificate
-	floor                   time.Time // see BuildFloor
+	floor                   time.Time // see SetFloor
 	random                  func([]byte)
 }
 
@@ -179,3 +179,7 @@ func (s *Settings) Method() string { return s.name }
 
 // OuterIdentity is the identity sent in the clear.
 func (s *Settings) OuterIdentity() string { return s.outerIdentity }
+
+// SetFloor sets the time before which the clock cannot be right
+// (default: BuildFloor), e.g. to the last time the caller saw it right.
+func (s *Settings) SetFloor(t time.Time) { s.floor = t }

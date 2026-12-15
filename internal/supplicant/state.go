@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 )
 
 // state is the content of Config.StateFile:
@@ -15,6 +16,10 @@ type state struct {
 	// SAEOnly lists the networks that disabled WPA3 transition mode,
 	// by SSID in hexadecimal digits (SSIDs need not be text).
 	SAEOnly []string `json:"sae_only"`
+
+	// KnownTime is the last time we saw the clock right
+	// (see conn.rememberTime), with an EAP network.
+	KnownTime time.Time `json:"known_time,omitzero"`
 }
 
 // readState reads the state file. No name or no file is an empty state.
@@ -66,6 +71,38 @@ func writeState(name string, st state) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+// rememberTimeEvery is how often at most rememberTime writes the state file:
+// SD cards wear out.
+const rememberTimeEvery = time.Hour
+
+// rememberTime records in the state file that the clock is right at now,
+// with an EAP network.
+// A device without a clock of its own starts in 1970.
+// internal/eap then checks the RADIUS server's certificate
+// as of the latest time it knows the clock has been past:
+// that of the build, or this one, which is closer to the real time.
+// A certificate that expired between the two no longer passes.
+//
+// A state file that does not parse is left alone:
+// it may hold what we must not forget (state.SAEOnly).
+func (c *conn) rememberTime(now time.Time) {
+	name := c.cfg.StateFile
+	if name == "" || c.eap == nil || now.Before(c.floor) || now.Sub(c.knownTime) < rememberTimeEvery {
+		return
+	}
+	// Before the write: it throttles, also while writing fails.
+	c.knownTime = now
+	st, err := readState(name)
+	if err != nil {
+		c.logf("reading %s: %v (not remembering the time)", name, err)
+		return
+	}
+	st.KnownTime = now.UTC().Truncate(time.Second)
+	if err := writeState(name, st); err != nil {
+		c.logf("remembering the time in %s: %v", name, err)
+	}
 }
 
 func (c *conn) rememberSAEOnly(name string) error {

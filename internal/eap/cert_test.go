@@ -493,6 +493,12 @@ func TestWrongClockExpired(t *testing.T) {
 			t.Errorf("Check again = %v, %v; want the first result", done, err)
 		}
 
+		// With a later floor (the time the device last knew),
+		// it is refused: it expired before.
+		if _, err := verify(t, near, clockFloor.Add(3*day)); !refused(err, clockFloor.Add(3*day), "the last time this device knew") {
+			t.Errorf("certificate that expired before the floor: %v; want an error that names the floor, from the time the device last knew", err)
+		}
+
 		// Only a refusal for the time, as of the floor, names the floor:
 		// not one with the clock right (the floor before it)…
 		if _, err := verify(t, near, time.Now().Add(-day)); err == nil || !strings.Contains(err.Error(), "not yet valid") || strings.Contains(err.Error(), "the clock") {

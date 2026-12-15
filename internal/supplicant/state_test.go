@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gokrazy/vibe-supplicant/internal/eap"
 )
 
 func TestStateFile(t *testing.T) {
@@ -109,6 +112,72 @@ func TestWriteState(t *testing.T) {
 // A file we cannot read just now is left alone:
 // replacing it would lose what it holds about other networks.
 // The AP says so again with the next 4-way handshake.
+func TestRememberTime(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "state.json")
+	// Later than the time of any build of this test.
+	floor := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := &conn{cfg: Config{StateFile: name}, ssid: []byte("test"), eap: &eap.Settings{}, floor: floor, logf: t.Logf}
+	known := func() string {
+		t.Helper()
+		st, err := readState(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.KnownTime.IsZero() {
+			return ""
+		}
+		return st.KnownTime.Format(time.DateTime)
+	}
+
+	// 1970: the clock has not been set.
+	c.rememberTime(time.Unix(100, 0))
+	if got := known(); got != "" {
+		t.Errorf("remembered %s from a clock that is wrong", got)
+	}
+	c.rememberTime(floor.Add(24 * time.Hour))
+	if got, want := known(), "2100-01-02 00:00:00"; got != want {
+		t.Errorf("known time %q, want %q", got, want)
+	}
+	// Not with every connection: the file is on an SD card.
+	c.rememberTime(floor.Add(24*time.Hour + 59*time.Minute))
+	if got, want := known(), "2100-01-02 00:00:00"; got != want {
+		t.Errorf("known time %q within the hour, want %q", got, want)
+	}
+	c.rememberTime(floor.Add(25 * time.Hour))
+	if got, want := known(), "2100-01-02 01:00:00"; got != want {
+		t.Errorf("known time %q, want %q", got, want)
+	}
+
+	// What else the file holds stays, and the next start begins at the known time.
+	c.disableTransition()
+	c.rememberTime(floor.Add(48 * time.Hour))
+	c2, err := newConn(Config{SSID: "test", Passphrase: "password", StateFile: name, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := floor.Add(48 * time.Hour); !c2.saeOnly || !c2.floor.Equal(want) {
+		t.Errorf("after a restart: SAE only %v, floor %v, want true and %v", c2.saeOnly, c2.floor, want)
+	}
+
+	// Only EAP checks certificates.
+	other := filepath.Join(t.TempDir(), "state.json")
+	c = &conn{cfg: Config{StateFile: other}, floor: floor, logf: t.Logf}
+	c.rememberTime(floor.Add(24 * time.Hour))
+	if _, err := os.Stat(other); err == nil {
+		t.Error("a network with a passphrase wrote the state file to remember the time")
+	}
+
+	// A file that does not parse may hold what we must not forget.
+	if err := os.WriteFile(other, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c = &conn{cfg: Config{StateFile: other}, eap: &eap.Settings{}, floor: floor, logf: t.Logf}
+	c.rememberTime(floor.Add(24 * time.Hour))
+	if b, err := os.ReadFile(other); err != nil || string(b) != "{" {
+		t.Errorf("state file %q (%v), want it untouched", b, err)
+	}
+}
+
 func TestStateFileUnreadable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads it anyway")
