@@ -37,6 +37,7 @@ const (
 	elemExtension     = 255
 	extPasswordID     = 33
 	extTokenContainer = 93
+	extAKMSuite       = 114
 )
 
 // status is the status code of an authentication frame (table 9-50).
@@ -92,6 +93,10 @@ type Config struct {
 	// which replaces hunting and pecking.
 	H2E bool
 
+	// AKM is named in our commit and must be named in the AP's:
+	// 00-0F-AC:24 with SAE-EXT-KEY, 0 (no element) with SAE.
+	AKM uint32
+
 	// External: SAE for the firmware of a FullMAC driver,
 	// where no mac80211 sorts out frames that do not fit the exchange.
 	External bool
@@ -113,6 +118,7 @@ type Exchange struct {
 	// config
 	ap       net.HardwareAddr
 	h2e      bool
+	akm      uint32
 	external bool
 
 	// state
@@ -132,7 +138,7 @@ func New(c Config) (*Exchange, error) {
 }
 
 func newExchange(c Config, pwe *nistec.P256Point) *Exchange {
-	return &Exchange{ap: c.AP, h2e: c.H2E, external: c.External, side: newSide(pwe)}
+	return &Exchange{ap: c.AP, h2e: c.H2E, akm: c.AKM, external: c.External, side: newSide(pwe)}
 }
 
 // PMK returns the pairwise master key, once Handle reported done.
@@ -145,6 +151,8 @@ func (x *Exchange) commitStatus() status {
 	}
 	return statusSuccess
 }
+
+func (x *Exchange) akmSelector() []byte { return binary.BigEndian.AppendUint32(nil, x.akm) }
 
 // Commit returns our commit message (12.4.7.4),
 // from the transaction sequence number on.
@@ -159,6 +167,11 @@ func (x *Exchange) Commit() []byte {
 	if x.token != nil && x.h2e {
 		b = append(b, elemExtension, byte(1+len(x.token)), extTokenContainer)
 		b = append(b, x.token...)
+	}
+	if x.akm != 0 {
+		// An AKM Suite Selector element (IEEE 802.11-2024, 9.4.2.315).
+		b = append(b, elemExtension, 1+4, extAKMSuite)
+		b = append(b, x.akmSelector()...)
 	}
 	return b
 }
@@ -270,17 +283,27 @@ func nextElement(b []byte) (id byte, body, rest []byte, err error) {
 }
 
 // checkCommitElements refuses a password identifier (12.4.7.4),
-// with which the AP derives another PWE than we do.
+// with which the AP derives another PWE than we do,
+// and with SAE-EXT-KEY, an AKM other than ours.
 func (x *Exchange) checkCommitElements(b []byte) error {
+	var akm []byte
 	for len(b) > 0 {
 		id, body, rest, err := nextElement(b)
 		if err != nil {
 			return fmt.Errorf("SAE: commit from the AP: %w", err)
 		}
-		if id == elemExtension && len(body) > 0 && body[0] == extPasswordID {
-			return errors.New("SAE: the AP uses a password identifier, which we do not support")
+		if id == elemExtension && len(body) > 0 {
+			switch body[0] {
+			case extPasswordID:
+				return errors.New("SAE: the AP uses a password identifier, which we do not support")
+			case extAKMSuite:
+				akm = body[1:]
+			}
 		}
 		b = rest
+	}
+	if x.akm != 0 && !bytes.Equal(akm, x.akmSelector()) {
+		return fmt.Errorf("SAE: commit from the AP names AKM %x, want %x", akm, x.akmSelector())
 	}
 	return nil
 }

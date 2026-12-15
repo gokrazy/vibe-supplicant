@@ -25,6 +25,7 @@ type fakeAP struct {
 	t    testing.TB
 	side *side
 	h2e  bool
+	akm  []byte // its commit's AKM Suite Selector element, if any
 }
 
 func (ap *fakeAP) frame(tx uint16, st status, body []byte) []byte {
@@ -54,7 +55,7 @@ func (ap *fakeAP) receiveCommit(b []byte) []byte {
 	if err := ap.side.process(peer); err != nil {
 		ap.t.Fatal(err)
 	}
-	return ap.frame(txCommit, ap.commitStatus(), append([]byte{group, 0}, ap.side.own.bytes()...))
+	return ap.frame(txCommit, ap.commitStatus(), slices.Concat([]byte{group, 0}, ap.side.own.bytes(), ap.akm))
 }
 
 func (ap *fakeAP) confirm() []byte {
@@ -526,5 +527,49 @@ func TestExternalForged(t *testing.T) {
 		if err := end(ap, sta); err == nil || errors.Is(err, ErrPassword) || !strings.Contains(err.Error(), "a second, different commit") {
 			t.Errorf("after a forged commit and the AP's: %v; want an error about a second commit that is not ErrPassword", err)
 		}
+	}
+}
+
+// TestExtKey checks the AKM Suite Selector elements of SAE-EXT-KEY:
+// ours, at the end of our commit, and the AP's, which must match.
+func TestExtKey(t *testing.T) {
+	const extKey = 0x000fac18 // 00-0F-AC:24
+	selector := []byte{elemExtension, 5, extAKMSuite, 0x00, 0x0f, 0xac, 24}
+	for _, tt := range []struct {
+		name    string
+		apAKM   []byte
+		wantErr string
+	}{
+		{"Match", selector, ""},
+		{"Missing", nil, "names AKM , want 000fac18"},
+		{"SAE", []byte{elemExtension, 5, extAKMSuite, 0x00, 0x0f, 0xac, 8}, "names AKM 000fac08"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newPair(t, testPassword, true)
+			sta.akm = extKey
+			ap.akm = tt.apAKM
+			commit := sta.Commit()
+			if !bytes.HasSuffix(commit, selector) {
+				t.Fatalf("our commit %x does not end with %x", commit, selector)
+			}
+			_, _, err := sta.Handle(ap.receiveCommit(commit))
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatal(err)
+			case tt.wantErr != "" && (!errors.As(err, new(*Ignored)) || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Fatalf("Handle(AP commit) = %v, want an ignored frame containing %q", err, tt.wantErr)
+			}
+		})
+	}
+
+	// With SAE, our commit has no AKM Suite Selector, and the AP's may.
+	ap, sta := newPair(t, testPassword, true)
+	ap.akm = selector
+	commit := sta.Commit()
+	if bytes.Contains(commit, selector[:3]) {
+		t.Errorf("SAE commit %x has an AKM Suite Selector", commit)
+	}
+	if _, _, err := sta.Handle(ap.receiveCommit(commit)); err != nil {
+		t.Error(err)
 	}
 }
