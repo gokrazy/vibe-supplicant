@@ -1,0 +1,259 @@
+package sae
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+
+	"filippo.io/nistec"
+)
+
+// SAE travels in authentication frames (9.3.3.12, 12.4.7):
+// commits in transaction 1, then confirms in transaction 2.
+const (
+	frameControlAuth = 0x00b0 // management frame, subtype authentication
+	mgmtHeaderLen    = 2 + 2 + 3*6 + 2
+	authAlg          = 3     // SAE
+	authHeaderLen    = 3 * 2 // algorithm, transaction, status
+
+	txCommit       = 1
+	txConfirm      = 2
+	groupLen       = 2
+	sendConfirm    = 1 // we send one confirm
+	sendConfirmLen = 2
+)
+
+// Elements with an extension ID (9.4.2.1) in commits.
+const (
+	elemExtension     = 255
+	extTokenContainer = 93
+)
+
+// status is the status code of an authentication frame (table 9-50).
+type status uint16
+
+const (
+	statusSuccess           status = 0
+	statusChallengeFailure  status = 15 // the AP rejects our confirm: the password differs
+	statusTokenRequired     status = 76 // the AP wants its token in our commit
+	statusGroupNotSupported status = 77
+	statusHashToElement     status = 126 // success, with a PWE from hash to element
+)
+
+var statusNames = map[status]string{
+	1:                       "unspecified failure",
+	13:                      "authentication algorithm not supported",
+	statusChallengeFailure:  "challenge failure",
+	17:                      "the AP has too many stations",
+	30:                      "refused temporarily, try again later",
+	statusTokenRequired:     "anti-clogging token required",
+	statusGroupNotSupported: "finite cyclic group not supported",
+	123:                     "unknown password identifier",
+	statusHashToElement:     "SAE hash to element",
+}
+
+func (s status) String() string {
+	if name, ok := statusNames[s]; ok {
+		return fmt.Sprintf("%d (%s)", uint16(s), name)
+	}
+	return fmt.Sprintf("%d", uint16(s))
+}
+
+// ErrPassword is wrapped by errors that a wrong password explains best.
+var ErrPassword = errors.New("wrong passphrase?")
+
+type Config struct {
+	SSID     []byte // for H2E
+	Password []byte
+	Own, AP  net.HardwareAddr
+
+	// H2E: both sides announced hash to element,
+	// which replaces hunting and pecking.
+	H2E bool
+}
+
+func (c *Config) pwe() (*nistec.P256Point, error) {
+	if !c.H2E {
+		return huntAndPeck(c.Password, c.Own, c.AP)
+	}
+	pt, err := passwordPoint(c.SSID, c.Password, nil)
+	if err != nil {
+		return nil, err
+	}
+	return pweFromPT(pt, c.Own, c.AP)
+}
+
+// Exchange is our side of SAE with an AP.
+type Exchange struct {
+	// config
+	ap  net.HardwareAddr
+	h2e bool
+
+	// state
+	side  *side
+	token []byte // anti-clogging token, sent with our commit
+}
+
+// New derives the password element and computes our commit.
+func New(c Config) (*Exchange, error) {
+	pwe, err := c.pwe()
+	if err != nil {
+		return nil, err
+	}
+	return newExchange(c, pwe), nil
+}
+
+func newExchange(c Config, pwe *nistec.P256Point) *Exchange {
+	return &Exchange{ap: c.AP, h2e: c.H2E, side: newSide(pwe)}
+}
+
+// PMK returns the pairwise master key, once Handle reported done.
+func (x *Exchange) PMK() [32]byte { return x.side.pmk }
+
+// The status code of both commits says how the PWE was derived.
+func (x *Exchange) commitStatus() status {
+	if x.h2e {
+		return statusHashToElement
+	}
+	return statusSuccess
+}
+
+// Commit returns our commit message (12.4.7.4),
+// from the transaction sequence number on.
+func (x *Exchange) Commit() []byte {
+	b := binary.LittleEndian.AppendUint16(nil, txCommit)
+	b = binary.LittleEndian.AppendUint16(b, uint16(x.commitStatus()))
+	b = binary.LittleEndian.AppendUint16(b, group)
+	if x.token != nil && !x.h2e {
+		b = append(b, x.token...)
+	}
+	b = append(b, x.side.own.bytes()...)
+	if x.token != nil && x.h2e {
+		b = append(b, elemExtension, byte(1+len(x.token)), extTokenContainer)
+		b = append(b, x.token...)
+	}
+	return b
+}
+
+func (x *Exchange) confirm() []byte {
+	b := binary.LittleEndian.AppendUint16(nil, txConfirm)
+	b = binary.LittleEndian.AppendUint16(b, uint16(statusSuccess))
+	b = binary.LittleEndian.AppendUint16(b, sendConfirm)
+	return append(b, x.side.ownConfirm(sendConfirm)...)
+}
+
+// committed reports whether we have the AP's commit,
+// and so have sent our confirm.
+func (x *Exchange) committed() bool { return x.side.peer != nil }
+
+// Handle takes an authentication frame from the AP, header included.
+// It returns our next message, if any, like Commit does,
+// and whether the AP authenticated us.
+func (x *Exchange) Handle(frame []byte) (reply []byte, done bool, err error) {
+	if len(frame) < mgmtHeaderLen+authHeaderLen {
+		return nil, false, errors.New("SAE: invalid authentication frame")
+	}
+	tx := binary.LittleEndian.Uint16(frame[mgmtHeaderLen+2:])
+	st := status(binary.LittleEndian.Uint16(frame[mgmtHeaderLen+4:]))
+	body := frame[mgmtHeaderLen+authHeaderLen:]
+	switch tx {
+	case txCommit:
+		reply, err := x.handleCommit(st, body)
+		return reply, false, err
+	case txConfirm:
+		err := x.handleConfirm(st, body)
+		return nil, err == nil, err
+	}
+	return nil, false, fmt.Errorf("SAE: authentication frame with transaction %d", tx)
+}
+
+func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
+	switch {
+	case st == statusTokenRequired:
+		return x.retryWithToken(body)
+	case st == statusGroupNotSupported:
+		return nil, errors.New("SAE: the AP does not support group 19 (P-256)")
+	case st != statusSuccess && st != statusHashToElement:
+		return nil, fmt.Errorf("SAE: the AP rejected our commit, status: %v", st)
+	}
+	if len(body) < groupLen+commitLen || binary.LittleEndian.Uint16(body) != group {
+		return nil, errors.New("SAE: commit from the AP is too short or not for group 19")
+	}
+	peer, err := parseCommit(body[groupLen : groupLen+commitLen])
+	if err != nil {
+		return nil, err
+	}
+	if err := x.side.process(peer); err != nil {
+		return nil, err
+	}
+	return x.confirm(), nil
+}
+
+func nextElement(b []byte) (id byte, body, rest []byte, err error) {
+	if len(b) < 2 || len(b) < 2+int(b[1]) {
+		return 0, nil, nil, errors.New("truncated element")
+	}
+	return b[0], b[2 : 2+int(b[1])], b[2+int(b[1]):], nil
+}
+
+// retryWithToken returns our commit again,
+// with the anti-clogging token that the AP sent (12.4.6).
+func (x *Exchange) retryWithToken(body []byte) ([]byte, error) {
+	if len(body) < groupLen || binary.LittleEndian.Uint16(body) != group {
+		return nil, errors.New("SAE: anti-clogging token request not for group 19")
+	}
+	token := body[groupLen:]
+	if x.h2e {
+		id, container, _, err := nextElement(token)
+		if err != nil || id != elemExtension || len(container) < 1 || container[0] != extTokenContainer {
+			return nil, errors.New("SAE: anti-clogging token request without a token container")
+		}
+		token = container[1:]
+	}
+	x.token = bytes.Clone(token)
+	return x.Commit(), nil
+}
+
+func (x *Exchange) handleConfirm(st status, body []byte) error {
+	const confirmLen = sendConfirmLen + sha256.Size
+	switch {
+	case !x.committed() && st != statusSuccess:
+		return fmt.Errorf("SAE: the AP refused before its commit, status: %v", st)
+	case st == statusChallengeFailure:
+		return fmt.Errorf("SAE: the AP rejected our confirm: %w", ErrPassword)
+	case st != statusSuccess:
+		return fmt.Errorf("SAE: the AP did not confirm, status: %v", st)
+	case !x.committed():
+		return errors.New("SAE: confirm from the AP before its commit")
+	case len(body) < confirmLen:
+		return fmt.Errorf("SAE: confirm from the AP has %d bytes, want at least %d", len(body), confirmLen)
+	}
+	if !x.side.verifies(binary.LittleEndian.Uint16(body), body[sendConfirmLen:confirmLen]) {
+		return fmt.Errorf("SAE: the AP's confirm does not verify: %w", ErrPassword)
+	}
+	return nil
+}
+
+// TimedOut says how far the exchange got when its time ran out.
+func (x *Exchange) TimedOut() error {
+	if x.committed() {
+		// hostapd does not answer a confirm that does not verify.
+		return fmt.Errorf("SAE: %v did not confirm in time: %w", x.ap, ErrPassword)
+	}
+	return fmt.Errorf("SAE authentication with %v did not complete in time", x.ap)
+}
+
+// AuthFrame returns the authentication frame from own to ap
+// with a message from Commit or Handle,
+// for drivers that take whole frames.
+func AuthFrame(ap, own net.HardwareAddr, body []byte) []byte {
+	b := binary.LittleEndian.AppendUint16(nil, frameControlAuth)
+	b = append(b, 0, 0) // duration: the driver fills it in
+	b = append(append(append(b, ap...), own...), ap...)
+	b = append(b, 0, 0) // sequence control: the driver fills it in
+	b = binary.LittleEndian.AppendUint16(b, authAlg)
+	return append(b, body...)
+}

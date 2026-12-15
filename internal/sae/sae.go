@@ -1,6 +1,6 @@
 // Package sae implements SAE (IEEE 802.11-2020, 12.4),
 // the password-authenticated key exchange of WPA3-Personal, without I/O:
-// the mathematics.
+// the mathematics, and the authentication frames that carry it.
 // Names follow the standard.
 //
 // What depends on the password or on our random numbers
