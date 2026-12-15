@@ -198,6 +198,8 @@ type wiphyInfo struct {
 	flags    uint32      // NL80211_FEATURE_*
 	ciphers  []uint32    // the cipher suites the driver supports
 	commands []uint32    // NL80211_CMD_* the driver implements
+	// maxScanSSIDs is the most SSIDs one scan can probe for (see scanBatches).
+	maxScanSSIDs int
 }
 
 // canSAE reports whether we can authenticate with SAE:
@@ -275,6 +277,9 @@ func (w *wiphyInfo) add(a attrs) error {
 	}
 	if flags, ok := a.uint32(unix.NL80211_ATTR_FEATURE_FLAGS); ok {
 		w.flags = flags
+	}
+	if b := a[unix.NL80211_ATTR_MAX_NUM_SCAN_SSIDS]; len(b) == 1 {
+		w.maxScanSSIDs = int(b[0])
 	}
 	for b := a[unix.NL80211_ATTR_CIPHER_SUITES]; len(b) >= 4; b = b[4:] {
 		w.ciphers = append(w.ciphers, binary.NativeEndian.Uint32(b))

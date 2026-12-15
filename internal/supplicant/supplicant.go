@@ -46,6 +46,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,6 +83,15 @@ type Config struct {
 	// we cannot use management frame protection.
 	RequireMFP bool
 
+	// Networks, if not empty, are the networks to connect to,
+	// instead of the one that SSID, Passphrase, EAP, Hidden,
+	// RequireSAE and RequireMFP describe:
+	// e.g. the one at home and eduroam, on a laptop.
+	// Each scan looks for all of them,
+	// and we connect to the first one in this list
+	// that has an AP we can use (see chooseNetwork).
+	Networks []Network
+
 	// StateFile, if not empty, is where we remember (as JSON)
 	// the networks that disabled WPA3 transition mode:
 	// that we must never use WPA2 with them again (see conn.saeOnly).
@@ -105,6 +115,29 @@ type Config struct {
 
 	// Logf is where the log goes (nil: log.Printf).
 	Logf func(format string, v ...any)
+}
+
+// Network is a network to connect to:
+// the fields of the same name in Config.
+type Network struct {
+	SSID       string
+	Passphrase string
+	EAP        *eap.Config
+	Hidden     bool
+	RequireSAE bool
+	RequireMFP bool
+}
+
+// networks returns the configured networks, in order of preference.
+func (c Config) networks() ([]Network, error) {
+	one := Network{SSID: c.SSID, Passphrase: c.Passphrase, EAP: c.EAP, Hidden: c.Hidden, RequireSAE: c.RequireSAE, RequireMFP: c.RequireMFP}
+	switch {
+	case len(c.Networks) == 0:
+		return []Network{one}, nil
+	case one != Network{}:
+		return nil, errors.New("networks go either in Networks, or in SSID, Passphrase, EAP, Hidden, RequireSAE and RequireMFP, not in both")
+	}
+	return c.Networks, nil
 }
 
 // Timing policy. None of it comes from the standard: all arbitrary.
@@ -158,12 +191,8 @@ func newConn(cfg Config) (*conn, error) {
 	}
 	c := &conn{
 		cfg:    cfg,
-		ssid:   []byte(cfg.SSID),
 		logf:   cfg.Logf,
 		avoids: make(map[string]time.Time),
-	}
-	if err := c.credentials(); err != nil {
-		return nil, err
 	}
 	st, err := readState(cfg.StateFile)
 	if err != nil {
@@ -173,70 +202,117 @@ func newConn(cfg Config) (*conn, error) {
 	if c.knownTime.After(c.floor) {
 		c.floor = c.knownTime
 	}
-	if c.eap != nil {
-		c.eap.SetFloor(c.floor)
+	nets, err := cfg.networks()
+	if err != nil {
+		return nil, err
 	}
-	if slices.Contains(st.SAEOnly, hex.EncodeToString(c.ssid)) {
-		c.saeOnly, c.saeOnlySaved = true, true
-		c.logf("the network disabled WPA3 transition mode earlier: using only SAE (to allow WPA2 again, delete %s)", cfg.StateFile)
+	for _, n := range nets {
+		nw, err := c.newNetwork(n, st)
+		if err == nil && slices.ContainsFunc(c.nets, func(other *network) bool { return other.config.SSID == n.SSID }) {
+			err = errors.New("configured twice")
+		}
+		if err != nil && len(cfg.Networks) > 0 {
+			return nil, fmt.Errorf("network %q: %w", n.SSID, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		c.nets = append(c.nets, nw)
 	}
+	c.network = c.nets[0]
 	return c, nil
 }
 
-// credentials takes the passphrase or the EAP configuration.
-func (c *conn) credentials() error {
-	cfg := c.cfg
+const maxSSIDLen = 32 // IEEE 802.11-2020, 9.4.2.2
+
+// newNetwork makes a configured network, with what the state file
+// has about it. It turns the configuration into what the methods need:
+// the PMK for WPA2, the password for WPA3,
+// or the certificates and settings for EAP.
+func (c *conn) newNetwork(n Network, st state) (*network, error) {
+	nw := &network{config: n, ssid: []byte(n.SSID)}
+	// An empty SSID would match the APs that hide theirs.
+	if len(n.SSID) < 1 || len(n.SSID) > maxSSIDLen {
+		return nil, fmt.Errorf("SSID %q: want 1 to %d bytes", n.SSID, maxSSIDLen)
+	}
+	about := ""
+	if len(c.cfg.Networks) > 0 {
+		about = fmt.Sprintf("network %q: ", n.SSID)
+	}
 	switch {
-	case cfg.EAP != nil && (cfg.Passphrase != "" || cfg.RequireSAE):
-		return errors.New("EAP (WPA2/WPA3-Enterprise) goes without a passphrase, and without SAE")
-	case cfg.EAP != nil:
-		if err := cfg.EAP.Validate(); err != nil {
-			return err
+	case n.EAP != nil && (n.Passphrase != "" || n.RequireSAE):
+		return nil, errors.New("EAP (WPA2/WPA3-Enterprise) goes without a passphrase, and without SAE")
+	case n.EAP != nil:
+		if err := n.EAP.Validate(); err != nil {
+			return nil, err
 		}
 		var err error
-		c.eap, err = cfg.EAP.Load()
-		return err
-	case cfg.Passphrase == "":
-		return errors.New("no passphrase")
+		if nw.eap, err = n.EAP.Load(); err != nil {
+			return nil, err
+		}
+		nw.eap.SetFloor(c.floor)
+		return nw, nil
+	case n.Passphrase == "":
+		return nil, errors.New("no passphrase")
 	}
 	var err error
-	c.pmk, err = pmkFromPassphrase(cfg.Passphrase, cfg.SSID)
-	if !isHexPSK(cfg.Passphrase) {
-		c.password = []byte(cfg.Passphrase)
+	nw.pmk, err = pmkFromPassphrase(n.Passphrase, n.SSID)
+	if !isHexPSK(n.Passphrase) {
+		nw.password = []byte(n.Passphrase)
 	}
 	switch {
-	case c.pmk == nil && c.password == nil:
-		return err
-	case cfg.RequireSAE && c.password == nil:
-		return errors.New("SAE, which the configuration requires, needs the passphrase, not the PSK")
+	case nw.pmk == nil && nw.password == nil:
+		return nil, err
+	case n.RequireSAE && nw.password == nil:
+		return nil, errors.New("SAE, which the configuration requires, needs the passphrase, not the PSK")
 	}
-	if err != nil && !cfg.RequireSAE {
+	if err != nil && !n.RequireSAE {
 		// SAE takes passwords of any length.
-		c.logf("passphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", err)
+		c.logf("%spassphrase not usable for WPA2 (%v): connecting only with WPA3 (SAE)", about, err)
 	}
-	return nil
+	if slices.Contains(st.SAEOnly, hex.EncodeToString(nw.ssid)) {
+		nw.saeOnly, nw.saeOnlySaved = true, true
+		c.logf("%sthe network disabled WPA3 transition mode earlier: using only SAE (to allow WPA2 again, delete %s)", about, c.cfg.StateFile)
+	}
+	return nw, nil
 }
 
 // conn holds what persists across connection attempts.
 type conn struct {
 	// config
-	cfg      Config
-	ssid     []byte
-	pmk      []byte        // for PSK (nil: the passphrase is not one WPA2 allows)
-	password []byte        // for SAE (nil: we only have the PSK)
-	eap      *eap.Settings // for WPA2/WPA3-Enterprise (nil: a network with a passphrase)
-	logf     func(string, ...any)
+	cfg  Config
+	nets []*network // the configured networks, in order of preference
+	logf func(string, ...any)
 	// floor is a time before which the clock cannot be right.
 	floor time.Time
 
 	// state
+	// network is the one of the current connection attempt, or of the last:
+	// one of nets. Its fields are the conn's, e.g. c.ssid.
+	*network
 	knownTime time.Time // the last one in the state file (see rememberTime)
-	pmksa     *pmksa    // of the last EAP authentication, to offer the network's APs
 	// roamTo is the AP to connect to next, without a scan:
 	// the last connection ended to roam to it (see roam.go).
 	roamTo  *bss
 	avoids  map[string]time.Time // BSSID → until when to prefer other APs
 	ifindex int                  // 0: none yet
+	// rekeys is how the AP of the last connection renewed the group key
+	// (see rekeyWatch).
+	rekeys       rekeyMemory
+	operstateErr error // the last one, to log it once
+}
+
+// network is a configured network, and what we learned about it.
+type network struct {
+	// config
+	config   Network
+	ssid     []byte
+	pmk      []byte        // for PSK (nil: the passphrase is not one WPA2 allows)
+	password []byte        // for SAE (nil: we only have the PSK)
+	eap      *eap.Settings // for WPA2/WPA3-Enterprise (nil: a network with a passphrase)
+
+	// state
+	pmksa *pmksa // of the last EAP authentication, to offer the network's APs
 	// saeOnly is set once an AP of the network disabled WPA3 transition mode
 	// (Transition Disable KDE in a message 3/4 of a connection with SAE):
 	// the network's operator says that all its APs do SAE.
@@ -254,10 +330,6 @@ type conn struct {
 	// A failed attempt with PSK, or retrySAEAfter, starts the count again.
 	saeFailures int
 	pskSince    time.Time // when saeFailures reached maxSAEFailures
-	// rekeys is how the AP of the last connection renewed the group key
-	// (see rekeyWatch).
-	rekeys       rekeyMemory
-	operstateErr error // the last one, to log it once
 }
 
 func (c *conn) run(ctx context.Context) error {
@@ -452,7 +524,7 @@ func (c *conn) finished(res result) {
 		// must not get us to use PSK.
 		if c.saeFailures++; c.saeFailures == maxSAEFailures {
 			c.pskSince = now
-			if c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly {
+			if c.pmk != nil && !c.config.RequireSAE && !c.saeOnly {
 				c.logf("SAE failed %d times in a row: trying WPA2 (PSK) as well, if the network offers it", c.saeFailures)
 			}
 		}
@@ -463,11 +535,11 @@ func (c *conn) finished(res result) {
 
 // pskFirst reports whether SAE failed so often that we stop preferring it
 // (see conn.saeFailures).
-func (c *conn) pskFirst() bool {
-	if c.saeFailures >= maxSAEFailures && time.Since(c.pskSince) >= retrySAEAfter {
-		c.saeFailures = 0
+func (nw *network) pskFirst() bool {
+	if nw.saeFailures >= maxSAEFailures && time.Since(nw.pskSince) >= retrySAEAfter {
+		nw.saeFailures = 0
 	}
-	return c.saeFailures >= maxSAEFailures
+	return nw.saeFailures >= maxSAEFailures
 }
 
 // connect makes one connection attempt
@@ -525,12 +597,16 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 
 	ap := c.roamTarget(c.capabilities(w, labor))
 	if ap == nil {
-		c.logf("scanning for SSID %q", c.ssid)
-		probe := []byte{}
-		if c.cfg.Hidden {
-			probe = c.ssid
+		if len(c.nets) == 1 {
+			c.logf("scanning for SSID %q", c.ssid)
+		} else {
+			var ssids []string
+			for _, nw := range c.nets {
+				ssids = append(ssids, string(nw.ssid))
+			}
+			c.logf("scanning for SSIDs %q", ssids)
 		}
-		maxAge, err := nl.scan(ctx, probe, events)
+		maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), events)
 		if err != nil {
 			return res, err
 		}
@@ -538,10 +614,12 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		if err != nil {
 			return res, err
 		}
-		if ap, err = c.chooseAP(bsses, maxAge, c.capabilities(w, labor)); err != nil {
+		ap, err = c.chooseNetwork(bsses, maxAge, func(nw *network) capabilities { return nw.capabilities(w, labor) })
+		if err != nil {
 			return res, err
 		}
 	}
+	c.network = ap.nw
 
 	send := func(frame []byte, inClear bool) error {
 		return nl.sendEAPOL(ap.bssid, frame, inClear)
@@ -609,7 +687,8 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		s.eap, s.eapMethod, s.eapIdentity = eap.NewPeer(c.eap, c.logf), c.eap.Method(), c.eap.OuterIdentity()
 	}
 	if labor.roams() {
-		s.roam = c.newRoaming(nl, ap, func() capabilities { return c.capabilities(w, labor) })
+		s.roam = c.newRoaming(nl, ap, func() capabilities { return ap.nw.capabilities(w, labor) })
+		s.roam.probes = scanBatches(s.roam.probes, w.maxScanSSIDs)[0]
 	}
 	if cached != nil {
 		// Unless the AP starts EAP: it then no longer has the PMK.
@@ -636,6 +715,56 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		}
 	}
 	return res, err
+}
+
+// probeSSID is the SSID to probe for when scanning for the network.
+// The empty SSID is the wildcard: every AP answers,
+// but hidden networks answer without their SSID.
+// Probing for a network's SSID finds it even if it is hidden,
+// but tells everyone in range which network we look for, wherever we are.
+func (nw *network) probeSSID() []byte {
+	if nw.config.Hidden {
+		return nw.ssid
+	}
+	return []byte{}
+}
+
+// probeSSIDs are the SSIDs to probe for when scanning for all our networks.
+func (c *conn) probeSSIDs() [][]byte {
+	if len(c.nets) == 1 {
+		return [][]byte{c.nets[0].probeSSID()}
+	}
+	probes := [][]byte{{}}
+	for _, nw := range c.nets {
+		if nw.config.Hidden {
+			probes = append(probes, nw.ssid)
+		}
+	}
+	return probes
+}
+
+// chooseNetwork chooses among the scan results for all our networks:
+// the best AP (see chooseAP) of the first network in Config.Networks
+// whose best AP did not fail recently,
+// or else of the first network with an AP that we can use at all.
+func (c *conn) chooseNetwork(bsses []*bss, maxAge time.Duration, canFor func(*network) capabilities) (*candidate, error) {
+	var fallback *candidate
+	var errs []string
+	for _, nw := range c.nets {
+		cand, err := c.chooseAP(nw, bsses, maxAge, canFor(nw))
+		switch {
+		case err != nil:
+			errs = append(errs, err.Error())
+		case !cand.avoided:
+			return cand, nil
+		case fallback == nil:
+			fallback = cand
+		}
+	}
+	if fallback != nil {
+		return fallback, nil
+	}
+	return nil, withCause(causeNoAP, errors.New(strings.Join(errs, "; ")))
 }
 
 // offerPMK names the PMK of the last EAP authentication, if we may use it,
@@ -712,31 +841,31 @@ func (c *conn) disableTransition() {
 
 // capabilities is what we can do with the driver, the configuration
 // and what we learned about the network.
-func (c *conn) capabilities(w *wiphyInfo, labor labor) capabilities {
+func (nw *network) capabilities(w *wiphyInfo, labor labor) capabilities {
 	can := capabilities{
 		ciphers:       w.ciphers,
 		mfpOptional:   labor.mfpOptional(),
 		rsnOverriding: labor.rsnOverriding(),
-		requireMFP:    c.cfg.RequireMFP,
-		eap:           c.eap != nil,
-		psk:           c.pmk != nil && !c.cfg.RequireSAE && !c.saeOnly,
+		requireMFP:    nw.config.RequireMFP,
+		eap:           nw.eap != nil,
+		psk:           nw.pmk != nil && !nw.config.RequireSAE && !nw.saeOnly,
 		noPSK:         "needs a passphrase of 8 to 63 characters, or the PSK",
-		pskFirst:      c.pskFirst(),
+		pskFirst:      nw.pskFirst(),
 		sae:           labor.sae,
 		noSAE:         labor.noSAE,
 	}
 	switch {
-	case labor.sae != saeNone && c.password == nil:
+	case labor.sae != saeNone && nw.password == nil:
 		can.sae, can.noSAE = saeNone, "needs the passphrase, not the PSK"
-	case labor.sae == saeInFirmware && len(c.password) > maxFirmwareSAEPassword:
+	case labor.sae == saeInFirmware && len(nw.password) > maxFirmwareSAEPassword:
 		// nl80211 refuses a longer NL80211_ATTR_SAE_PASSWORD
 		// (SAE_PASSWORD_MAX_LEN), and so would brcmfmac.
 		can.sae, can.noSAE = saeNone, fmt.Sprintf("the firmware takes a password of up to %d bytes", maxFirmwareSAEPassword)
 	}
 	switch {
-	case c.cfg.RequireSAE:
+	case nw.config.RequireSAE:
 		can.noPSK = "the configuration requires SAE"
-	case c.saeOnly:
+	case nw.saeOnly:
 		can.noPSK = "the network disabled WPA3 transition mode"
 	}
 	return can

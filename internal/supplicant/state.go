@@ -89,7 +89,8 @@ const rememberTimeEvery = time.Hour
 // it may hold what we must not forget (state.SAEOnly).
 func (c *conn) rememberTime(now time.Time) {
 	name := c.cfg.StateFile
-	if name == "" || c.eap == nil || now.Before(c.floor) || now.Sub(c.knownTime) < rememberTimeEvery {
+	if name == "" || now.Before(c.floor) || now.Sub(c.knownTime) < rememberTimeEvery ||
+		!slices.ContainsFunc(c.nets, func(nw *network) bool { return nw.eap != nil }) {
 		return
 	}
 	// Before the write: it throttles, also while writing fails.

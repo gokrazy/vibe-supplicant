@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/mdlayher/netlink"
@@ -16,17 +17,13 @@ import (
 // scanTimeout is arbitrary: a scan of all channels takes a few seconds.
 const scanTimeout = 15 * time.Second
 
-// scan has the kernel scan all channels, with a probe request for ssid,
+// scan has the kernel scan all channels,
+// with a probe request for each of ssids (see network.probeSSID),
 // and waits until it is done; scanResults then has the results.
 // It returns up to which age a result can be from this scan.
-//
-// The empty SSID is the wildcard: every AP answers,
-// but hidden networks answer without their SSID.
-// Probing for a network's SSID finds it even if it is hidden,
-// but tells everyone in range which network we look for, wherever we are.
-func (nl *nl80211) scan(ctx context.Context, ssid []byte, events <-chan event) (maxAge time.Duration, _ error) {
+func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, events <-chan event) (maxAge time.Duration, _ error) {
 	start := time.Now()
-	if err := nl.triggerScan(ssid); err != nil {
+	if err := nl.triggerScan(ssids); err != nil {
 		return 0, fmt.Errorf("starting scan: %w", err)
 	}
 	defer nl.scanEnded()
@@ -50,22 +47,56 @@ func (nl *nl80211) scan(ctx context.Context, ssid []byte, events <-chan event) (
 	}
 }
 
+// scanFor scans once for every batch of SSIDs to probe for (see scanBatches).
+// The kernel's results accumulate,
+// and what the first scan found is, by the end, as old as that scan.
+func (nl *nl80211) scanFor(ctx context.Context, batches [][][]byte, events <-chan event) (maxAge time.Duration, _ error) {
+	var firstEnd time.Time
+	for i, ssids := range batches {
+		age, err := nl.scan(ctx, ssids, events)
+		if err != nil {
+			return 0, err
+		}
+		if i == 0 {
+			maxAge, firstEnd = age, time.Now()
+		}
+	}
+	return maxAge + time.Since(firstEnd), nil
+}
+
+// scanBatches splits the SSIDs to probe for into those of successive scans:
+// a driver probes for at most max SSIDs in one scan
+// (NL80211_ATTR_MAX_NUM_SCAN_SSIDS: 4 with mac80211's software scan),
+// and the kernel refuses a scan for more (nl80211_trigger_scan, EINVAL).
+// With max 0, the driver only listens: one scan without probes,
+// which finds no hidden network.
+func scanBatches(ssids [][]byte, max int) [][][]byte {
+	if max == 0 {
+		return [][][]byte{nil}
+	}
+	return slices.Collect(slices.Chunk(ssids, max))
+}
+
 // triggerScan starts a scan of all channels,
 // and joins the scan group for the events of its progress, until scanEnded.
-func (nl *nl80211) triggerScan(ssid []byte) error {
+func (nl *nl80211) triggerScan(ssids [][]byte) error {
 	if err := nl.joinGroup("scan"); err != nil {
 		return err
 	}
-	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) {
-		ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
-			ae.Bytes(1, ssid) // a list: the type is the position
-			return nil
-		})
-	})
+	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) { encodeScanSSIDs(ae, ssids) })
 	if err != nil {
 		nl.leaveGroup("scan")
 	}
 	return err
+}
+
+func encodeScanSSIDs(ae *netlink.AttributeEncoder, ssids [][]byte) {
+	ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
+		for i, ssid := range ssids {
+			ae.Bytes(uint16(i+1), ssid) // a list: the type is the position
+		}
+		return nil
+	})
 }
 
 // The scans of all interfaces would otherwise
@@ -196,6 +227,7 @@ func negotiateWith(b *bss, can capabilities) (*negotiation, error) {
 // candidate is an AP we could join, and what we would use with it.
 type candidate struct {
 	*bss
+	nw      *network
 	n       *negotiation
 	avoided bool // failed recently
 }
@@ -217,11 +249,15 @@ type candidate struct {
 //     nothing protects the frames before the association,
 //     which is why this does not outrank 1.
 //  3. The strongest signal.
-func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
+func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
 	now := time.Now()
+	of := ""
+	if len(c.nets) > 1 {
+		of = fmt.Sprintf(" (SSID %q)", nw.ssid)
+	}
 	for _, b := range bsses {
-		if b.seenAgo > maxAge || !bytes.Equal(b.ssid, c.ssid) {
+		if b.seenAgo > maxAge || !bytes.Equal(b.ssid, nw.ssid) {
 			continue
 		}
 		n, err := negotiateWith(b, can)
@@ -229,18 +265,18 @@ func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*
 			c.logf("  %v: %v, skipping", b.bssid, err)
 			continue
 		}
-		cand := &candidate{bss: b, n: n, avoided: now.Before(c.avoids[string(b.bssid)])}
+		cand := &candidate{bss: b, nw: nw, n: n, avoided: now.Before(c.avoids[string(b.bssid)])}
 		failed := ""
 		if cand.avoided {
 			failed = " (failed recently)"
 		}
-		c.logf("  %v: %d MHz, signal %s%s", b.bssid, b.freqMHz, b.signalString(), failed)
+		c.logf("  %v%s: %d MHz, signal %s%s", b.bssid, of, b.freqMHz, b.signalString(), failed)
 		if best == nil || cand.better(best, can.pskFirst) {
 			best = cand
 		}
 	}
 	if best == nil {
-		return nil, withCause(causeNoAP, fmt.Errorf("no suitable AP found for SSID %q", c.ssid))
+		return nil, withCause(causeNoAP, fmt.Errorf("no suitable AP found for SSID %q", nw.ssid))
 	}
 	return best, nil
 }

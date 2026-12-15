@@ -2,6 +2,7 @@
 //
 //	PASSPHRASE=… vibesup -interface wlan0 -ssid mynet
 //	vibesup -interface wlan0 -ssid eduroam -eap eduroam.json
+//	vibesup -interface wlan0 -config wifi.json
 package main
 
 import (
@@ -18,11 +19,13 @@ import (
 
 	"github.com/gokrazy/vibe-supplicant/internal/eap"
 	"github.com/gokrazy/vibe-supplicant/internal/supplicant"
+	"github.com/gokrazy/vibe-supplicant/internal/wifijson"
 	"golang.org/x/sys/unix"
 )
 
 func main() {
 	ifname := flag.String("interface", "wlan0", "WiFi interface")
+	configFile := flag.String("config", "", "wifi.json with the network to join, or several (see internal/wifijson), instead of -ssid, PASSPHRASE, -eap, -hidden, -require-sae and -require-mfp")
 	ssid := flag.String("ssid", "", "network name")
 	hidden := flag.Bool("hidden", false, "the network does not announce its name: ask for it when scanning")
 	requireSAE := flag.Bool("require-sae", false, "use only WPA3 (SAE), never WPA2")
@@ -34,10 +37,25 @@ func main() {
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
 	flag.Parse()
 
+	var networks []supplicant.Network
+	if *configFile != "" {
+		if *ssid != "" || os.Getenv("PASSPHRASE") != "" || *eapFile != "" || *hidden || *requireSAE || *requireMFP {
+			log.Fatal("-config goes without -ssid, PASSPHRASE, -eap, -hidden, -require-sae and -require-mfp")
+		}
+		c, err := wifijson.Load(*configFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		warnModes(c.SecretFiles(*configFile), log.Printf)
+		if c.Region != "" {
+			log.Printf("%s: leaving the regulatory region as it is; \"region\" is for gokrazy", *configFile)
+		}
+		networks = c.Supplicant()
+	}
 	var eapConfig *eap.Config
 	if *eapFile != "" {
 		var err error
-		if eapConfig, err = loadEAP(*eapFile); err != nil {
+		if eapConfig, err = loadEAP(*eapFile, log.Printf); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -52,6 +70,7 @@ func main() {
 		Hidden:        *hidden,
 		RequireSAE:    *requireSAE,
 		RequireMFP:    *requireMFP,
+		Networks:      networks,
 		StateFile:     *stateFile,
 		NoPTKRekey:    *noPTKRekey,
 		RoamThreshold: *roamThreshold,
@@ -63,11 +82,21 @@ func main() {
 	}
 }
 
-// loadEAP reads the file of -eap.
+// warnModes warns about the files that group or others can read:
+// names are files with secrets.
+func warnModes(names []string, warnf func(format string, v ...any)) {
+	for _, name := range names {
+		if fi, err := os.Stat(name); err == nil && fi.Mode().Perm()&0o044 != 0 {
+			warnf("warning: %s holds a secret, but group or others can read it (mode %v): chmod 600 it", name, fi.Mode().Perm())
+		}
+	}
+}
+
+// loadEAP reads the file of -eap, and warns like -config does.
 // It refuses keys that it does not know:
 // a misspelled key is a setting that is off without a word,
 // e.g. "anonymous_identity", without which the user name goes out in the clear.
-func loadEAP(name string) (*eap.Config, error) {
+func loadEAP(name string, warnf func(format string, v ...any)) (*eap.Config, error) {
 	b, err := os.ReadFile(name)
 	if err != nil {
 		return nil, err
@@ -81,5 +110,6 @@ func loadEAP(name string) (*eap.Config, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New(name + ": data after the JSON object")
 	}
+	warnModes((&wifijson.Config{Network: wifijson.Network{EAP: &c}}).SecretFiles(name), warnf)
 	return &c, nil
 }

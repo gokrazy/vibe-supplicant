@@ -21,6 +21,7 @@ func wiphyWith(t *testing.T, commands []uint32, features ...int) *wiphyInfo {
 		}
 		return nil
 	})
+	ae.Uint8(unix.NL80211_ATTR_MAX_NUM_SCAN_SSIDS, 4)
 	ext := make([]byte, 8)
 	for _, f := range features {
 		ext[f/8] |= 1 << (f % 8)
@@ -208,5 +209,11 @@ func TestStationAssociated(t *testing.T) {
 		if err != nil || got != tt.want {
 			t.Errorf("%s: stationAssociated() = %v, %v, want %v", tt.name, got, err, tt.want)
 		}
+	}
+}
+
+func TestWiphyMaxScanSSIDs(t *testing.T) {
+	if got := wiphyWith(t, nil).maxScanSSIDs; got != 4 {
+		t.Errorf("maxScanSSIDs = %d, want 4", got)
 	}
 }

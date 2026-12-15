@@ -186,7 +186,7 @@ func TestConnRekeyMemory(t *testing.T) {
 	a := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	b := net.HardwareAddr{2, 0, 0, 0, 0, 2}
 	m := rekeyMemory{ap: a, interval: time.Minute, gtkAt: time.Now()}
-	c := &conn{avoids: map[string]time.Time{}, logf: t.Logf}
+	c := &conn{network: &network{}, avoids: map[string]time.Time{}, logf: t.Logf}
 	c.finished(result{ap: a, cause: causeAP, authorized: true, lasted: true, rekeys: m})
 	for _, tt := range []struct {
 		name string

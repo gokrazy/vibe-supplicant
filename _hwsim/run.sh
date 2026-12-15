@@ -37,6 +37,11 @@
 #   PSK_HEX=1       give the station the PSK as 64 hexadecimal digits
 #   HIDDEN=1        make the station probe for the SSID
 #                   (for an AP with ignore_broadcast_ssid=1)
+#   NETWORKS=<n>    vibesup knows n+1 networks:
+#                   first n hidden ones that are not around, then the AP's;
+#                   it must scan for all and connect to the last.
+#                   With 4 or more, that takes two scans:
+#                   the radio probes for 4 SSIDs in one
 #   SOAK=<seconds>  keep pinging for this long,
 #                   and expect the rekeys hostapd does in that time
 #                   (pairwise every 15 s, group every 10 s) to complete
@@ -341,7 +346,24 @@ start_station() {
 			flags="$flags -eap=$LOGS/eap.json"
 			passphrase=
 		fi
-		in_ns env PASSPHRASE="$passphrase" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
+		network=-ssid=$SSID
+		if [ "${NETWORKS:-0}" != 0 ]; then
+			hidden=false
+			[ "$HIDDEN" = 1 ] && hidden=true
+			(
+				umask 077
+				exec > "$LOGS/networks.json"
+				echo '{"networks": ['
+				for i in $(seq "$NETWORKS"); do
+					printf ' {"ssid": "vibe-elsewhere-%s", "psk": "%s", "hidden": true},\n' "$i" "$TRY_PASSPHRASE"
+				done
+				printf ' {"ssid": "%s", "psk": "%s", "hidden": %s}]}\n' "$SSID" "$TRY_PASSPHRASE" "$hidden"
+			)
+			network=-config=$LOGS/networks.json
+			flags=${flags# -hidden}
+			passphrase=
+		fi
+		in_ns env PASSPHRASE="$passphrase" "$GOBIN/vibesup" -interface="$STA_DEV" "$network" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
 		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"
@@ -398,6 +420,9 @@ OK=1
 CONNECTIONS=1
 wait_authorized 30
 ping_both 3
+if [ "${NETWORKS:-0}" != 0 ]; then
+	grep -q 'scanning for SSIDs \["vibe-elsewhere-1" .*"'"$SSID"'"\]' "$LOGS/station.log" || fail "the station did not scan for all its networks"
+fi
 # What e.g. a DHCP client waits for:
 # "dormant" while associated, "up" only once the connection is authorized.
 operstate=$(in_ns cat "/sys/class/net/$STA_DEV/operstate")

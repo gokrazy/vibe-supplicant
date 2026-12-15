@@ -35,7 +35,7 @@ func TestLoadEAP(t *testing.T) {
 			if err := os.WriteFile(name, []byte(tt.json), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			got, err := loadEAP(name)
+			got, err := loadEAP(name, t.Logf)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("loadEAP() = %v, %v, want an error containing %q", got, err, tt.wantErr)
@@ -47,6 +47,42 @@ func TestLoadEAP(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("loadEAP() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestLoadEAPWarns(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "alice.key")
+	if err := os.WriteFile(key, nil, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		json string
+		mode os.FileMode
+		want []string // the files warned about
+	}{
+		{"a password, for all to read", `{"method": "peap", "password": "secret"}`, 0o644, []string{"eap.json"}},
+		{"a password", `{"method": "peap", "password": "secret"}`, 0o600, nil},
+		{"a key that the group can read", `{"method": "tls", "client_key_file": "` + key + `"}`, 0o644, []string{"alice.key"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			name := filepath.Join(dir, "eap.json")
+			if err := os.WriteFile(name, []byte(tt.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(name, tt.mode); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			warnf := func(_ string, v ...any) { got = append(got, filepath.Base(v[0].(string))) }
+			if _, err := loadEAP(name, warnf); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("warnings mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

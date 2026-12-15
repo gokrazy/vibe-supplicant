@@ -26,8 +26,8 @@ func (d *fakeRoamDriver) setCQM(threshold int32, hyst uint32) error {
 	return d.drv.call(fmt.Sprintf("cqm %d %d", threshold, hyst))
 }
 
-func (d *fakeRoamDriver) triggerScan(ssid []byte) error {
-	return d.drv.call(fmt.Sprintf("scan %q", ssid))
+func (d *fakeRoamDriver) triggerScan(ssids [][]byte) error {
+	return d.drv.call(fmt.Sprintf("scan %q", ssids))
 }
 
 func (d *fakeRoamDriver) scanEnded()                   { d.drv.call("scan ended") }
@@ -80,7 +80,7 @@ func strongest(bsses []*bss, maxAge time.Duration) *candidate {
 func startRoaming(t *testing.T) (*sessionTest, *fakeRoamDriver) {
 	st := newSessionTest(t)
 	rd := &fakeRoamDriver{drv: st.drv}
-	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, probe: []byte{}, choose: strongest}
+	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, probes: [][]byte{{}}, choose: strongest}
 	st.start(t.Context())
 	st.connected()
 	st.frame(st.ap.message1())
@@ -104,13 +104,13 @@ func TestRoam(t *testing.T) {
 		// The other AP is better by 3 dB, not by the 4 that count at -74 dBm.
 		rd.results = []*bss{testBSS(st.ap.addr, -74), testBSS(otherAP, -71)}
 		st.events <- signalLow(-72)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.events <- scanDone
 		st.wantCalls("scan ended")
 
 		// The signal is still weak: we look again.
 		time.Sleep(roamScanInterval)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		rd.results[1] = testBSS(otherAP, -66)
 		st.events <- scanDone
 		var err error
@@ -138,14 +138,14 @@ func TestRoamSignalRecovers(t *testing.T) {
 		// A network of one AP: we look less and less often.
 		st.events <- signalLow(-75)
 		for _, wait := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
-			st.wantCalls(`scan ""`)
+			st.wantCalls(`scan [""]`)
 			st.events <- scanDone
 			st.wantCalls("scan ended")
 			time.Sleep(wait - time.Second)
 			st.wantCalls()
 			time.Sleep(time.Second)
 		}
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.events <- scanDone
 		st.wantCalls("scan ended")
 
@@ -156,11 +156,11 @@ func TestRoamSignalRecovers(t *testing.T) {
 		// The next time, we start over at 30 s… once another AP was there.
 		rd.results = []*bss{testBSS(st.ap.addr, -75), testBSS(otherAP, -75)}
 		st.events <- signalLow(-75)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.events <- scanDone
 		st.wantCalls("scan ended")
 		time.Sleep(roamScanInterval)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.leave()
 	})
 }
@@ -170,7 +170,7 @@ func TestRoamScanTimeout(t *testing.T) {
 		st, rd := startRoaming(t)
 		rd.results = []*bss{testBSS(st.ap.addr, -75), testBSS(otherAP, -40)}
 		st.events <- signalLow(-75)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		time.Sleep(scanTimeout)
 		st.wantCalls("scan ended")
 
@@ -179,11 +179,11 @@ func TestRoamScanTimeout(t *testing.T) {
 		st.wantCalls()
 
 		time.Sleep(roamScanInterval)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.events <- event{cmd: unix.NL80211_CMD_SCAN_ABORTED}
 		st.wantCalls("scan ended")
 		time.Sleep(roamScanInterval)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.leave()
 	})
 }
@@ -191,11 +191,11 @@ func TestRoamScanTimeout(t *testing.T) {
 func TestRoamScanFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st, _ := startRoaming(t)
-		st.drv.fail[`scan ""`] = unix.EBUSY
+		st.drv.fail[`scan [""]`] = unix.EBUSY
 		st.events <- signalLow(-75)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		time.Sleep(roamScanInterval)
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.leave()
 	})
 }
@@ -231,7 +231,7 @@ func TestRoamBeaconLoss(t *testing.T) {
 		st.events <- cqmEvent(func(ae *netlink.AttributeEncoder) {
 			ae.Flag(unix.NL80211_ATTR_CQM_BEACON_LOSS_EVENT, true)
 		})
-		st.wantCalls(`scan ""`)
+		st.wantCalls(`scan [""]`)
 		st.events <- scanDone
 		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
 	})
@@ -303,14 +303,15 @@ func TestRoamBetter(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var logged []string
-			c := &conn{ssid: []byte("vibe"), avoids: make(map[string]time.Time), logf: func(format string, args ...any) {
+			nw := &network{ssid: []byte("vibe")}
+			c := &conn{network: nw, avoids: make(map[string]time.Time), logf: func(format string, args ...any) {
 				logged = append(logged, fmt.Sprintf(format, args...))
 			}}
 			if tt.avoid != nil {
 				c.avoids[string(tt.avoid)] = time.Now().Add(time.Minute)
 			}
 			can := capabilities{ciphers: []uint32{cipherCCMP, cipherBIPCMAC}, psk: true, sae: saeByUs, mfpOptional: true, pskFirst: tt.pskFirst}
-			curAP := &candidate{bss: testBSS(cur, -75), n: &negotiation{akm: akmPSK}}
+			curAP := &candidate{bss: testBSS(cur, -75), nw: nw, n: &negotiation{akm: akmPSK}}
 			if tt.curSAE {
 				curAP.n = &negotiation{akm: akmSAE}
 			}
@@ -334,7 +335,7 @@ func TestRoamBetter(t *testing.T) {
 // The session that roams does not connect: the next attempt does,
 // with the driver as it is then.
 func TestRoamTarget(t *testing.T) {
-	c := &conn{ssid: []byte("vibe"), logf: t.Logf}
+	c := &conn{network: &network{ssid: []byte("vibe")}, logf: t.Logf}
 	can := capabilities{ciphers: []uint32{cipherCCMP}, psk: true}
 	if got := c.roamTarget(can); got != nil {
 		t.Errorf("roamTarget() = %+v without a roam", got)
@@ -357,7 +358,7 @@ func TestRoamTarget(t *testing.T) {
 
 // Roaming is no failure of the AP that we leave.
 func TestFinishedRoam(t *testing.T) {
-	c := &conn{avoids: make(map[string]time.Time), logf: t.Logf}
+	c := &conn{network: &network{}, avoids: make(map[string]time.Time), logf: t.Logf}
 	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	c.finished(result{ap: ap, authorized: true, roamTo: testBSS(otherAP, -40)})
 	if len(c.avoids) != 0 {

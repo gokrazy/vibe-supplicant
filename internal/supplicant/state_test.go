@@ -116,7 +116,8 @@ func TestRememberTime(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "state.json")
 	// Later than the time of any build of this test.
 	floor := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := &conn{cfg: Config{StateFile: name}, ssid: []byte("test"), eap: &eap.Settings{}, floor: floor, logf: t.Logf}
+	enterprise := &network{ssid: []byte("test"), eap: &eap.Settings{}}
+	c := &conn{cfg: Config{StateFile: name}, network: enterprise, nets: []*network{enterprise}, floor: floor, logf: t.Logf}
 	known := func() string {
 		t.Helper()
 		st, err := readState(name)
@@ -161,7 +162,7 @@ func TestRememberTime(t *testing.T) {
 
 	// Only EAP checks certificates.
 	other := filepath.Join(t.TempDir(), "state.json")
-	c = &conn{cfg: Config{StateFile: other}, floor: floor, logf: t.Logf}
+	c = &conn{cfg: Config{StateFile: other}, nets: []*network{{ssid: []byte("test")}}, floor: floor, logf: t.Logf}
 	c.rememberTime(floor.Add(24 * time.Hour))
 	if _, err := os.Stat(other); err == nil {
 		t.Error("a network with a passphrase wrote the state file to remember the time")
@@ -171,7 +172,7 @@ func TestRememberTime(t *testing.T) {
 	if err := os.WriteFile(other, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c = &conn{cfg: Config{StateFile: other}, eap: &eap.Settings{}, floor: floor, logf: t.Logf}
+	c = &conn{cfg: Config{StateFile: other}, nets: []*network{enterprise}, floor: floor, logf: t.Logf}
 	c.rememberTime(floor.Add(24 * time.Hour))
 	if b, err := os.ReadFile(other); err != nil || string(b) != "{" {
 		t.Errorf("state file %q (%v), want it untouched", b, err)

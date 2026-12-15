@@ -95,7 +95,7 @@ func TestOfferPMK(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c := &conn{logf: t.Logf}
+				c := &conn{network: &network{}, logf: t.Logf}
 				if tt.cached {
 					c.pmksa = &pmksa{
 						pmk:     bytes.Repeat([]byte{0x4d}, pmkLen),
@@ -289,7 +289,7 @@ func TestFinishedPMKSA(t *testing.T) {
 		{name: "an attempt without it failed", res: result{cause: causeAP}, want: first},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &conn{pmksa: first, avoids: make(map[string]time.Time), logf: t.Logf}
+			c := &conn{network: &network{pmksa: first}, avoids: make(map[string]time.Time), logf: t.Logf}
 			c.finished(tt.res)
 			if c.pmksa != tt.want {
 				t.Errorf("cached PMK %+v, want %+v", c.pmksa, tt.want)

@@ -78,8 +78,8 @@ func roamMinGain(current int) int {
 // roamDriver is what roaming needs from the kernel, besides events.
 type roamDriver interface {
 	setCQM(thresholdDBm int32, hystDB uint32) error
-	triggerScan(ssid []byte) error // and receive scan events
-	scanEnded()                    // stop receiving them
+	triggerScan(ssids [][]byte) error // and receive scan events
+	scanEnded()                       // stop receiving them
 	scanResults() ([]*bss, error)
 }
 
@@ -89,8 +89,8 @@ type roaming struct {
 	drv       roamDriver
 	logf      func(string, ...any)
 	ap        net.HardwareAddr
-	probe     []byte // the SSID to probe for (empty: the wildcard)
-	threshold int    // dBm (0: roamThreshold)
+	probes    [][]byte // the SSIDs to probe for (an empty one: the wildcard)
+	threshold int      // dBm (0: roamThreshold)
 	// choose returns the best AP of the network among scan results
 	// no older than maxAge, like conn.chooseAP, if any.
 	choose func(bsses []*bss, maxAge time.Duration) *candidate
@@ -200,7 +200,7 @@ func (r *roaming) cqm(a attrs) {
 
 func (r *roaming) scan() {
 	start := time.Now()
-	if err := r.drv.triggerScan(r.probe); err != nil {
+	if err := r.drv.triggerScan(r.probes); err != nil {
 		r.logf("roaming: starting a scan: %v", err)
 		r.afterScan()
 		return
@@ -296,15 +296,11 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 // the AP may have disabled transition mode since
 // (see conn.disableTransition).
 func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilities) *roaming {
-	probe := []byte{}
-	if c.cfg.Hidden {
-		probe = c.ssid
-	}
 	return &roaming{
 		drv:       nl,
 		logf:      c.logf,
 		ap:        cur.bssid,
-		probe:     probe,
+		probes:    [][]byte{cur.nw.probeSSID()},
 		threshold: c.cfg.RoamThreshold,
 		choose: func(bsses []*bss, maxAge time.Duration) *candidate {
 			can := canNow()
@@ -319,7 +315,7 @@ func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilitie
 				}
 				usable = append(usable, b)
 			}
-			cand, _ := c.chooseAP(usable, maxAge, can)
+			cand, _ := c.chooseAP(cur.nw, usable, maxAge, can)
 			return cand
 		},
 	}
@@ -359,7 +355,7 @@ func (c *conn) roamTarget(can capabilities) *candidate {
 		c.logf("roaming to %v: %v; scanning instead", b.bssid, err)
 		return nil
 	}
-	return &candidate{bss: b, n: n}
+	return &candidate{bss: b, nw: c.network, n: n}
 }
 
 // setCQM asks the kernel to report the AP's signal crossing thresholdDBm

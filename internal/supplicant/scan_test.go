@@ -259,14 +259,14 @@ func TestChooseAP(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var log strings.Builder
 			c := &conn{
-				ssid: []byte("vibe"),
+				network: &network{ssid: []byte("vibe")},
 				logf: func(format string, v ...any) {
 					t.Logf(format, v...)
 					fmt.Fprintf(&log, format+"\n", v...)
 				},
 				avoids: map[string]time.Time{string(net.HardwareAddr{2, 0, 0, 0, 0, tt.avoid}): time.Now().Add(time.Minute)},
 			}
-			got, err := c.chooseAP(tt.bsses, 10*time.Second, capabilities{ciphers: withBIP, psk: true, sae: tt.sae, pskFirst: tt.pskFirst, noSAE: "the driver does not support it"})
+			got, err := c.chooseAP(c.network, tt.bsses, 10*time.Second, capabilities{ciphers: withBIP, psk: true, sae: tt.sae, pskFirst: tt.pskFirst, noSAE: "the driver does not support it"})
 			if !strings.Contains(log.String(), tt.wantLog) {
 				t.Errorf("log %q does not contain %q", log.String(), tt.wantLog)
 			}

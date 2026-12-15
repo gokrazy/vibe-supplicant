@@ -114,18 +114,23 @@ func TestNewConn(t *testing.T) {
 		psk, sae     bool // what the passphrase is good for
 		wantErr, log string
 	}{
-		{name: "a passphrase", cfg: Config{Passphrase: "password"}, psk: true, sae: true},
-		{name: "none", wantErr: "no passphrase"},
-		{name: "too short for WPA2", cfg: Config{Passphrase: "pass"}, sae: true, log: "connecting only with WPA3"},
-		{name: "too long for WPA2", cfg: Config{Passphrase: strings.Repeat("x", 100)}, sae: true, log: "connecting only with WPA3"},
-		{name: "too short for WPA2, which we do not want", cfg: Config{Passphrase: "pass", RequireSAE: true}, sae: true},
-		{name: "the PSK", cfg: Config{Passphrase: psk}, psk: true},
-		{name: "a PSK of zeros", cfg: Config{Passphrase: strings.Repeat("0", 64)}, wantErr: "PSK of all zeros"},
-		{name: "the PSK, but we require SAE", cfg: Config{Passphrase: psk, RequireSAE: true}, wantErr: "needs the passphrase, not the PSK"},
-		{name: "EAP and a passphrase", cfg: Config{Passphrase: "password", EAP: &eap.Config{Method: "tls"}}, wantErr: "EAP (WPA2/WPA3-Enterprise) goes without a passphrase"},
-		{name: "EAP with a method we do not know", cfg: Config{EAP: &eap.Config{Method: "md5"}}, wantErr: `EAP method "md5"`},
-		{name: "EAP whose files are not there", cfg: Config{EAP: &eap.Config{Method: "tls", Identity: "alice", CAFile: "/nonexistent/ca.pem", ServerNames: []string{"radius.example"}, ClientCertFile: "/nonexistent/cert.pem", ClientKeyFile: "/nonexistent/key.pem"}}, wantErr: "/nonexistent/"},
-		{name: "unknown EAPOL transport", cfg: Config{Passphrase: "password", EAPOLTransport: "pigeon"}, wantErr: `unknown EAPOL transport "pigeon"`},
+		{name: "a passphrase", cfg: Config{SSID: "test", Passphrase: "password"}, psk: true, sae: true},
+		{name: "none", cfg: Config{SSID: "test"}, wantErr: "no passphrase"},
+		// It would match every AP that hides its SSID.
+		{name: "no SSID", cfg: Config{Passphrase: "password"}, wantErr: `SSID "": want 1 to 32 bytes`},
+		{name: "the longest SSID", cfg: Config{SSID: strings.Repeat("s", 32), Passphrase: "password"}, psk: true, sae: true},
+		{name: "an SSID too long", cfg: Config{SSID: strings.Repeat("s", 33), Passphrase: "password"}, wantErr: "want 1 to 32 bytes"},
+		{name: "an SSID too long, in bytes", cfg: Config{SSID: strings.Repeat("ä", 17), Passphrase: "password"}, wantErr: "want 1 to 32 bytes"},
+		{name: "too short for WPA2", cfg: Config{SSID: "test", Passphrase: "pass"}, sae: true, log: "connecting only with WPA3"},
+		{name: "too long for WPA2", cfg: Config{SSID: "test", Passphrase: strings.Repeat("x", 100)}, sae: true, log: "connecting only with WPA3"},
+		{name: "too short for WPA2, which we do not want", cfg: Config{SSID: "test", Passphrase: "pass", RequireSAE: true}, sae: true},
+		{name: "the PSK", cfg: Config{SSID: "test", Passphrase: psk}, psk: true},
+		{name: "a PSK of zeros", cfg: Config{SSID: "test", Passphrase: strings.Repeat("0", 64)}, wantErr: "PSK of all zeros"},
+		{name: "the PSK, but we require SAE", cfg: Config{SSID: "test", Passphrase: psk, RequireSAE: true}, wantErr: "needs the passphrase, not the PSK"},
+		{name: "EAP and a passphrase", cfg: Config{SSID: "test", Passphrase: "password", EAP: &eap.Config{Method: "tls"}}, wantErr: "EAP (WPA2/WPA3-Enterprise) goes without a passphrase"},
+		{name: "EAP with a method we do not know", cfg: Config{SSID: "test", EAP: &eap.Config{Method: "md5"}}, wantErr: `EAP method "md5"`},
+		{name: "EAP whose files are not there", cfg: Config{SSID: "test", EAP: &eap.Config{Method: "tls", Identity: "alice", CAFile: "/nonexistent/ca.pem", ServerNames: []string{"radius.example"}, ClientCertFile: "/nonexistent/cert.pem", ClientKeyFile: "/nonexistent/key.pem"}}, wantErr: "/nonexistent/"},
+		{name: "unknown EAPOL transport", cfg: Config{SSID: "test", Passphrase: "password", EAPOLTransport: "pigeon"}, wantErr: `unknown EAPOL transport "pigeon"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var log strings.Builder
@@ -165,13 +170,13 @@ func TestCapabilities(t *testing.T) {
 	}{
 		{
 			name:  "a passphrase",
-			cfg:   Config{Passphrase: "password"},
+			cfg:   Config{SSID: "test", Passphrase: "password"},
 			labor: labor{sae: saeByUs},
 			want:  capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, psk: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "the driver cannot do SAE",
-			cfg:   Config{Passphrase: "password"},
+			cfg:   Config{SSID: "test", Passphrase: "password"},
 			labor: labor{noSAE: "the driver does not support it"},
 			want:  capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, psk: true, noSAE: "the driver does not support it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
@@ -184,39 +189,39 @@ func TestCapabilities(t *testing.T) {
 		},
 		{
 			name:  "the PSK",
-			cfg:   Config{Passphrase: psk},
+			cfg:   Config{SSID: "test", Passphrase: psk},
 			labor: labor{sae: saeByUs},
 			want:  capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, psk: true, noSAE: "needs the passphrase, not the PSK", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "a short password",
-			cfg:   Config{Passphrase: "pass"},
+			cfg:   Config{SSID: "test", Passphrase: "pass"},
 			labor: labor{sae: saeByUs},
 			want:  capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, sae: saeByUs, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "we require SAE and MFP",
-			cfg:   Config{Passphrase: "password", RequireSAE: true, RequireMFP: true},
+			cfg:   Config{SSID: "test", Passphrase: "password", RequireSAE: true, RequireMFP: true},
 			labor: labor{sae: saeByUs},
 			want:  capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, requireMFP: true, sae: saeByUs, noPSK: "the configuration requires SAE"},
 		},
 		{
 			name:   "the network disabled transition mode",
-			cfg:    Config{Passphrase: "password"},
+			cfg:    Config{SSID: "test", Passphrase: "password"},
 			labor:  labor{sae: saeByUs},
 			change: func(c *conn) { c.disableTransition() },
 			want:   capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, sae: saeByUs, noPSK: "the network disabled WPA3 transition mode"},
 		},
 		{
 			name:   "SAE keeps failing",
-			cfg:    Config{Passphrase: "password"},
+			cfg:    Config{SSID: "test", Passphrase: "password"},
 			labor:  labor{sae: saeByUs},
 			change: func(c *conn) { c.saeFailures, c.pskSince = maxSAEFailures, time.Now() },
 			want:   capabilities{ciphers: withBIP, mfpOptional: true, rsnOverriding: true, psk: true, sae: saeByUs, pskFirst: true, noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
 		{
 			name:  "the firmware joins",
-			cfg:   Config{Passphrase: "password"},
+			cfg:   Config{SSID: "test", Passphrase: "password"},
 			labor: labor{firmwareJoins: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it"},
 			want:  capabilities{ciphers: withBIP, psk: true, noSAE: "the driver authenticates in its firmware, which neither does SAE nor lets us do it", noPSK: "needs a passphrase of 8 to 63 characters, or the PSK"},
 		},
@@ -248,7 +253,7 @@ func TestSAEFallback(t *testing.T) {
 			pskFailed = result{ap: ap}
 			pskLasted = result{ap: ap, authorized: true, lasted: true}
 		)
-		c := &conn{avoids: make(map[string]time.Time), pmk: testPMK(), logf: t.Logf}
+		c := &conn{network: &network{pmk: testPMK()}, avoids: make(map[string]time.Time), logf: t.Logf}
 		step := func(res result, want bool) {
 			t.Helper()
 			c.finished(res)
@@ -285,7 +290,7 @@ func TestSAEFallback(t *testing.T) {
 
 func TestAvoids(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := &conn{avoids: make(map[string]time.Time)}
+		c := &conn{network: &network{}, avoids: make(map[string]time.Time)}
 		ap1, ap2, ap3 := net.HardwareAddr{1}, net.HardwareAddr{2}, net.HardwareAddr{3}
 		c.finished(result{ap: ap1, cause: causeAP})
 		c.finished(result{ap: ap2, cause: causeLocal}) // not the AP's fault

@@ -46,7 +46,7 @@ func startSAE(t *testing.T, ctx context.Context, apPassword string) *saeTest {
 // the AP's so that an attacker cannot make the two sides disagree.
 func TestNewSAENamesAKM(t *testing.T) {
 	ap, own := net.HardwareAddr{2, 0, 0, 0, 0, 0}, net.HardwareAddr{2, 0, 0, 0, 1, 0}
-	c := &conn{ssid: []byte("test"), password: []byte("password")}
+	c := &conn{network: &network{ssid: []byte("test"), password: []byte("password")}}
 	for _, tt := range []struct {
 		akm  *akm
 		want bool
