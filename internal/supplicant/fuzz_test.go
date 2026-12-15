@@ -29,6 +29,7 @@ func FuzzParseKeyFrame(f *testing.F) {
 func FuzzParseKeyData(f *testing.F) {
 	f.Add(append(bytes.Clone(apRSNE), gtkKDE(1, bytes.Repeat([]byte{0x47}, tkLen))...))
 	f.Add([]byte{elemVendor, 0, 0, 0})
+	f.Add(igtkKDE(4, [6]byte{1}, bytes.Repeat([]byte{0x49}, tkLen)))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		kd, err := parseKeyData(b)
 		if err != nil || kd.gtk == nil {
@@ -36,6 +37,9 @@ func FuzzParseKeyData(f *testing.F) {
 		}
 		if g := kd.gtk; g.index < 1 || g.index > 3 || len(g.key) != tkLen || isZero(g.key) {
 			t.Errorf("parseKeyData(%x): group key %d of %d bytes", b, g.index, len(g.key))
+		}
+		if g := kd.igtk; g != nil && (!g.isIGTK() || g.index > 5 || len(g.key) != tkLen || isZero(g.key)) {
+			t.Errorf("parseKeyData(%x): IGTK %d of %d bytes", b, g.index, len(g.key))
 		}
 	})
 }
@@ -68,7 +72,7 @@ func FuzzHandle(f *testing.F) {
 			if len(resp.reply) < keyHeaderLen {
 				t.Errorf("state %d: response without a reply", state)
 			}
-			if resp.pairwiseKey == nil && resp.groupKey == nil {
+			if resp.pairwiseKey == nil && resp.groupKeys == nil {
 				continue
 			}
 			if m, err := parseKeyFrame(frame); err != nil || ap.ptk == nil || !ap.ptk.verifies(m) {

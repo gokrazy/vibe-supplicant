@@ -104,12 +104,23 @@ func (p *ptk) verifies(f *keyFrame) bool {
 	return hmac.Equal(f.MIC[:], want[:])
 }
 
-// groupKey is the key the AP shares with all its stations,
-// for broadcast frames.
+// groupKey is a key the AP shares with all its stations:
+// the GTK, with which it encrypts broadcast data frames,
+// or the IGTK, with which it signs broadcast management frames
+// (with management frame protection).
 type groupKey struct {
-	index uint8 // 1 to 3; the AP alternates when it renews the key
+	index uint8 // 1 to 3 (GTK) or 4 to 5 (IGTK); the AP alternates when it renews the key
 	key   []byte
 	rsc   [6]byte // receive sequence counter: the kernel drops older frames
+}
+
+func (g *groupKey) isIGTK() bool { return g.index >= 4 }
+
+func (g *groupKey) String() string {
+	if g.isIGTK() {
+		return fmt.Sprintf("integrity group key %d", g.index)
+	}
+	return fmt.Sprintf("group key %d", g.index)
 }
 
 // keyData is what the key data of message 3/4 or group message 1/2,
@@ -117,11 +128,16 @@ type groupKey struct {
 type keyData struct {
 	rsnes [][]byte // RSN elements, as the AP sent them
 	gtk   *groupKey
+	igtk  *groupKey
 }
 
-// kdeGTK starts the body of the vendor-specific element that carries the GTK
-// (a "key data encapsulation", IEEE 802.11-2020, 12.7.2): 00-0F-AC 1.
-var kdeGTK = []byte{0x00, 0x0f, 0xac, 1}
+// Keys come in vendor-specific elements
+// ("key data encapsulation", IEEE 802.11-2020, 12.7.2),
+// whose body starts with one of these.
+var (
+	kdeGTK  = []byte{0x00, 0x0f, 0xac, 1}
+	kdeIGTK = []byte{0x00, 0x0f, 0xac, 9}
+)
 
 // parseKeyData parses decrypted key data.
 // Whoever sent it knows the PMK,
@@ -155,6 +171,15 @@ func parseKeyData(b []byte) (*keyData, error) {
 				return nil, err
 			}
 			kd.gtk = gtk
+		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeIGTK):
+			if kd.igtk != nil {
+				return nil, errors.New("more than one IGTK")
+			}
+			igtk, err := parseIGTK(e.body[len(kdeIGTK):])
+			if err != nil {
+				return nil, err
+			}
+			kd.igtk = igtk
 		}
 	}
 	return &kd, nil
@@ -177,6 +202,31 @@ func parseGTK(b []byte) (*groupKey, error) {
 	case isZero(g.key):
 		// Anyone could forge broadcast frames under it.
 		return nil, errors.New("GTK of all zeros")
+	}
+	return g, nil
+}
+
+// parseIGTK parses what follows the selector in an IGTK KDE:
+// the key's index (little endian), the packet number of the AP's last
+// protected frame, and the key.
+func parseIGTK(b []byte) (*groupKey, error) {
+	if len(b) != 2+6+tkLen {
+		return nil, fmt.Errorf("IGTK of %d bytes, want %d", len(b)-2-6, tkLen)
+	}
+	g := &groupKey{key: b[8:], rsc: [6]byte(b[2:8])}
+	// Deployed APs put junk into the index's high byte, or swap its bytes.
+	// Like wpa_supplicant and iwd, we accept those.
+	switch lo, hi := b[0], b[1]; {
+	case lo == 4 || lo == 5:
+		g.index = lo
+	case lo == 0 && (hi == 4 || hi == 5):
+		g.index = hi
+	default:
+		return nil, fmt.Errorf("IGTK with index %d, want 4 or 5", binary.LittleEndian.Uint16(b))
+	}
+	if isZero(g.key) {
+		// Anyone could forge broadcast management frames under it.
+		return nil, errors.New("IGTK of all zeros")
 	}
 	return g, nil
 }

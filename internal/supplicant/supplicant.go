@@ -30,6 +30,10 @@ type Config struct {
 	// which tells everyone in range which network we look for.
 	Hidden bool
 
+	// RequireMFP refuses APs with which
+	// we cannot use management frame protection.
+	RequireMFP bool
+
 	// EAPOLTransport is how EAPOL frames are exchanged:
 	// "nl80211", "packet" (a packet socket on the interface),
 	// or "" for what the driver supports. For testing.
@@ -274,7 +278,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
-	ap, err := c.chooseAP(bsses, maxAge)
+	ap, err := c.chooseAP(bsses, maxAge, capabilities{mfp: w.canMFP(), requireMFP: c.cfg.RequireMFP})
 	if err != nil {
 		return res, err
 	}
@@ -294,17 +298,24 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		c.logf("exchanging EAPOL frames via a packet socket")
 	}
 
-	c.logf("connecting to %v (%d MHz)", ap.bssid, ap.freqMHz)
-	if err := nl.connect(ap, ownRSNE, overNL80211); err != nil {
+	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
+	if err := nl.connect(ap, overNL80211); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
 	res.ap = ap.bssid
 	s := &session{
 		drv:  nl,
 		ap:   ap.bssid,
-		hs:   newHandshake(c.pmk, ap.bssid, ifi.HardwareAddr, ownRSNE, ap.rsnes[0]),
 		send: send,
 		logf: c.logf,
+		hs: &handshake{
+			pmk:    c.pmk,
+			aa:     ap.bssid,
+			spa:    ifi.HardwareAddr,
+			rsne:   ap.n.own,
+			apRSNE: ap.rsnes[0],
+			mfp:    ap.n.mfp,
+		},
 	}
 	err = s.run(ctx, events)
 	res.lasted = !s.authorizedAt.IsZero() && time.Since(s.authorizedAt) >= minSessionTime

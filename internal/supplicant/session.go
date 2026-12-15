@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -265,7 +266,8 @@ func (s *session) apply(resp *response) error {
 	}
 	// Our own mistakes only: the handshake hands out no such keys.
 	// wpa_supplicant 2.4 to 2.6 did, for a replayed message 3/4.
-	if resp.pairwiseKey != nil && isZero(resp.pairwiseKey) || resp.groupKey != nil && isZero(resp.groupKey.key) {
+	zero := func(g *groupKey) bool { return isZero(g.key) }
+	if resp.pairwiseKey != nil && isZero(resp.pairwiseKey) || slices.ContainsFunc(resp.groupKeys, zero) {
 		return leave(reasonUnspecified, local(errors.New("refusing to install a key of all zeros")))
 	}
 	if resp.pairwiseKey != nil {
@@ -274,11 +276,11 @@ func (s *session) apply(resp *response) error {
 		}
 		s.logf("installed the pairwise key")
 	}
-	if g := resp.groupKey; g != nil {
+	for _, g := range resp.groupKeys {
 		if err := s.drv.installGroupKey(g); err != nil {
-			return leave(reasonUnspecified, local(fmt.Errorf("installing the group key: %w", err)))
+			return leave(reasonUnspecified, local(fmt.Errorf("installing %v: %w", g, err)))
 		}
-		s.logf("installed group key %d", g.index)
+		s.logf("installed %v", g)
 	}
 	if resp.authorize {
 		if err := s.drv.authorize(s.ap); err != nil {

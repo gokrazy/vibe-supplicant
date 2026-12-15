@@ -318,7 +318,7 @@ func TestSessionZeroKey(t *testing.T) {
 	st := newSessionTest(t)
 	for _, resp := range []*response{
 		{pairwiseKey: make([]byte, tkLen)},
-		{groupKey: &groupKey{index: 1, key: make([]byte, tkLen)}},
+		{groupKeys: []*groupKey{{index: 1, key: make([]byte, tkLen)}}},
 	} {
 		if err := st.s.apply(resp); err == nil || causeOf(err) != causeLocal {
 			t.Errorf("apply(%+v) = %v, want an error on our side", resp, err)

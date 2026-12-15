@@ -183,7 +183,7 @@ func TestRecordedKeys(t *testing.T) {
 func TestRecordedHandshake(t *testing.T) {
 	r := recording
 	// On mac80211_hwsim, hostapd's RSN element is the same as ours.
-	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, ownRSNE, ownRSNE)
+	h := &handshake{pmk: unhex(t, r.pmk), aa: r.aa, spa: r.spa, rsne: ownRSNE, apRSNE: ownRSNE}
 	h.snonce, h.haveSNonce = recorded(t, r.msg2).Nonce, true
 	kck := &ptk{kck: unhex(t, r.kck)}
 	check := func(name string, got []byte, wantHex string) {
@@ -218,7 +218,7 @@ func TestRecordedHandshake(t *testing.T) {
 		replyInClear: true,
 		reply:        resp.reply,
 		pairwiseKey:  unhex(t, r.tk),
-		groupKey:     &groupKey{index: 1, key: unhex(t, r.gtk)},
+		groupKeys:    []*groupKey{{index: 1, key: unhex(t, r.gtk)}},
 		authorize:    true,
 	}
 	if diff := cmp.Diff(want, resp, cmp.AllowUnexported(response{}, groupKey{})); diff != "" {

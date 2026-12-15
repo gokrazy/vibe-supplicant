@@ -129,51 +129,62 @@ func (b *bss) signalString() string {
 	return fmt.Sprintf("%.0f dBm", float64(b.signal)/100)
 }
 
-// usable checks that we can join b.
-func (b *bss) usable() error {
+// negotiateWith negotiates with b.
+func negotiateWith(b *bss, can capabilities) (*negotiation, error) {
 	if len(b.rsnes) != 1 {
 		// None: an open network, or WEP or WPA1.
 		// Several: which one would the AP compare ours to?
-		return fmt.Errorf("%d RSN elements, want 1", len(b.rsnes))
+		return nil, fmt.Errorf("%d RSN elements, want 1", len(b.rsnes))
 	}
 	ri, err := parseRSNE(b.rsnes[0])
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return negotiate(ri)
+	return negotiate(ri, can)
+}
+
+// candidate is an AP we could join, and what we would use with it.
+type candidate struct {
+	*bss
+	n       *negotiation
+	avoided bool // failed recently
 }
 
 // chooseAP chooses among the scan results for ssid that we can join,
 // skipping results older than maxAge (not from our scan).
 // It prefers APs that did not fail recently (see conn.avoids),
 // then the strongest signal.
-func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration) (*bss, error) {
-	var best *bss
+func (c *conn) chooseAP(bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
+	var best *candidate
 	now := time.Now()
-	avoided := func(b *bss) bool { return now.Before(c.avoids[string(b.bssid)]) }
 	for _, b := range bsses {
 		if b.seenAgo > maxAge || !bytes.Equal(b.ssid, c.ssid) {
 			continue
 		}
-		if err := b.usable(); err != nil {
+		n, err := negotiateWith(b, can)
+		if err != nil {
 			c.logf("  %v: %v, skipping", b.bssid, err)
 			continue
 		}
+		cand := &candidate{bss: b, n: n, avoided: now.Before(c.avoids[string(b.bssid)])}
 		failed := ""
-		if avoided(b) {
+		if cand.avoided {
 			failed = " (failed recently)"
 		}
 		c.logf("  %v: %d MHz, signal %s%s", b.bssid, b.freqMHz, b.signalString(), failed)
-		switch {
-		case best == nil, avoided(best) && !avoided(b):
-			best = b
-		case avoided(b) != avoided(best):
-		case b.signal > best.signal:
-			best = b
+		if best == nil || cand.better(best) {
+			best = cand
 		}
 	}
 	if best == nil {
 		return nil, withCause(causeNoAP, fmt.Errorf("no suitable AP found for SSID %q", c.ssid))
 	}
 	return best, nil
+}
+
+func (a *candidate) better(b *candidate) bool {
+	if a.avoided != b.avoided {
+		return !a.avoided
+	}
+	return a.signal > b.signal
 }

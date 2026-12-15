@@ -49,7 +49,7 @@ func newTestPair(t testing.TB) (*testAP, *handshake) {
 		anonce: [nonceLen]byte{0xa},
 		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, 16), rsc: [6]byte{0x2a}},
 	}
-	return ap, newHandshake(ap.pmk, ap.addr, ap.sta, ownRSNE, apRSNE)
+	return ap, &handshake{pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apRSNE: apRSNE}
 }
 
 func (ap *testAP) message(info uint16) *keyFrame {
@@ -182,7 +182,7 @@ func TestHandshakes(t *testing.T) {
 	ap.receiveMessage2(resp.reply)
 
 	resp = mustHandle(t, sta, ap.message3())
-	want := &response{reply: resp.reply, replyInClear: true, pairwiseKey: ap.ptk.tk, groupKey: &ap.gtk, authorize: true}
+	want := &response{reply: resp.reply, replyInClear: true, pairwiseKey: ap.ptk.tk, groupKeys: []*groupKey{&ap.gtk}, authorize: true}
 	if diff := cmp.Diff(want, resp, cmpResponse); diff != "" {
 		t.Fatalf("response to message 3/4 mismatch (-want +got):\n%s", diff)
 	}
@@ -200,7 +200,7 @@ func TestHandshakes(t *testing.T) {
 	ap.gtk = groupKey{index: 2, key: bytes.Repeat([]byte{0x48}, 16), rsc: [6]byte{1, 2, 3, 4, 5, 6}}
 	g1 := ap.groupMessage1()
 	resp = mustHandle(t, sta, g1)
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKey: &ap.gtk}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
 		t.Fatalf("response to group message 1/2 mismatch (-want +got):\n%s", diff)
 	}
 	g2, err := parseKeyFrame(resp.reply)
@@ -258,7 +258,7 @@ func TestKeyReinstallation(t *testing.T) {
 	// A new group key under the index of the old one is a new key.
 	ap.gtk.key = bytes.Repeat([]byte{0x49}, 16)
 	resp := mustHandle(t, sta, ap.groupMessage1())
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKey: &ap.gtk}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
 		t.Errorf("response to group message 1/2 with a new key mismatch (-want +got):\n%s", diff)
 	}
 	noKeys("its retransmission", mustHandle(t, sta, ap.groupMessage1()))
@@ -267,7 +267,7 @@ func TestKeyReinstallation(t *testing.T) {
 	// the AP will use that index.
 	ap.gtk.index = 2
 	resp = mustHandle(t, sta, ap.groupMessage1())
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKey: &ap.gtk}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
 		t.Errorf("response to group message 1/2 with a new index mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -341,14 +341,14 @@ func TestForgedMessage1(t *testing.T) {
 	// After it, the keys in use stay.
 	mustHandle(t, sta, forged())
 	ap.gtk.index = 2
-	if resp := mustHandle(t, sta, ap.groupMessage1()); resp.groupKey == nil {
+	if resp := mustHandle(t, sta, ap.groupMessage1()); resp.groupKeys == nil {
 		t.Error("no group key from the group key handshake after a forged message 1/4")
 	}
 	// Our message 4/4 got lost: the AP retransmits message 3/4,
 	// and gets its reply, under the keys in use.
 	resp = mustHandle(t, sta, ap.message3())
 	m4, err := parseKeyFrame(resp.reply)
-	if err != nil || !ap.ptk.verifies(m4) || resp.pairwiseKey != nil || resp.groupKey != nil {
+	if err != nil || !ap.ptk.verifies(m4) || resp.pairwiseKey != nil || resp.groupKeys != nil {
 		t.Errorf("response to a retransmitted message 3/4 after a forged message 1/4: %+v (%v), want a message 4/4 and no keys", resp, err)
 	}
 	// And the AP can still renew the pairwise key.
@@ -434,6 +434,94 @@ func TestFrameEncryption(t *testing.T) {
 	handle(ap.message3(), encryptionUnknown, true)
 	handle(ap.message3(), encryptionUnknown, false)
 	handle(ap.message1(), encryptionUnknown, false)
+}
+
+func igtkKDE(index uint16, pn [6]byte, key []byte) []byte {
+	b := []byte{elemVendor, byte(4 + 2 + 6 + len(key)), 0x00, 0x0f, 0xac, 9, byte(index), byte(index >> 8)}
+	return append(append(b, pn[:]...), key...)
+}
+
+// With management frame protection,
+// the AP signs its broadcast management frames with the IGTK,
+// which comes with the group key.
+func TestIGTK(t *testing.T) {
+	ap, sta := newTestPair(t)
+	sta.mfp = true
+	igtk := &groupKey{index: 4, key: bytes.Repeat([]byte{0x49}, tkLen), rsc: [6]byte{7}}
+	kde := func() []byte { return igtkKDE(uint16(igtk.index), igtk.rsc, igtk.key) }
+
+	ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+	resp := mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), kde()))
+	want := &response{reply: resp.reply, replyInClear: true, pairwiseKey: ap.ptk.tk, groupKeys: []*groupKey{&ap.gtk, igtk}, authorize: true}
+	if diff := cmp.Diff(want, resp, cmpResponse); diff != "" {
+		t.Fatalf("response to message 3/4 mismatch (-want +got):\n%s", diff)
+	}
+
+	// Installing it again would let an attacker replay
+	// the AP's earlier management frames.
+	resp = mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), kde()))
+	if diff := cmp.Diff(&response{reply: resp.reply}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to a retransmitted message 3/4 mismatch (-want +got):\n%s", diff)
+	}
+
+	// A group key handshake without an IGTK: we keep the one we have.
+	ap.gtk.index = 2
+	resp = mustHandle(t, sta, ap.groupMessage1())
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to group message 1/2 mismatch (-want +got):\n%s", diff)
+	}
+	// And one that renews only the IGTK.
+	igtk = &groupKey{index: 5, key: bytes.Repeat([]byte{0x4a}, tkLen), rsc: [6]byte{8}}
+	resp = mustHandle(t, sta, ap.groupMessage1With(ap.gtkKDE(), kde()))
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{igtk}}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to group message 1/2 with a new IGTK mismatch (-want +got):\n%s", diff)
+	}
+
+	// Without management frame protection, an IGTK is not for us.
+	ap, sta = newTestPair(t)
+	ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+	resp = mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), kde()))
+	if len(resp.groupKeys) != 1 || resp.groupKeys[0].isIGTK() {
+		t.Errorf("group keys without management frame protection: %v, want only the GTK", resp.groupKeys)
+	}
+}
+
+func TestParseIGTK(t *testing.T) {
+	key := bytes.Repeat([]byte{0x49}, tkLen)
+	pn := [6]byte{1, 2, 3, 4, 5, 6}
+	for _, tt := range []struct {
+		name    string
+		kde     []byte
+		want    uint8
+		wantErr string
+	}{
+		{name: "index 4", kde: igtkKDE(4, pn, key), want: 4},
+		{name: "index 5", kde: igtkKDE(5, pn, key), want: 5},
+		{name: "junk in the high byte", kde: igtkKDE(0xab04, pn, key), want: 4},
+		{name: "bytes swapped", kde: igtkKDE(0x0500, pn, key), want: 5},
+		{name: "index 1", kde: igtkKDE(1, pn, key), wantErr: "index 1, want 4 or 5"},
+		{name: "index 6", kde: igtkKDE(6, pn, key), wantErr: "index 6"},
+		{name: "index 6, bytes swapped", kde: igtkKDE(0x0600, pn, key), wantErr: "index 1536"},
+		{name: "a longer key", kde: igtkKDE(4, pn, bytes.Repeat([]byte{1}, 32)), wantErr: "IGTK of 32 bytes"},
+		{name: "all zeros", kde: igtkKDE(4, pn, make([]byte, tkLen)), wantErr: "IGTK of all zeros"},
+		{name: "twice", kde: append(igtkKDE(4, pn, key), igtkKDE(5, pn, key)...), wantErr: "more than one IGTK"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			kd, err := parseKeyData(tt.kde)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseKeyData() = %v, want an error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(&groupKey{index: tt.want, key: key, rsc: pn}, kd.igtk, cmpResponse); diff != "" {
+				t.Errorf("IGTK mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestReplayCounter(t *testing.T) {
@@ -616,6 +704,10 @@ func TestFatal(t *testing.T) {
 			m.data = ap.wrap(ap.gtkKDE())
 			return ap.ptk.sign(m)
 		}, "key length 32"},
+		{"message 3/4 without an IGTK, with management frame protection", func(ap *testAP) []byte {
+			ap.station.mfp = true
+			return ap.message3()
+		}, "no IGTK"},
 		{"message 3/4 retransmitted with another ANonce", func(ap *testAP) []byte {
 			mustHandle(ap.t, ap.station, ap.message3())
 			ap.anonce[0]++
@@ -652,7 +744,7 @@ func TestTolerated(t *testing.T) {
 	m := ap.message(infoMIC | infoSecure | infoEncrypted | 2<<4)
 	m.KeyLength = tkLen
 	m.data = ap.wrap(ap.gtkKDE())
-	if resp := mustHandle(t, sta, ap.ptk.sign(m)); resp.groupKey == nil {
+	if resp := mustHandle(t, sta, ap.ptk.sign(m)); resp.groupKeys == nil {
 		t.Error("no group key from a group message 1/2 with a key index and a key length")
 	}
 
@@ -660,7 +752,7 @@ func TestTolerated(t *testing.T) {
 	ap.gtk.index = 1
 	unknown := []byte{elemVendor, 5, 0x00, 0x0f, 0xac, 99, 1}
 	resp := mustHandle(t, sta, ap.groupMessage1With(unknown, ap.gtkKDE(), []byte{7, 6, 1, 2, 3, 4, 5, 6}))
-	if resp.groupKey == nil {
+	if resp.groupKeys == nil {
 		t.Error("no group key from key data with elements we do not know")
 	}
 }

@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -78,12 +79,16 @@ func commandOf(t *testing.T, cmd uint8, do func(nl *nl80211) error) attrs {
 // the kernel ends it when we exit, however that happens.
 // The control port holds back everything but EAPOL frames
 // until we authorize the connection.
+// Without USE_MFP, the kernel protects no management frames,
+// whatever our RSN element says.
 func TestConnect(t *testing.T) {
 	ap := &bss{ssid: []byte("test"), bssid: net.HardwareAddr{2, 0, 0, 0, 0, 1}, freqMHz: 2437}
 	flag := []byte{}
+	required := binary.NativeEndian.AppendUint32(nil, unix.NL80211_MFP_REQUIRED)
 	for _, tt := range []struct {
 		name        string
 		overNL80211 bool
+		mfp         bool
 		want        attrs
 	}{
 		{name: "EAPOL via nl80211", overNL80211: true, want: attrs{
@@ -95,16 +100,23 @@ func TestConnect(t *testing.T) {
 			unix.NL80211_ATTR_SOCKET_OWNER: flag,
 			unix.NL80211_ATTR_CONTROL_PORT: flag,
 		}},
+		{name: "management frame protection", overNL80211: true, mfp: true, want: attrs{
+			unix.NL80211_ATTR_SOCKET_OWNER:              flag,
+			unix.NL80211_ATTR_USE_MFP:                   required,
+			unix.NL80211_ATTR_CONTROL_PORT:              flag,
+			unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211: flag,
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a := commandOf(t, unix.NL80211_CMD_CONNECT, func(nl *nl80211) error {
-				return nl.connect(ap, nil, tt.overNL80211)
+				return nl.connect(&candidate{bss: ap, n: &negotiation{mfp: tt.mfp}}, tt.overNL80211)
 			})
 			got := attrs{}
 			for _, typ := range []uint16{
 				unix.NL80211_ATTR_SOCKET_OWNER,
 				unix.NL80211_ATTR_CONTROL_PORT,
 				unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211,
+				unix.NL80211_ATTR_USE_MFP,
 			} {
 				if b, ok := a[typ]; ok {
 					got[typ] = append([]byte{}, b...)

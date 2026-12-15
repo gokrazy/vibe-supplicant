@@ -128,7 +128,7 @@ func TestChooseAP(t *testing.T) {
 				},
 				avoids: map[string]time.Time{string(net.HardwareAddr{2, 0, 0, 0, 0, tt.avoid}): time.Now().Add(time.Minute)},
 			}
-			got, err := c.chooseAP(tt.bsses, 10*time.Second)
+			got, err := c.chooseAP(tt.bsses, 10*time.Second, capabilities{})
 			if !strings.Contains(log.String(), tt.wantLog) {
 				t.Errorf("log %q does not contain %q", log.String(), tt.wantLog)
 			}

@@ -40,6 +40,7 @@ type handshake struct {
 	rsne []byte           // our RSN element, for message 2/4
 	// The AP's RSN element, from its beacon or probe response.
 	apRSNE []byte
+	mfp    bool // management frame protection: the AP sends an IGTK
 
 	// state
 	// The SNonce stays while a 4-way handshake is in progress (haveSNonce),
@@ -64,21 +65,18 @@ type handshake struct {
 	// get a station to do that by replaying message 3/4 or group message 1/2.
 	// mac80211 refuses to install the same key again (since Linux 4.14),
 	// but drivers that do not use it (brcmfmac) rely on us.
-	installedTK  []byte
-	installedGTK *groupKey
-}
-
-func newHandshake(pmk []byte, aa, spa net.HardwareAddr, rsne, apRSNE []byte) *handshake {
-	return &handshake{pmk: pmk, aa: aa, spa: spa, rsne: rsne, apRSNE: apRSNE}
+	installedTK   []byte
+	installedGTK  *groupKey
+	installedIGTK *groupKey
 }
 
 // response says what to do about a message, in this order:
 // send the reply, install the keys, authorize the connection.
 type response struct {
 	reply        []byte
-	replyInClear bool      // unencrypted, even if a pairwise key is installed
-	pairwiseKey  []byte    // nil: none
-	groupKey     *groupKey // nil: none
+	replyInClear bool        // unencrypted, even if a pairwise key is installed
+	pairwiseKey  []byte      // nil: none
+	groupKeys    []*groupKey // GTK and IGTK, unless installed already
 	authorize    bool
 }
 
@@ -199,6 +197,9 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	if err == nil {
 		err = h.checkRSNEs(kd.rsnes)
 	}
+	if err == nil && h.mfp && kd.igtk == nil {
+		err = fatalf(reasonUnspecified, "no IGTK, although we negotiated management frame protection")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("message 3/4: %w", err)
 	}
@@ -206,7 +207,7 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	// the AP starts to decrypt only once it has seen it.
 	resp := &response{
 		reply:     h.ptk.sign(h.replyTo(msg, infoPairwise|infoSecure)),
-		groupKey:  h.newGroupKey(kd.gtk),
+		groupKeys: h.newGroupKeys(kd),
 		authorize: !h.authorized,
 	}
 	if subtle.ConstantTimeCompare(h.installedTK, h.ptk.tk) != 1 {
@@ -217,13 +218,23 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 	return resp, nil
 }
 
-// newGroupKey returns gtk unless it is the installed one (see installedTK).
-func (h *handshake) newGroupKey(gtk *groupKey) *groupKey {
-	if old := h.installedGTK; old != nil && old.index == gtk.index && subtle.ConstantTimeCompare(old.key, gtk.key) == 1 {
-		return nil
+// newGroupKeys returns the group keys in kd
+// that are not the installed ones (see installedTK).
+func (h *handshake) newGroupKeys(kd *keyData) []*groupKey {
+	var keys []*groupKey
+	add := func(installed **groupKey, g *groupKey) {
+		old := *installed
+		if g == nil || old != nil && old.index == g.index && subtle.ConstantTimeCompare(old.key, g.key) == 1 {
+			return
+		}
+		*installed = g
+		keys = append(keys, g)
 	}
-	h.installedGTK = gtk
-	return gtk
+	add(&h.installedGTK, kd.gtk)
+	if h.mfp {
+		add(&h.installedIGTK, kd.igtk)
+	}
+	return keys
 }
 
 // Group message 1/2 needs no check of encryption: whoever can forge its MIC can also encrypt.
@@ -242,9 +253,10 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("group message 1/2: %w", err)
 	}
+	// Without an IGTK, we keep the one we have, like wpa_supplicant.
 	return &response{
-		reply:    h.ptk.sign(h.replyTo(msg, infoSecure)),
-		groupKey: h.newGroupKey(kd.gtk),
+		reply:     h.ptk.sign(h.replyTo(msg, infoSecure)),
+		groupKeys: h.newGroupKeys(kd),
 	}, nil
 }
 

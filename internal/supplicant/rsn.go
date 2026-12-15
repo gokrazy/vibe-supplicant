@@ -16,19 +16,25 @@ type rsnInfo struct {
 	pairwise     []uint32
 	akms         []uint32
 	capabilities uint16
+	mgmt         uint32 // the cipher for broadcast management frames (0: not named)
 }
 
 const (
 	// Suite selectors: the OUI 00-0F-AC (IEEE 802.11) and a number.
-	cipherCCMP = 0x000fac04
-	akmPSK     = 0x000fac02
+	cipherCCMP    = 0x000fac04
+	cipherBIPCMAC = 0x000fac06 // the default for broadcast management frames
+	akmPSK        = 0x000fac02
 
 	rsnCapMFPRequired = 1 << 6 // management frame protection
+	rsnCapMFPCapable  = 1 << 7
+
+	pmkidLen = 16
 )
 
 // parseRSNE parses an RSN element. Its fields, in order:
 // version, group cipher, pairwise ciphers (a count and a list),
-// AKMs (likewise), capabilities, and more that we do not use.
+// AKMs (likewise), capabilities, PMKIDs (likewise; we skip them),
+// group management cipher. The fields after the AKMs are optional.
 // Counts are little endian; we read suites as big endian numbers.
 func parseRSNE(raw []byte) (*rsnInfo, error) {
 	if len(raw) < 2 || raw[0] != elemRSN || int(raw[1]) != len(raw)-2 {
@@ -44,7 +50,34 @@ func parseRSNE(raw []byte) (*rsnInfo, error) {
 	if len(r.b) > 0 {
 		ri.capabilities = r.uint16()
 	}
+	if len(r.b) > 0 {
+		r.take(int(r.uint16()) * pmkidLen)
+	}
+	if len(r.b) > 0 {
+		ri.mgmt = r.suite()
+	}
 	return ri, r.err
+}
+
+// marshalRSNE is the inverse of parseRSNE.
+func marshalRSNE(ri *rsnInfo) []byte {
+	b := []byte{elemRSN, 0, 1, 0} // the length follows below; version 1
+	b = binary.BigEndian.AppendUint32(b, ri.group)
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(ri.pairwise)))
+	for _, c := range ri.pairwise {
+		b = binary.BigEndian.AppendUint32(b, c)
+	}
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(ri.akms)))
+	for _, a := range ri.akms {
+		b = binary.BigEndian.AppendUint32(b, a)
+	}
+	b = binary.LittleEndian.AppendUint16(b, ri.capabilities)
+	if ri.mgmt != 0 {
+		b = append(b, 0, 0) // no PMKIDs
+		b = binary.BigEndian.AppendUint32(b, ri.mgmt)
+	}
+	b[1] = byte(len(b) - 2)
+	return b
 }
 
 // rsneReader reads the fields of an RSN element in order.
@@ -75,29 +108,68 @@ func (r *rsneReader) suites() []uint32 {
 	return l
 }
 
-// ownRSNE is our RSN element.
-// It goes into the association request and into message 2/4,
-// and says what we chose: WPA2-PSK with CCMP, which is all we can do.
-var ownRSNE = []byte{
-	elemRSN, 20,
-	1, 0, // version 1
-	0x00, 0x0f, 0xac, 4, // group cipher: CCMP
-	1, 0, 0x00, 0x0f, 0xac, 4, // 1 pairwise cipher: CCMP
-	1, 0, 0x00, 0x0f, 0xac, 2, // 1 AKM: PSK
-	0, 0, // capabilities: none
+// negotiation is what we chose for an AP,
+// from what its RSN element offers and what we can do.
+type negotiation struct {
+	mfp bool   // management frame protection (IEEE 802.11-2020, 12.6.3)
+	own []byte // our RSN element, which tells the AP what we chose
 }
 
-// negotiate checks that the AP offers what ownRSNE says.
-func negotiate(ri *rsnInfo) error {
+func (n *negotiation) String() string {
+	if n.mfp {
+		return "PSK, management frame protection"
+	}
+	return "PSK"
+}
+
+// capabilities is what we can do, apart from what an AP offers.
+type capabilities struct {
+	mfp        bool // the driver can do management frame protection
+	requireMFP bool // Config.RequireMFP
+}
+
+// negotiate chooses what to use with an AP,
+// or says why we cannot join it.
+// All we can do is WPA2-PSK with CCMP.
+//
+// Like iwd, we use management frame protection whenever the AP and the driver
+// can do it, not only when the AP requires it.
+// With Config.RequireMFP, we refuse an AP with which we cannot use it,
+// like wpa_supplicant with ieee80211w=2.
+func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 	switch {
 	case ri.group != cipherCCMP:
-		return fmt.Errorf("group cipher %08x, want CCMP", ri.group)
+		return nil, fmt.Errorf("group cipher %08x, want CCMP", ri.group)
 	case !slices.Contains(ri.pairwise, cipherCCMP):
-		return fmt.Errorf("pairwise ciphers %08x: no CCMP", ri.pairwise)
+		return nil, fmt.Errorf("pairwise ciphers %08x: no CCMP", ri.pairwise)
 	case !slices.Contains(ri.akms, akmPSK):
-		return fmt.Errorf("authentication methods %08x: no PSK", ri.akms)
-	case ri.capabilities&rsnCapMFPRequired != 0:
-		return errors.New("requires management frame protection")
+		return nil, fmt.Errorf("authentication methods %08x: no PSK", ri.akms)
 	}
-	return nil
+	required := ri.capabilities&rsnCapMFPRequired != 0
+	capable := ri.capabilities&rsnCapMFPCapable != 0
+	bip := ri.mgmt == 0 || ri.mgmt == cipherBIPCMAC
+	n := &negotiation{mfp: capable && bip && can.mfp}
+	switch {
+	case required && !capable:
+		return nil, errors.New("requires management frame protection, but is not capable of it (invalid RSN capabilities)")
+	case required && !bip:
+		return nil, fmt.Errorf("requires management frame protection with cipher %08x, want BIP-CMAC-128", ri.mgmt)
+	case required && !can.mfp:
+		return nil, errors.New("requires management frame protection, which the driver does not support")
+	case can.requireMFP && !capable:
+		return nil, errors.New("does not offer management frame protection, which the configuration requires")
+	case can.requireMFP && !n.mfp:
+		return nil, errors.New("offers management frame protection only in a way that we or the driver cannot do, and the configuration requires it")
+	}
+	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{akmPSK}}
+	if n.mfp {
+		own.capabilities |= rsnCapMFPCapable
+		own.mgmt = cipherBIPCMAC
+	}
+	// Like wpa_supplicant, we require what the AP requires.
+	if n.mfp && (required || can.requireMFP) {
+		own.capabilities |= rsnCapMFPRequired
+	}
+	n.own = marshalRSNE(own)
+	return n, nil
 }

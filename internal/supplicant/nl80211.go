@@ -178,7 +178,11 @@ func completeDump(dump func() ([]genetlink.Message, []netlink.Message, error)) (
 // wiphyInfo is what we need to know about a WiFi device.
 type wiphyInfo struct {
 	features extFeatures // NL80211_EXT_FEATURE_*
+	ciphers  []uint32    // the cipher suites the driver supports
 }
+
+// canMFP reports whether the driver can do management frame protection.
+func (w *wiphyInfo) canMFP() bool { return slices.Contains(w.ciphers, cipherBIPCMAC) }
 
 type extFeatures []byte
 
@@ -204,6 +208,9 @@ func (nl *nl80211) wiphy() (*wiphyInfo, error) {
 		}
 		if b, ok := a[unix.NL80211_ATTR_EXT_FEATURES]; ok {
 			w.features = b
+		}
+		for b := a[unix.NL80211_ATTR_CIPHER_SUITES]; len(b) >= 4; b = b[4:] {
+			w.ciphers = append(w.ciphers, binary.NativeEndian.Uint32(b))
 		}
 	}
 	return &w, nil
@@ -322,7 +329,7 @@ func eventFromMessage(m genetlink.Message, ifindex uint32) (event, bool) {
 // With overNL80211, the EAPOL frames of the connection
 // arrive as NL80211_CMD_CONTROL_PORT_FRAME events,
 // on the network interface otherwise.
-func (nl *nl80211) connect(ap *bss, rsne []byte, overNL80211 bool) error {
+func (nl *nl80211) connect(ap *candidate, overNL80211 bool) error {
 	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
 		ae.Flag(unix.NL80211_ATTR_SOCKET_OWNER, true)
 		ae.Bytes(unix.NL80211_ATTR_SSID, ap.ssid)
@@ -334,7 +341,10 @@ func (nl *nl80211) connect(ap *bss, rsne []byte, overNL80211 bool) error {
 		ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, cipherCCMP)
 		ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, cipherCCMP)
 		ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, akmPSK)
-		ae.Bytes(unix.NL80211_ATTR_IE, rsne)
+		ae.Bytes(unix.NL80211_ATTR_IE, ap.n.own)
+		if ap.n.mfp {
+			ae.Uint32(unix.NL80211_ATTR_USE_MFP, unix.NL80211_MFP_REQUIRED)
+		}
 		// Until we say otherwise (authorize), let only EAPOL frames pass.
 		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT, true)
 		ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211, overNL80211)
@@ -383,15 +393,20 @@ func (nl *nl80211) installPairwiseKey(ap net.HardwareAddr, tk []byte) error {
 	})
 }
 
-// installGroupKey hands the kernel the key
-// with which the AP encrypts broadcast frames.
-// Stations only receive with it:
+// installGroupKey hands the kernel a key
+// with which the AP protects broadcast frames:
+// data frames (GTK) or management frames (IGTK).
+// Stations only receive with them:
 // our own broadcast frames go to the AP, under the pairwise key.
 func (nl *nl80211) installGroupKey(g *groupKey) error {
+	cipher := uint32(cipherCCMP)
+	if g.isIGTK() {
+		cipher = cipherBIPCMAC
+	}
 	return nl.command(unix.NL80211_CMD_NEW_KEY, func(ae *netlink.AttributeEncoder) {
 		ae.Nested(unix.NL80211_ATTR_KEY, func(ae *netlink.AttributeEncoder) error {
 			ae.Uint32(unix.NL80211_KEY_TYPE, unix.NL80211_KEYTYPE_GROUP)
-			ae.Uint32(unix.NL80211_KEY_CIPHER, cipherCCMP)
+			ae.Uint32(unix.NL80211_KEY_CIPHER, cipher)
 			ae.Uint8(unix.NL80211_KEY_IDX, g.index)
 			ae.Bytes(unix.NL80211_KEY_DATA, g.key)
 			// Frames with a lower packet number are replays.
