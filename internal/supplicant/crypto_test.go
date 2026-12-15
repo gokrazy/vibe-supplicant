@@ -176,6 +176,54 @@ func TestRecordedKeys(t *testing.T) {
 	}
 }
 
+// TestRecordedHandshake answers hostapd's messages with wpa_supplicant's SNonce
+// and expects wpa_supplicant's replies,
+// except for the EAPOL version (wpa_supplicant sends 1, we echo the AP's 2)
+// and hence the MIC.
+func TestRecordedHandshake(t *testing.T) {
+	r := recording
+	h := newHandshake(unhex(t, r.pmk), r.aa, r.spa, rsne)
+	h.snonce = recorded(t, r.msg2).Nonce
+	kck := &ptk{kck: unhex(t, r.kck)}
+	check := func(name string, got []byte, wantHex string) {
+		t.Helper()
+		f, err := parseKeyFrame(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !kck.verifies(f) {
+			t.Errorf("message %s: MIC does not verify with the recorded KCK", name)
+		}
+		want := unhex(t, wantHex)
+		want[0] = 2
+		copy(want[micOffset:micOffset+micLen], got[micOffset:])
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("message %s mismatch (-want +got):\n%s", name, diff)
+		}
+	}
+
+	resp, err := h.handle(unhex(t, r.msg1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("2/4", resp.reply, r.msg2)
+
+	resp, err = h.handle(unhex(t, r.msg3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("4/4", resp.reply, r.msg4)
+	want := &response{
+		reply:       resp.reply,
+		pairwiseKey: unhex(t, r.tk),
+		groupKey:    &groupKey{index: 1, key: unhex(t, r.gtk)},
+		authorize:   true,
+	}
+	if diff := cmp.Diff(want, resp, cmp.AllowUnexported(response{}, groupKey{})); diff != "" {
+		t.Errorf("response to message 3/4 mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestParseKeyFrame(t *testing.T) {
 	m1 := unhex(t, recording.msg1)
 	// Short frames are padded to the minimum size of an Ethernet frame.

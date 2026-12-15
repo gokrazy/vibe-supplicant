@@ -25,3 +25,41 @@ func FuzzParseKeyFrame(f *testing.F) {
 		}
 	})
 }
+
+// FuzzHandle feeds a frame to a handshake in one of three states:
+// new, after message 1/4, and after a completed 4-way handshake.
+// Whatever the frame is, handle must not panic,
+// and must not hand out keys for a frame the AP did not sign.
+func FuzzHandle(f *testing.F) {
+	seedFrames(f)
+	ap, sta := newTestPair(f)
+	m1 := ap.message1()
+	f.Add(m1)
+	ap.receiveMessage2(mustHandle(f, sta, m1).reply)
+	f.Add(ap.message3())
+	f.Add(ap.groupMessage1())
+	f.Fuzz(func(t *testing.T, frame []byte) {
+		for state := range 3 {
+			ap, sta := newTestPair(t)
+			if state >= 1 {
+				ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			}
+			if state >= 2 {
+				mustHandle(t, sta, ap.message3())
+			}
+			resp, err := sta.handle(frame)
+			if err != nil {
+				continue
+			}
+			if len(resp.reply) < keyHeaderLen {
+				t.Errorf("state %d: response without a reply", state)
+			}
+			if resp.pairwiseKey == nil && resp.groupKey == nil {
+				continue
+			}
+			if m, err := parseKeyFrame(frame); err != nil || ap.ptk == nil || !ap.ptk.verifies(m) {
+				t.Errorf("state %d: keys from a frame without a valid MIC", state)
+			}
+		}
+	})
+}

@@ -19,7 +19,7 @@ type keyHeader struct {
 	Type          uint8  // 3: EAPOL-Key
 	Length        uint16 // of what follows this field
 	Descriptor    uint8  // 2: RSN
-	Info          uint16 // says which message this is
+	Info          uint16 // says which message this is, see below
 	KeyLength     uint16
 	ReplayCounter uint64 // the AP counts, we echo
 	Nonce         [nonceLen]byte
@@ -43,6 +43,14 @@ const (
 	descriptorRSN = 2
 	keyHeaderLen  = 99 // binary.Size(keyHeader{})
 	micOffset     = 81
+
+	infoHMACSHA1  = 2       // MIC is HMAC-SHA1, key data is AES-wrapped
+	infoPairwise  = 1 << 3  // 4-way handshake (not group key handshake)
+	infoInstall   = 1 << 6  // install the pairwise key
+	infoAck       = 1 << 7  // the AP expects a reply
+	infoMIC       = 1 << 8  // the frame has a MIC
+	infoSecure    = 1 << 9  // the keys are in place (or about to be)
+	infoEncrypted = 1 << 12 // the key data is encrypted
 )
 
 func parseKeyFrame(b []byte) (*keyFrame, error) {
@@ -69,6 +77,13 @@ func (f *keyFrame) marshal() []byte {
 	return append(b, f.data...)
 }
 
+// sign returns the frame with its MIC.
+func (p *ptk) sign(f *keyFrame) []byte {
+	f.MIC = [micLen]byte{}
+	f.MIC = mic(p.kck, f.marshal())
+	return f.marshal()
+}
+
 // verifies reports whether the sender of a received frame knows p,
 // and with it the PMK.
 // The MIC covers the bytes as received,
@@ -85,6 +100,7 @@ func (p *ptk) verifies(f *keyFrame) bool {
 type groupKey struct {
 	index uint8 // 1 to 3; the AP alternates when it renews the key
 	key   []byte
+	rsc   [6]byte // receive sequence counter: the kernel drops older frames
 }
 
 // findGroupKey finds the group key in decrypted key data,
