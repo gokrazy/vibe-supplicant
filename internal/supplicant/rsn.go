@@ -124,8 +124,9 @@ func (n *negotiation) String() string {
 
 // capabilities is what we can do, apart from what an AP offers.
 type capabilities struct {
-	mfp        bool // the driver can do management frame protection
-	requireMFP bool // Config.RequireMFP
+	mfp         bool // the driver can do management frame protection
+	mfpOptional bool // see labor.mfpOptional
+	requireMFP  bool // Config.RequireMFP
 }
 
 // negotiate chooses what to use with an AP,
@@ -133,7 +134,7 @@ type capabilities struct {
 // All we can do is WPA2 with a passphrase and CCMP.
 //
 // Like iwd, we use management frame protection whenever the AP and the driver
-// can do it, not only when the AP requires it.
+// can do it, not only when the AP requires it (but see labor.mfpOptional).
 // With Config.RequireMFP, we refuse an AP with which we cannot use it,
 // like wpa_supplicant with ieee80211w=2.
 func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
@@ -150,7 +151,8 @@ func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 	required := ri.capabilities&rsnCapMFPRequired != 0
 	capable := ri.capabilities&rsnCapMFPCapable != 0
 	bip := ri.mgmt == 0 || ri.mgmt == cipherBIPCMAC
-	n := &negotiation{akm: akms[i], mfp: capable && bip && can.mfp}
+	possible := capable && bip && can.mfp
+	n := &negotiation{akm: akms[i], mfp: possible && (required || can.mfpOptional || can.requireMFP)}
 	switch {
 	case required && !capable:
 		return nil, errors.New("requires management frame protection, but is not capable of it (invalid RSN capabilities)")
@@ -160,7 +162,7 @@ func negotiate(ri *rsnInfo, can capabilities) (*negotiation, error) {
 		return nil, errors.New("requires management frame protection, which the driver does not support")
 	case can.requireMFP && !capable:
 		return nil, errors.New("does not offer management frame protection, which the configuration requires")
-	case can.requireMFP && !n.mfp:
+	case can.requireMFP && !possible:
 		return nil, errors.New("offers management frame protection only in a way that we or the driver cannot do, and the configuration requires it")
 	}
 	own := &rsnInfo{group: cipherCCMP, pairwise: []uint32{cipherCCMP}, akms: []uint32{n.akm.suite}}

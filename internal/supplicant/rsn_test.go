@@ -102,7 +102,9 @@ func TestNegotiate(t *testing.T) {
 	mfp := func(capabilities byte) *negotiation {
 		return &negotiation{akm: akmPSK, mfp: true, own: unhex(t, fmt.Sprintf("301a0100000fac040100000fac040100000fac02%02x000000000fac06", capabilities))}
 	}
-	driver := capabilities{mfp: true}
+	driver := capabilities{mfp: true, mfpOptional: true}
+	// A driver whose firmware joins.
+	fullMAC := capabilities{mfp: true}
 	for _, tt := range []struct {
 		name    string
 		ri      *rsnInfo
@@ -134,7 +136,11 @@ func TestNegotiate(t *testing.T) {
 		{name: "MFP required with BIP-GMAC-256", ri: ap(func(ri *rsnInfo) { ri.capabilities, ri.mgmt = 0x00c0, gmac }), can: driver, wantErr: "want BIP-CMAC-128"},
 		{name: "MFP required, but not capable", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0040 }), can: driver, wantErr: "invalid RSN capabilities"},
 
-		{name: "we require MFP, the AP offers it", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{mfp: true, requireMFP: true}, want: mfp(0xc0)},
+		{name: "MFP offered, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: fullMAC, want: plain},
+		{name: "MFP required, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x00c0 }), can: fullMAC, want: mfp(0xc0)},
+		{name: "we require MFP, the firmware joins", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{mfp: true, requireMFP: true}, want: mfp(0xc0)},
+
+		{name: "we require MFP, the AP offers it", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{mfp: true, mfpOptional: true, requireMFP: true}, want: mfp(0xc0)},
 		{name: "we require MFP, the AP does not offer it", ri: ap(func(*rsnInfo) {}), can: capabilities{mfp: true, requireMFP: true}, wantErr: "does not offer management frame protection"},
 		{name: "we require MFP, the driver cannot", ri: ap(func(ri *rsnInfo) { ri.capabilities = 0x0080 }), can: capabilities{requireMFP: true}, wantErr: "the configuration requires it"},
 	} {

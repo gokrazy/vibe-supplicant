@@ -14,6 +14,31 @@ import (
 // scan results have the elements of beacons,
 // notifications have management frames.
 
+func FuzzWiphy(f *testing.F) {
+	f.Add(encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
+		ae.Uint32(unix.NL80211_ATTR_FEATURE_FLAGS, unix.NL80211_FEATURE_SAE)
+		ae.Bytes(unix.NL80211_ATTR_EXT_FEATURES, []byte{0xff, 1})
+		ae.Bytes(unix.NL80211_ATTR_CIPHER_SUITES, []byte{4, 0xac, 0x0f, 0, 6, 0xac})
+		ae.Uint8(unix.NL80211_ATTR_MAX_NUM_SCAN_SSIDS, 4)
+		ae.Nested(unix.NL80211_ATTR_SUPPORTED_COMMANDS, func(nae *netlink.AttributeEncoder) error {
+			nae.Uint32(1, unix.NL80211_CMD_AUTHENTICATE)
+			return nil
+		})
+	}))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		a, err := parseAttrs(b)
+		if err != nil {
+			return
+		}
+		var w wiphyInfo
+		if w.add(a) != nil {
+			return
+		}
+		// What decides how we connect.
+		w.canMFP()
+	})
+}
+
 // eventFromMessage takes only the notifications for our interface,
 // and an EAPOL frame keeps the frame and the sender that the message has.
 func FuzzEventFromMessage(f *testing.F) {

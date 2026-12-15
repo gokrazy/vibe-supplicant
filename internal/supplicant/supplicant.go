@@ -296,13 +296,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
-	overNL80211 := w.features.has(unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211)
-	switch c.cfg.EAPOLTransport {
-	case "nl80211":
-		overNL80211 = true
-	case "packet":
-		overNL80211 = false
-	}
+	labor := newLabor(w, nl, c.cfg)
 
 	c.logf("scanning for SSID %q", c.ssid)
 	probe := []byte{}
@@ -317,7 +311,11 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err != nil {
 		return res, err
 	}
-	ap, err := c.chooseAP(bsses, maxAge, capabilities{mfp: w.canMFP(), requireMFP: c.cfg.RequireMFP})
+	ap, err := c.chooseAP(bsses, maxAge, capabilities{
+		mfp:         w.canMFP(),
+		mfpOptional: labor.mfpOptional(),
+		requireMFP:  c.cfg.RequireMFP,
+	})
 	if err != nil {
 		return res, err
 	}
@@ -325,7 +323,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	send := func(frame []byte, inClear bool) error {
 		return nl.sendEAPOL(ap.bssid, frame, inClear)
 	}
-	if !overNL80211 {
+	if !labor.eapolOverNL80211 {
 		// Before we connect, so that no frame gets lost.
 		p, err := listenEAPOL(ifi)
 		if err != nil {
@@ -337,11 +335,11 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		c.logf("exchanging EAPOL frames via a packet socket")
 	}
 
-	if ap.n.mfp && nl.saQueryErr != nil {
-		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", nl.saQueryErr)
+	if ap.n.mfp && labor.saQueryErr != nil {
+		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", labor.saQueryErr)
 	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
-	if err := nl.connect(ap, overNL80211); err != nil {
+	if err := nl.connect(ap, labor.eapolOverNL80211); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
 	res.ap = ap.bssid
@@ -351,7 +349,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		send:       send,
 		logf:       c.logf,
 		authorized: func() { c.setOperstate(linkModeDormant, operUp) },
-		saQuery:    ap.n.mfp && nl.saQueryErr == nil,
+		saQuery:    ap.n.mfp && labor.asksSAQuery(),
 		hs: &handshake{
 			akm:    ap.n.akm,
 			pmk:    c.pmk,

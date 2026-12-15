@@ -185,6 +185,15 @@ func completeDump(dump func() ([]genetlink.Message, []netlink.Message, error)) (
 type wiphyInfo struct {
 	features extFeatures // NL80211_EXT_FEATURE_*
 	ciphers  []uint32    // the cipher suites the driver supports
+	commands []uint32    // NL80211_CMD_* the driver implements
+}
+
+// softMAC reports whether the kernel (mac80211) authenticates and associates
+// for this driver, rather than the WiFi chip's firmware.
+// Like iwd, we go by the commands the driver implements.
+func (w *wiphyInfo) softMAC() bool {
+	return slices.Contains(w.commands, unix.NL80211_CMD_AUTHENTICATE) &&
+		slices.Contains(w.commands, unix.NL80211_CMD_ASSOCIATE)
 }
 
 // canMFP reports whether the driver can do management frame protection.
@@ -212,14 +221,31 @@ func (nl *nl80211) wiphy() (*wiphyInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		if b, ok := a[unix.NL80211_ATTR_EXT_FEATURES]; ok {
-			w.features = b
-		}
-		for b := a[unix.NL80211_ATTR_CIPHER_SUITES]; len(b) >= 4; b = b[4:] {
-			w.ciphers = append(w.ciphers, binary.NativeEndian.Uint32(b))
+		if err := w.add(a); err != nil {
+			return nil, err
 		}
 	}
 	return &w, nil
+}
+
+// add adds the attributes of one message of a split wiphy dump.
+func (w *wiphyInfo) add(a attrs) error {
+	if b, ok := a[unix.NL80211_ATTR_EXT_FEATURES]; ok {
+		w.features = b
+	}
+	for b := a[unix.NL80211_ATTR_CIPHER_SUITES]; len(b) >= 4; b = b[4:] {
+		w.ciphers = append(w.ciphers, binary.NativeEndian.Uint32(b))
+	}
+	cmds, err := netlink.UnmarshalAttributes(a[unix.NL80211_ATTR_SUPPORTED_COMMANDS])
+	if err != nil {
+		return err
+	}
+	for _, c := range cmds {
+		if len(c.Data) == 4 {
+			w.commands = append(w.commands, binary.NativeEndian.Uint32(c.Data))
+		}
+	}
+	return nil
 }
 
 // attrs holds the top-level attributes of a netlink message, by type.
