@@ -37,6 +37,8 @@
 #   PSK_HEX=1       give the station the PSK as 64 hexadecimal digits
 #   HIDDEN=1        make the station probe for the SSID
 #                   (for an AP with ignore_broadcast_ssid=1)
+#   OPEN=1          the AP has no encryption,
+#                   and the station is configured for an open network
 #   NETWORKS=<n>    vibesup knows n+1 networks:
 #                   first n hidden ones that are not around, then the AP's;
 #                   it must scan for all and connect to the last.
@@ -286,6 +288,7 @@ EOF
 		[ "$EAP" = tls ] && echo 'tls_flags=[ENABLE-TLSv1.3]' >> "$LOGS/hostapd.conf"
 	fi
 fi
+[ "${OPEN:-0}" = 1 ] && echo wpa=0 >> "$LOGS/hostapd.conf"
 printf '%s\n' "${HOSTAPD_EXTRA:-}" >> "$LOGS/hostapd.conf"
 if [ "$ROAM" = 1 ]; then
 	printf 'bridge=brhwsim\nokc=1\n' >> "$LOGS/hostapd.conf"
@@ -302,6 +305,11 @@ wpa_supplicant_conf() {
 	WPAS_NETWORK=${WPAS_NETWORK:-${WPAS_REFERENCE:-}}
 	[ "$HIDDEN" = 1 ] && WPAS_NETWORK="$WPAS_NETWORK
 	scan_ssid=1"
+	if [ "${OPEN:-0}" = 1 ]; then
+		# Nothing of WPAS_NETWORK applies: it is about keys.
+		printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' "$SSID"
+		return
+	fi
 	if [ -z "$EAP" ]; then
 		psk="\"$TRY_PASSPHRASE\""
 		[ "${PSK_HEX:-0}" = 1 ] && psk=$TRY_PASSPHRASE # unquoted: hexadecimal digits
@@ -361,6 +369,11 @@ start_station() {
 			)
 			network=-config=$LOGS/networks.json
 			flags=${flags# -hidden}
+			passphrase=
+		fi
+		if [ "${OPEN:-0}" = 1 ]; then
+			printf '{"ssid": "%s"}\n' "$SSID" > "$LOGS/open.json"
+			network=-config=$LOGS/open.json
 			passphrase=
 		fi
 		in_ns env PASSPHRASE="$passphrase" "$GOBIN/vibesup" -interface="$STA_DEV" "$network" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
@@ -652,7 +665,7 @@ echo "=== keys installed on the station's radio"
 ap_keys=$(grep -oE 'TK - hexdump\(len=(16|32)\):( [0-9a-f]{2})+' "$LOGS/hostapd.log" |
 	sed -e 's/.*://' -e 's/ //g' | sort -u)
 n=0
-for f in $(sudo sh -c "ls /sys/kernel/debug/ieee80211/$STA_PHY/keys/*/key"); do
+for f in $(sudo sh -c "ls /sys/kernel/debug/ieee80211/$STA_PHY/keys/*/key 2>/dev/null"); do
 	key=$(sudo cat "$f")
 	n=$((n + 1))
 	if [ -z "$(echo "$key" | tr -d 0)" ]; then
@@ -662,7 +675,11 @@ for f in $(sudo sh -c "ls /sys/kernel/debug/ieee80211/$STA_PHY/keys/*/key"); do
 	fi
 done
 echo "$n keys installed"
-[ "$n" -ge 2 ] || fail "expected at least a pairwise and a group key"
+if [ "${OPEN:-0}" = 1 ]; then
+	[ "$n" = 0 ] || fail "keys on an open network"
+else
+	[ "$n" -ge 2 ] || fail "expected at least a pairwise and a group key"
+fi
 
 if [ -n "${TCPDUMP_PID:-}" ]; then
 	sudo kill "$TCPDUMP_PID"

@@ -25,6 +25,10 @@ const (
 	rsnCapMFPCapable  = 1 << 7
 
 	pmkidLen = 16
+
+	// capabilityPrivacy in an AP's Capability Information field
+	// says that the AP requires encryption.
+	capabilityPrivacy = 1 << 4
 )
 
 // parseRSNE parses an RSN element. Its fields, in order:
@@ -150,6 +154,9 @@ type negotiation struct {
 
 func (n *negotiation) String() string {
 	s := n.akm.name
+	if n.akm == akmOpen {
+		return s
+	}
 	if n.h2e {
 		s += " with hash to element"
 	}
@@ -183,6 +190,7 @@ func (n *negotiation) String() string {
 // capabilities is what we can do, apart from what an AP offers.
 type capabilities struct {
 	ciphers     []uint32 // the driver's (see supports)
+	open        bool     // the configuration is for an open network: only APs without encryption
 	eap         bool     // the configuration is for WPA2/WPA3-Enterprise
 	mfpOptional bool     // see labor.mfpOptional
 	// rsnOverriding: we use an AP's RSN override elements

@@ -24,6 +24,11 @@ func TestParse(t *testing.T) {
 			wantRegion: "CH",
 		},
 		{
+			name: "gokrazy/wifi's, an open network",
+			json: `{"ssid": "I/O Tee"}`,
+			want: []supplicant.Network{{SSID: "I/O Tee", Open: true}},
+		},
+		{
 			name: "the options",
 			json: `{"ssid": "home", "psk": "correct horse", "hidden": true, "require_wpa3": true, "require_mfp": true}`,
 			want: []supplicant.Network{{SSID: "home", Passphrase: "correct horse", Hidden: true, RequireSAE: true, RequireMFP: true}},
@@ -35,10 +40,10 @@ func TestParse(t *testing.T) {
 		},
 		{
 			name: "several networks",
-			json: `{"region": "CH", "networks": [{"ssid": "home", "psk": "correct horse"}, {"ssid": "work", "psk": "battery staple", "hidden": true}]}`,
+			json: `{"region": "CH", "networks": [{"ssid": "home", "psk": "correct horse"}, {"ssid": "café", "hidden": true}]}`,
 			want: []supplicant.Network{
 				{SSID: "home", Passphrase: "correct horse"},
-				{SSID: "work", Passphrase: "battery staple", Hidden: true},
+				{SSID: "café", Hidden: true, Open: true},
 			},
 			wantRegion: "CH",
 		},
@@ -49,11 +54,10 @@ func TestParse(t *testing.T) {
 		{name: "a misspelled key of EAP", json: `{"ssid": "eduroam", "eap": {"method": "peap", "server_name": "radius.example.org"}}`, wantErr: `unknown field "server_name"`},
 		{name: "two objects", json: `{"ssid": "home", "psk": "correct horse"} {"ssid": "work"}`, wantErr: "data after the JSON object"},
 		{name: "not JSON", json: `ssid=home`, wantErr: "invalid character"},
-		// gokrazy/wifi's open network, which we do not join.
-		{name: "no passphrase", json: `{"ssid": "I/O Tee"}`, wantErr: `neither "psk" nor "eap"`},
-		{name: "an empty passphrase", json: `{"ssid": "home", "psk": ""}`, wantErr: `neither "psk" nor "eap"`},
-		{name: "a null passphrase", json: `{"ssid": "home", "psk": null}`, wantErr: `neither "psk" nor "eap"`},
-		{name: "no passphrase of a network", json: `{"networks": [{"ssid": "home", "psk": "correct horse"}, {"ssid": "café"}]}`, wantErr: `network "café" has neither`},
+		// Not open networks: the passphrase got lost.
+		{name: "an empty passphrase", json: `{"ssid": "home", "psk": ""}`, wantErr: "leave it out for an open network"},
+		{name: "a null passphrase", json: `{"ssid": "home", "psk": null}`, wantErr: "leave it out for an open network"},
+		{name: "an empty passphrase of a network", json: `{"networks": [{"ssid": "home", "psk": ""}]}`, wantErr: "leave it out for an open network"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c, err := Parse([]byte(tt.json))
@@ -83,9 +87,10 @@ func TestSecretFiles(t *testing.T) {
 		want []string
 	}{
 		{"a passphrase", `{"ssid": "home", "psk": "correct horse"}`, []string{"wifi.json"}},
+		{"an open network", `{"ssid": "café"}`, nil},
 		{"a password", `{"ssid": "eduroam", "eap": {"method": "peap", "password": "secret"}}`, []string{"wifi.json"}},
 		{"a private key", `{"ssid": "eduroam", "eap": {"method": "tls", "client_key_file": "/perm/key.pem"}}`, []string{"/perm/key.pem"}},
-		{"several networks", `{"networks": [{"ssid": "home", "psk": "correct horse"}, {"ssid": "eduroam", "eap": {"method": "tls", "client_key_file": "/perm/key.pem"}}]}`, []string{"wifi.json", "/perm/key.pem"}},
+		{"several networks", `{"networks": [{"ssid": "café"}, {"ssid": "home", "psk": "correct horse"}, {"ssid": "eduroam", "eap": {"method": "tls", "client_key_file": "/perm/key.pem"}}]}`, []string{"wifi.json", "/perm/key.pem"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c, err := Parse([]byte(tt.json))

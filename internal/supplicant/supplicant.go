@@ -126,6 +126,11 @@ type Network struct {
 	Hidden     bool
 	RequireSAE bool
 	RequireMFP bool
+	// Open says that the network has no encryption:
+	// no passphrase, no EAP.
+	// Everyone in range reads what we send and receive,
+	// and anyone can run an AP with its name.
+	Open bool
 }
 
 // networks returns the configured networks, in order of preference.
@@ -240,6 +245,10 @@ func (c *conn) newNetwork(n Network, st state) (*network, error) {
 		about = fmt.Sprintf("network %q: ", n.SSID)
 	}
 	switch {
+	case n.Open && (n.EAP != nil || n.Passphrase != "" || n.RequireSAE || n.RequireMFP):
+		return nil, errors.New("an open network goes without a passphrase, EAP, SAE and management frame protection")
+	case n.Open:
+		return nw, nil
 	case n.EAP != nil && (n.Passphrase != "" || n.RequireSAE):
 		return nil, errors.New("EAP (WPA2/WPA3-Enterprise) goes without a passphrase, and without SAE")
 	case n.EAP != nil:
@@ -650,6 +659,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", labor.saQueryErr)
 	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
+	var apRSNE []byte // none: an open network
+	if len(ap.rsnes) > 0 {
+		apRSNE = ap.rsnes[0]
+	}
 	cached := c.offerPMK(ap, ifi.HardwareAddr, labor)
 	s := &session{
 		drv:  nl,
@@ -673,7 +686,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			aa:      ap.bssid,
 			spa:     ifi.HardwareAddr,
 			rsne:    ap.n.own,
-			apRSNE:  ap.rsnes[0],
+			apRSNE:  apRSNE,
 			apRSNXE: ap.rsnxe,
 			mfp:     ap.n.mfp,
 
@@ -796,7 +809,8 @@ func (c *conn) setOperstate(linkMode, state uint8) {
 // Otherwise, the kernel authenticates (open system) and associates in one step.
 func (c *conn) join(nl *nl80211, s *session) error {
 	switch {
-	case s.join.n.akm.eap:
+	case s.join.n.akm.eap, s.join.n.akm == akmOpen:
+		// The PMK comes from EAP; or there are no keys at all.
 		return nl.connect(s.join)
 	case !s.join.n.akm.sae:
 		s.hs.pmk = c.pmk
@@ -844,6 +858,7 @@ func (c *conn) disableTransition() {
 func (nw *network) capabilities(w *wiphyInfo, labor labor) capabilities {
 	can := capabilities{
 		ciphers:       w.ciphers,
+		open:          nw.config.Open,
 		mfpOptional:   labor.mfpOptional(),
 		rsnOverriding: labor.rsnOverriding(),
 		requireMFP:    nw.config.RequireMFP,

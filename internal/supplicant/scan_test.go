@@ -160,7 +160,14 @@ func TestNegotiateWith(t *testing.T) {
 			can:     capabilities{ciphers: all, mfpOptional: true, rsnOverriding: true, noSAE: "the driver does not support it", noPSK: "the configuration requires SAE"},
 			wantErr: "authentication methods [PSK]: none we can use; PSK: the configuration requires SAE",
 		},
-		{name: "no RSN element", ap: &bss{overrides: wifi7}, can: capabilities{rsnOverriding: true, psk: true}, wantErr: "0 RSN elements"},
+		// WEP or WPA1.
+		{name: "encryption without an RSN element", ap: &bss{capability: capabilityPrivacy, overrides: wifi7}, can: capabilities{rsnOverriding: true, psk: true}, wantErr: "0 RSN elements"},
+		{name: "an open network", ap: &bss{}, can: capabilities{open: true}, want: "open, no encryption"},
+		// Somebody's AP with the name of our network: all we send would be readable.
+		{name: "an open network, but we have a passphrase", ap: &bss{}, can: capabilities{ciphers: withBIP, psk: true, sae: saeByUs}, wantErr: "an open network, without encryption (configure it as open to join it)"},
+		// A configuration without credentials cannot join these.
+		{name: "open in the configuration, but the AP encrypts", ap: &bss{rsnes: [][]byte{apRSNE}}, can: capabilities{open: true}, wantErr: "not an open network: it requires encryption"},
+		{name: "open in the configuration, but the AP uses WEP", ap: &bss{capability: capabilityPrivacy}, can: capabilities{open: true}, wantErr: "not an open network: it requires encryption"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n, err := negotiateWith(tt.ap, tt.can)
@@ -224,7 +231,7 @@ func TestChooseAP(t *testing.T) {
 		}, want: 1},
 		{name: "not an open network", bsses: []*bss{
 			with(ap(2, -4000), func(b *bss) { b.rsnes = nil }),
-		}, wantErr: "no suitable AP", wantLog: "0 RSN elements"},
+		}, wantErr: "no suitable AP", wantLog: "an open network, without encryption (configure it as open to join it)"},
 		{name: "not two RSN elements", bsses: []*bss{
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{apRSNE, apRSNE} }),

@@ -221,6 +221,30 @@ func TestSessionDriverRoamed(t *testing.T) {
 	})
 }
 
+// An open network has no key handshakes:
+// the connection is usable once we are associated.
+func TestSessionOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newSessionTest(t)
+		st.s.join.n = &negotiation{akm: akmOpen}
+		st.s.hs.akm, st.s.hs.pmk = akmOpen, nil
+		authorized := false
+		st.s.authorized = func() { authorized = true }
+		st.start(t.Context())
+		st.connected()
+		synctest.Wait()
+		if !authorized {
+			t.Error("not authorized once associated")
+		}
+
+		// Whoever sends key frames gets no answer.
+		st.frame(st.ap.message1())
+		time.Sleep(time.Hour)
+		st.wantCalls()
+		st.leave()
+	})
+}
+
 func TestSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := startSession(t, t.Context())

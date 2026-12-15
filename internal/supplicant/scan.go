@@ -112,11 +112,13 @@ func scanAge(start time.Time) time.Duration { return time.Since(start) + time.Se
 type bss struct {
 	bssid   net.HardwareAddr
 	freqMHz uint32
-	signal  int32 // mBm (dBm × 100); math.MinInt32: unknown
-	seenAgo time.Duration
-	ssid    []byte   // raw bytes: SSIDs need not be UTF-8
-	rsnes   [][]byte // RSN elements (normally one), as the AP sent them
-	rsnxe   []byte   // RSN extension element (nil: none)
+	// capability is the Capability Information field.
+	capability uint16
+	signal     int32 // mBm (dBm × 100); math.MinInt32: unknown
+	seenAgo    time.Duration
+	ssid       []byte   // raw bytes: SSIDs need not be UTF-8
+	rsnes      [][]byte // RSN elements (normally one), as the AP sent them
+	rsnxe      []byte   // RSN extension element (nil: none)
 	// The RSN override elements (see override.go).
 	overrides overrides
 }
@@ -152,6 +154,7 @@ func parseBSS(nested []byte) (*bss, error) {
 		return nil, fmt.Errorf("scan result with BSSID %x", []byte(b.bssid))
 	}
 	b.freqMHz, _ = a.uint32(unix.NL80211_BSS_FREQUENCY)
+	b.capability, _ = a.uint16(unix.NL80211_BSS_CAPABILITY)
 	if signal, ok := a.uint32(unix.NL80211_BSS_SIGNAL_MBM); ok {
 		b.signal = int32(signal)
 	}
@@ -191,8 +194,21 @@ func (b *bss) signalString() string {
 // we take the first of its offers with which we can join,
 // and tell the AP which one.
 func negotiateWith(b *bss, can capabilities) (*negotiation, error) {
-	if len(b.rsnes) != 1 {
-		// None: an open network, or WEP or WPA1.
+	encrypts := len(b.rsnes) > 0 || b.capability&capabilityPrivacy != 0
+	switch {
+	case can.open && encrypts:
+		// Not one that offers encryption,
+		// which a configuration without credentials could not join,
+		// nor one with WEP (Privacy, but no RSN element).
+		return nil, errors.New("not an open network: it requires encryption")
+	case can.open:
+		return &negotiation{akm: akmOpen}, nil
+	case !encrypts:
+		// Somebody's AP with our network's name:
+		// everything we send would be readable.
+		return nil, errors.New("an open network, without encryption (configure it as open to join it)")
+	case len(b.rsnes) != 1:
+		// None: WEP or WPA1.
 		// Several: which one would the AP compare ours to?
 		return nil, fmt.Errorf("%d RSN elements, want 1", len(b.rsnes))
 	}

@@ -3,7 +3,8 @@
 //
 //	{"ssid": "My Network", "psk": "secret passphrase"}
 //
-// A network needs "psk" or "eap".
+// Without "psk" and "eap", the network is an open one, as with gokrazy/wifi.
+// An empty "psk" is an error.
 package wifijson
 
 import (
@@ -73,9 +74,22 @@ func Parse(b []byte) (*Config, error) {
 	if len(c.Networks) > 0 && c.Network != (Network{}) {
 		return nil, errors.New(`networks go either in "networks", or in "ssid", "psk", "eap", "hidden", "require_wpa3" and "require_mfp", not in both`)
 	}
-	for _, n := range c.networks() {
-		if n.PSK == "" && n.EAP == nil {
-			return nil, fmt.Errorf(`network %q has neither "psk" nor "eap"`, n.SSID)
+	// An empty passphrase is not an open network: no "psk" is.
+	// A file that lost its secret on the way would otherwise make us join
+	// anyone's network of that name, without encryption.
+	type network struct {
+		PSK json.RawMessage `json:"psk"`
+	}
+	var given struct {
+		network
+		Networks []network `json:"networks"`
+	}
+	if err := json.Unmarshal(b, &given); err != nil {
+		return nil, err
+	}
+	for _, n := range append(given.Networks, given.network) {
+		if psk := string(n.PSK); psk == `""` || psk == "null" {
+			return nil, errors.New(`"psk" is empty: leave it out for an open network`)
 		}
 	}
 	return &c, nil
@@ -92,6 +106,7 @@ func (c *Config) Supplicant() []supplicant.Network {
 			Hidden:     n.Hidden,
 			RequireSAE: n.RequireWPA3,
 			RequireMFP: n.RequireMFP,
+			Open:       n.PSK == "" && n.EAP == nil,
 		})
 	}
 	return out

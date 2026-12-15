@@ -130,6 +130,9 @@ func TestNewConn(t *testing.T) {
 		{name: "EAP and a passphrase", cfg: Config{SSID: "test", Passphrase: "password", EAP: &eap.Config{Method: "tls"}}, wantErr: "EAP (WPA2/WPA3-Enterprise) goes without a passphrase"},
 		{name: "EAP with a method we do not know", cfg: Config{SSID: "test", EAP: &eap.Config{Method: "md5"}}, wantErr: `EAP method "md5"`},
 		{name: "EAP whose files are not there", cfg: Config{SSID: "test", EAP: &eap.Config{Method: "tls", Identity: "alice", CAFile: "/nonexistent/ca.pem", ServerNames: []string{"radius.example"}, ClientCertFile: "/nonexistent/cert.pem", ClientKeyFile: "/nonexistent/key.pem"}}, wantErr: "/nonexistent/"},
+		{name: "an open network", cfg: Config{Networks: []Network{{SSID: "test", Open: true}}}},
+		{name: "an open network with a passphrase", cfg: Config{Networks: []Network{{SSID: "test", Open: true, Passphrase: "password"}}}, wantErr: "an open network goes without a passphrase"},
+		{name: "an open network with management frame protection", cfg: Config{Networks: []Network{{SSID: "test", Open: true, RequireMFP: true}}}, wantErr: "an open network goes without"},
 		{name: "unknown EAPOL transport", cfg: Config{SSID: "test", Passphrase: "password", EAPOLTransport: "pigeon"}, wantErr: `unknown EAPOL transport "pigeon"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -429,6 +429,13 @@ type joining struct {
 func (nl *nl80211) connect(j *joining) error {
 	return nl.ownerCommand(unix.NL80211_CMD_CONNECT, func(ae *netlink.AttributeEncoder) {
 		switch {
+		case j.n.akm == akmOpen:
+			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_OPEN_SYSTEM)
+			ae.Flag(unix.NL80211_ATTR_SOCKET_OWNER, true)
+			ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
+			ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
+			ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+			return
 		case j.n.offload:
 			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
 			ae.Bytes(unix.NL80211_ATTR_SAE_PASSWORD, j.saePassword)

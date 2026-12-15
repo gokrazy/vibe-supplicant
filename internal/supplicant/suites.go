@@ -127,6 +127,10 @@ var (
 
 	// The AKMs for a configuration with EAP, most preferred first.
 	akmsEAP = []*akm{akm8021XSHA256, akm8021X}
+
+	// akmOpen stands for an open network:
+	// no AKM, no keys, no encryption.
+	akmOpen = &akm{name: "open, no encryption"}
 )
 
 // akm8021XSuiteB192 is WPA3-Enterprise 192-bit mode,

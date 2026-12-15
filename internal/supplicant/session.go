@@ -343,7 +343,14 @@ func (s *session) associated(ev event) error {
 
 // untilAuthorized runs the first 4-way handshake.
 func (s *session) untilAuthorized(deadline time.Time, early *event) error {
-	if s.join.n.offload {
+	switch {
+	case s.join.n.akm == akmOpen:
+		// No key handshakes: the kernel passes data frames at once.
+		// And no rekeyWatch: there are no group keys.
+		s.logf("associated with %v, an open network: no encryption", s.ap)
+		s.authorizedNow()
+		return nil
+	case s.join.n.offload:
 		return s.untilFirmwareAuthorized(deadline)
 	}
 	// With EAP: when to ask the AP to start it (zero: not),
