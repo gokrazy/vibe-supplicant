@@ -18,10 +18,24 @@ func FuzzParseKeyFrame(f *testing.F) {
 		if err != nil {
 			return
 		}
-		// marshal sets the length field, which parseKeyFrame does not check.
-		consistent := int(k.Length) == len(k.raw)-4
-		if got := k.marshal(); consistent && !bytes.Equal(got, k.raw) {
+		if got := k.marshal(); !bytes.Equal(got, k.raw) {
 			t.Errorf("marshal(parse(%x)) = %x", b, got)
+		}
+	})
+}
+
+// Whatever the key data is, parseKeyData must not panic,
+// and a group key it returns must be usable as one.
+func FuzzParseKeyData(f *testing.F) {
+	f.Add(append(bytes.Clone(apRSNE), gtkKDE(1, bytes.Repeat([]byte{0x47}, tkLen))...))
+	f.Add([]byte{elemVendor, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		kd, err := parseKeyData(b)
+		if err != nil || kd.gtk == nil {
+			return
+		}
+		if g := kd.gtk; g.index < 1 || g.index > 3 || len(g.key) != tkLen || isZero(g.key) {
+			t.Errorf("parseKeyData(%x): group key %d of %d bytes", b, g.index, len(g.key))
 		}
 	})
 }

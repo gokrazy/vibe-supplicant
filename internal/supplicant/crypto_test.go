@@ -167,11 +167,11 @@ func TestRecordedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gtk := parseKeyData(keyData).gtk
+	kd, err := parseKeyData(keyData)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if diff := cmp.Diff(&groupKey{index: 1, key: unhex(t, r.gtk)}, gtk, cmp.AllowUnexported(groupKey{})); diff != "" {
+	if diff := cmp.Diff(&groupKey{index: 1, key: unhex(t, r.gtk)}, kd.gtk, cmp.AllowUnexported(groupKey{})); diff != "" {
 		t.Errorf("GTK mismatch (-want +got):\n%s", diff)
 	}
 }

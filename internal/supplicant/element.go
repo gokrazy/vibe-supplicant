@@ -16,15 +16,24 @@ const (
 	elemVendor = 0xdd
 )
 
+// nextElement splits the first element off b, and reports whether there is one.
+func nextElement(b []byte) (e element, rest []byte, ok bool) {
+	if len(b) < 2 || len(b) < 2+int(b[1]) {
+		return element{}, nil, false
+	}
+	n := 2 + int(b[1])
+	return element{id: b[0], body: b[2:n], raw: b[:n]}, b[n:], true
+}
+
 // elements iterates over the elements in b. A truncated element ends the list.
 func elements(b []byte) iter.Seq[element] {
 	return func(yield func(element) bool) {
-		for len(b) >= 2 && len(b) >= 2+int(b[1]) {
-			n := 2 + int(b[1])
-			if !yield(element{id: b[0], body: b[2:n], raw: b[:n]}) {
+		for {
+			e, rest, ok := nextElement(b)
+			if !ok || !yield(e) {
 				return
 			}
-			b = b[n:]
+			b = rest
 		}
 	}
 }

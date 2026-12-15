@@ -11,6 +11,7 @@ const (
 	reasonDeauthLeaving        = 3
 	reason4WayHandshakeTimeout = 15
 	reasonIEIn4WayDiffers      = 17
+	reasonInvalidGroupCipher   = 18
 	reasonInvalidPairwise      = 19
 )
 
@@ -27,7 +28,7 @@ var reasonNames = map[uint16]string{
 	reason4WayHandshakeTimeout: "4-way handshake timed out",
 	16:                         "group key handshake timed out",
 	reasonIEIn4WayDiffers:      "element in the 4-way handshake differs from the one in the beacon",
-	18:                         "invalid group cipher",
+	reasonInvalidGroupCipher:   "invalid group cipher",
 	reasonInvalidPairwise:      "invalid pairwise cipher",
 	20:                         "invalid AKM",
 	23:                         "802.1X authentication failed",

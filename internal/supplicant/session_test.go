@@ -55,6 +55,12 @@ type sessionTest struct {
 // startSession runs a session with a fake driver in a goroutine.
 // It must be called within a synctest bubble.
 func startSession(t *testing.T, ctx context.Context) *sessionTest {
+	st := newSessionTest(t)
+	go func() { st.errc <- st.s.run(ctx, st.events) }()
+	return st
+}
+
+func newSessionTest(t *testing.T) *sessionTest {
 	ap, hs := newTestPair(t)
 	st := &sessionTest{
 		t:      t,
@@ -73,7 +79,6 @@ func startSession(t *testing.T, ctx context.Context) *sessionTest {
 		},
 		logf: t.Logf,
 	}
-	go func() { st.errc <- st.s.run(ctx, st.events) }()
 	return st
 }
 
@@ -297,6 +302,21 @@ func TestSessionKeyRefused(t *testing.T) {
 			t.Error("authorized after a failed key installation")
 		}
 	})
+}
+
+func TestSessionZeroKey(t *testing.T) {
+	st := newSessionTest(t)
+	for _, resp := range []*response{
+		{pairwiseKey: make([]byte, tkLen)},
+		{groupKey: &groupKey{index: 1, key: make([]byte, tkLen)}},
+	} {
+		if err := st.s.apply(resp); err == nil || causeOf(err) != causeLocal {
+			t.Errorf("apply(%+v) = %v, want an error on our side", resp, err)
+		}
+	}
+	if diff := cmp.Diff([]string{"send", "send"}, st.drv.calls); diff != "" {
+		t.Errorf("calls mismatch (-want +got):\n%s", diff)
+	}
 }
 
 // An error from the kernel is a failure on our side, not the AP's:

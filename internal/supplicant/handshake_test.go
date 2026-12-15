@@ -441,11 +441,41 @@ func TestIgnored(t *testing.T) {
 			b[4] = 254
 			return b
 		}, "not an EAPOL-Key frame"},
+		{"EAPOL version 0", func(ap *testAP, _ *handshake) []byte {
+			b := ap.message1()
+			b[0] = 0
+			return b
+		}, "unsupported EAPOL version 0"},
+		{"EAPOL version 4", func(ap *testAP, _ *handshake) []byte {
+			b := ap.message1()
+			b[0] = 4
+			return b
+		}, "unsupported EAPOL version 4"},
 		{"key data beyond the frame", func(ap *testAP, _ *handshake) []byte {
 			b := ap.message1()
 			b[keyHeaderLen-1] = 1
 			return b
-		}, "shorter than its key data"},
+		}, "inconsistent lengths"},
+		{"length that does not cover the key data", func(ap *testAP, _ *handshake) []byte {
+			b := append(ap.message1(), 0)
+			b[keyHeaderLen-1] = 1
+			return b
+		}, "inconsistent lengths"},
+		{"length beyond the key data", func(ap *testAP, _ *handshake) []byte {
+			b := append(ap.message1(), 0)
+			b[3]++
+			return b
+		}, "inconsistent lengths"},
+		{"message 1/4 with a MIC", func(ap *testAP, _ *handshake) []byte {
+			m := ap.message(infoPairwise)
+			m.Nonce = ap.anonce
+			m.MIC[3] = 1
+			return m.marshal()
+		}, "MIC field is not zero"},
+		{"message 1/4 with a key index", func(ap *testAP, _ *handshake) []byte {
+			m := ap.message(infoPairwise | 1<<4)
+			return m.marshal()
+		}, "unexpected message"},
 		{"request bit", func(ap *testAP, _ *handshake) []byte {
 			m := ap.message(infoPairwise | 1<<11)
 			return m.marshal()
@@ -505,10 +535,42 @@ func TestFatal(t *testing.T) {
 		frame func(ap *testAP) []byte
 		want  string
 	}{
-		{"message 3/4 without a group key", func(ap *testAP) []byte { return ap.message3With(ownRSNE) }, "no group key"},
+		{"message 3/4 without a group key", func(ap *testAP) []byte { return ap.message3With(apRSNE) }, "no group key"},
 		{"message 3/4 with a group key of another length", func(ap *testAP) []byte {
-			return ap.message3With(gtkKDE(1, make([]byte, 5)))
-		}, "no group key"},
+			return ap.message3With(apRSNE, gtkKDE(1, bytes.Repeat([]byte{1}, 32)))
+		}, "GTK of 32 bytes"},
+		{"message 3/4 with an empty GTK KDE", func(ap *testAP) []byte {
+			return ap.message3With(apRSNE, []byte{elemVendor, 4, 0x00, 0x0f, 0xac, 1})
+		}, "truncated GTK"},
+		{"message 3/4 with a group key for the pairwise key's slot", func(ap *testAP) []byte {
+			return ap.message3With(apRSNE, gtkKDE(0, ap.gtk.key))
+		}, "index 0"},
+		{"message 3/4 with a group key of all zeros", func(ap *testAP) []byte {
+			return ap.message3With(apRSNE, gtkKDE(1, make([]byte, tkLen)))
+		}, "all zeros"},
+		{"message 3/4 with two group keys", func(ap *testAP) []byte {
+			return ap.message3With(apRSNE, ap.gtkKDE(), gtkKDE(2, ap.gtk.key))
+		}, "more than one GTK"},
+		{"message 3/4 with a truncated element", func(ap *testAP) []byte {
+			return ap.message3With(apRSNE, ap.gtkKDE(), []byte{elemRSN, 200, 1, 0, 0, 0})
+		}, "truncated element"},
+		{"message 3/4 with data in the padding", func(ap *testAP) []byte {
+			return ap.message3With(apRSNE, ap.gtkKDE(), []byte{elemVendor, 0, 0, 7})
+		}, "invalid padding"},
+		{"message 3/4 for a key of another length", func(ap *testAP) []byte {
+			m := ap.message(infoPairwise | infoInstall | infoMIC | infoSecure | infoEncrypted)
+			m.KeyLength = 32
+			m.Nonce = ap.anonce
+			m.data = ap.wrap(apRSNE, ap.gtkKDE())
+			return ap.ptk.sign(m)
+		}, "key length 32"},
+		{"group message 1/2 for a key of another length", func(ap *testAP) []byte {
+			mustHandle(ap.t, ap.station, ap.message3())
+			m := ap.message(infoMIC | infoSecure | infoEncrypted)
+			m.KeyLength = 32
+			m.data = ap.wrap(ap.gtkKDE())
+			return ap.ptk.sign(m)
+		}, "key length 32"},
 		{"message 3/4 retransmitted with another ANonce", func(ap *testAP) []byte {
 			mustHandle(ap.t, ap.station, ap.message3())
 			ap.anonce[0]++
@@ -516,6 +578,7 @@ func TestFatal(t *testing.T) {
 		}, "ANonce differs"},
 		{"message 3/4 with key data that does not unwrap", func(ap *testAP) []byte {
 			m := ap.message(infoPairwise | infoInstall | infoMIC | infoSecure | infoEncrypted)
+			m.KeyLength = tkLen
 			m.Nonce = ap.anonce
 			m.data = make([]byte, 24)
 			return ap.ptk.sign(m)
@@ -531,5 +594,28 @@ func TestFatal(t *testing.T) {
 			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
 			wantFatal(t, sta, tt.frame(ap), tt.want)
 		})
+	}
+}
+
+// What we accept although it is unusual.
+func TestTolerated(t *testing.T) {
+	ap, sta := newTestPair(t)
+	ap.complete(sta)
+
+	// The key index of WPA1 in the reserved bits, and the group key's length.
+	ap.gtk.index = 2
+	m := ap.message(infoMIC | infoSecure | infoEncrypted | 2<<4)
+	m.KeyLength = tkLen
+	m.data = ap.wrap(ap.gtkKDE())
+	if resp := mustHandle(t, sta, ap.ptk.sign(m)); resp.groupKey == nil {
+		t.Error("no group key from a group message 1/2 with a key index and a key length")
+	}
+
+	// Elements we do not know, and padding of one byte.
+	ap.gtk.index = 1
+	unknown := []byte{elemVendor, 5, 0x00, 0x0f, 0xac, 99, 1}
+	resp := mustHandle(t, sta, ap.groupMessage1With(unknown, ap.gtkKDE(), []byte{7, 6, 1, 2, 3, 4, 5, 6}))
+	if resp.groupKey == nil {
+		t.Error("no group key from key data with elements we do not know")
 	}
 }

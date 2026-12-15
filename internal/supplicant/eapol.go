@@ -3,9 +3,11 @@ package supplicant
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // keyHeader is the fixed part of an EAPOL-Key frame,
@@ -39,6 +41,8 @@ type keyFrame struct {
 }
 
 const (
+	maxEAPOLVersion = 3 // IEEE 802.1X-2010; hostapd sends 2
+
 	eapolKey      = 3
 	descriptorRSN = 2
 	keyHeaderLen  = 99 // binary.Size(keyHeader{})
@@ -46,6 +50,7 @@ const (
 
 	infoHMACSHA1  = 2       // MIC is HMAC-SHA1, key data is AES-wrapped
 	infoPairwise  = 1 << 3  // 4-way handshake (not group key handshake)
+	infoIndex     = 3 << 4  // reserved; the key index in WPA1
 	infoInstall   = 1 << 6  // install the pairwise key
 	infoAck       = 1 << 7  // the AP expects a reply
 	infoMIC       = 1 << 8  // the frame has a MIC
@@ -61,9 +66,13 @@ func parseKeyFrame(b []byte) (*keyFrame, error) {
 	if f.Type != eapolKey || f.Descriptor != descriptorRSN {
 		return nil, fmt.Errorf("not an EAPOL-Key frame for RSN (type %d, descriptor %d)", f.Type, f.Descriptor)
 	}
+	if f.Version < 1 || f.Version > maxEAPOLVersion {
+		return nil, fmt.Errorf("unsupported EAPOL version %d", f.Version)
+	}
+	// The two lengths must agree.
 	// More bytes may follow: padding to the minimum size of an Ethernet frame.
-	if len(b) < keyHeaderLen+int(f.DataLength) {
-		return nil, errors.New("EAPOL-Key frame shorter than its key data")
+	if len(b) < keyHeaderLen+int(f.DataLength) || int(f.Length) != keyHeaderLen-4+int(f.DataLength) {
+		return nil, errors.New("inconsistent lengths in EAPOL-Key frame")
 	}
 	f.raw = b[:keyHeaderLen+int(f.DataLength)]
 	f.data = f.raw[keyHeaderLen:]
@@ -110,17 +119,68 @@ type keyData struct {
 	gtk   *groupKey
 }
 
-// The GTK comes in a vendor-specific element
-// that starts with 00-0F-AC 1, the key's index and a reserved byte.
-func parseKeyData(b []byte) *keyData {
+// kdeGTK starts the body of the vendor-specific element that carries the GTK
+// (a "key data encapsulation", IEEE 802.11-2020, 12.7.2): 00-0F-AC 1.
+var kdeGTK = []byte{0x00, 0x0f, 0xac, 1}
+
+// parseKeyData parses decrypted key data.
+// Whoever sent it knows the PMK,
+// which with a passphrase is everyone on the network:
+// what we take from it must not be able to harm us.
+func parseKeyData(b []byte) (*keyData, error) {
 	var kd keyData
-	for e := range elements(b) {
+	for len(b) > 0 {
+		// AES Key Wrap needs a multiple of 8 bytes:
+		// the AP pads with 0xdd and zeros.
+		if b[0] == elemVendor && (len(b) == 1 || b[1] == 0) {
+			if slices.ContainsFunc(b[1:], func(c byte) bool { return c != 0 }) {
+				return nil, errors.New("invalid padding in key data")
+			}
+			break
+		}
+		e, rest, ok := nextElement(b)
+		if !ok {
+			return nil, errors.New("truncated element in key data")
+		}
+		b = rest
 		switch {
 		case e.id == elemRSN:
 			kd.rsnes = append(kd.rsnes, e.raw)
-		case e.id == elemVendor && len(e.body) == 6+tkLen && bytes.Equal(e.body[:4], []byte{0x00, 0x0f, 0xac, 1}):
-			kd.gtk = &groupKey{index: e.body[4] & 3, key: e.body[6:]}
+		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeGTK):
+			if kd.gtk != nil {
+				return nil, errors.New("more than one GTK")
+			}
+			gtk, err := parseGTK(e.body[len(kdeGTK):])
+			if err != nil {
+				return nil, err
+			}
+			kd.gtk = gtk
 		}
 	}
-	return &kd
+	return &kd, nil
+}
+
+// parseGTK parses what follows the selector in a GTK KDE:
+// the key's index, a reserved byte, and the key.
+func parseGTK(b []byte) (*groupKey, error) {
+	if len(b) < 2 {
+		return nil, errors.New("truncated GTK")
+	}
+	if len(b) != 2+tkLen {
+		return nil, fmt.Errorf("GTK of %d bytes, want %d", len(b)-2, tkLen)
+	}
+	g := &groupKey{index: b[0] & 3, key: b[2:]}
+	switch {
+	case g.index == 0:
+		// The kernel would take it for the pairwise key's slot.
+		return nil, errors.New("GTK with index 0, which is for pairwise keys")
+	case isZero(g.key):
+		// Anyone could forge broadcast frames under it.
+		return nil, errors.New("GTK of all zeros")
+	}
+	return g, nil
+}
+
+func isZero(key []byte) bool {
+	return subtle.ConstantTimeCompare(key, make([]byte, len(key))) == 1
 }

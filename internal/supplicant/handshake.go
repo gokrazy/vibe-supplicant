@@ -105,7 +105,13 @@ func (h *handshake) handle(frame []byte) (*response, error) {
 	if h.authentic && msg.ReplayCounter <= h.counter {
 		return nil, fmt.Errorf("replayed message: counter %d, want more than %d", msg.ReplayCounter, h.counter)
 	}
-	switch msg.Info {
+	info := msg.Info
+	if info&infoPairwise == 0 {
+		// WPA1 had the group key's index here.
+		// RSN reserves the bits, and like wpa_supplicant, we ignore them.
+		info &^= infoIndex
+	}
+	switch info {
 	case infoHMACSHA1 | infoPairwise | infoAck,
 		infoHMACSHA1 | infoPairwise | infoAck | infoSecure: // hostapd, when it renews the pairwise key
 		return h.message1(msg)
@@ -136,6 +142,9 @@ func (h *handshake) replyTo(msg *keyFrame, info uint16) *keyFrame {
 // and message 3/4 says itself which ANonce the AP used
 // (see authenticateMessage3).
 func (h *handshake) message1(msg *keyFrame) (*response, error) {
+	if msg.MIC != [micLen]byte{} {
+		return nil, errors.New("message 1/4: MIC field is not zero")
+	}
 	if !h.haveSNonce {
 		rand.Read(h.snonce[:])
 		h.haveSNonce = true
@@ -156,9 +165,12 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 		return nil, fmt.Errorf("message 3/4: %w", err)
 	}
 	// The MIC is valid: from here on, errors end the connection.
-	if msg.Nonce != h.anonce {
+	switch {
+	case msg.Nonce != h.anonce:
 		// Only a retransmission can get here.
 		return nil, fatalf(reasonUnspecified, "message 3/4: ANonce differs from the one of its pairwise key")
+	case msg.KeyLength != tkLen:
+		return nil, fatalf(reasonInvalidPairwise, "message 3/4: key length %d, want %d (CCMP)", msg.KeyLength, tkLen)
 	}
 	kd, err := h.keyData(msg)
 	if err == nil {
@@ -196,6 +208,12 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 		return nil, errors.New("group message 1/2: invalid MIC")
 	}
 	// The MIC is valid: from here on, errors end the connection.
+	// The key length is 0 here, as hostapd sends it,
+	// but the standard is not consistent about that:
+	// like iwd, we also accept the length of the group key.
+	if msg.KeyLength != 0 && msg.KeyLength != tkLen {
+		return nil, fatalf(reasonInvalidGroupCipher, "group message 1/2: key length %d, want %d (CCMP)", msg.KeyLength, tkLen)
+	}
 	kd, err := h.keyData(msg)
 	if err != nil {
 		return nil, fmt.Errorf("group message 1/2: %w", err)
@@ -288,7 +306,10 @@ func (h *handshake) keyData(msg *keyFrame) (*keyData, error) {
 	if err != nil {
 		return nil, fatalf(reasonUnspecified, "%w", err)
 	}
-	kd := parseKeyData(plain)
+	kd, err := parseKeyData(plain)
+	if err != nil {
+		return nil, fatalf(reasonUnspecified, "%w", err)
+	}
 	if kd.gtk == nil {
 		return nil, fatalf(reasonUnspecified, "no group key in the key data")
 	}

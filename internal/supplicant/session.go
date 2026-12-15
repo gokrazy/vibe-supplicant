@@ -263,6 +263,11 @@ func (s *session) apply(resp *response) error {
 	if err := s.send(s.ap, resp.reply); err != nil {
 		return leave(reasonUnspecified, local(fmt.Errorf("sending EAPOL frame: %w", err)))
 	}
+	// Our own mistakes only: the handshake hands out no such keys.
+	// wpa_supplicant 2.4 to 2.6 did, for a replayed message 3/4.
+	if resp.pairwiseKey != nil && isZero(resp.pairwiseKey) || resp.groupKey != nil && isZero(resp.groupKey.key) {
+		return leave(reasonUnspecified, local(errors.New("refusing to install a key of all zeros")))
+	}
 	if resp.pairwiseKey != nil {
 		if err := s.drv.installPairwiseKey(s.ap, resp.pairwiseKey); err != nil {
 			return leave(reasonUnspecified, local(fmt.Errorf("installing the pairwise key: %w", err)))
