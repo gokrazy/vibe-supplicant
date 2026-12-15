@@ -31,7 +31,9 @@ const (
 
 // snonceCookie ends the SNonce of a station that uses RSN overriding
 // (the Wi-Fi Alliance's OUI and 0x000029).
-// hostapd refuses an RSN Selection element in message 2/4 without it.
+// hostapd refuses an RSN Selection element in message 2/4 without it,
+// and repeats its override elements in message 3/4 only with it
+// (see handshake.checkRSNEs).
 var snonceCookie = []byte{0x50, 0x6f, 0x9a, 0x00, 0x00, 0x29}
 
 // overrides are the RSN override elements of an AP,

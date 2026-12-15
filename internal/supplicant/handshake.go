@@ -45,9 +45,11 @@ type handshake struct {
 	// from its beacon or probe response.
 	apRSNE, apRSNXE []byte
 	mfp             bool // management frame protection: the AP sends an IGTK
-	// rsnOverriding: we use RSN overriding with this AP (see override.go),
-	// and our SNonce has to say so.
+	// rsnOverriding: we know RSN overriding (see labor.rsnOverriding),
+	// and our SNonce says so, whatever the AP's beacon had.
+	// The RSN override elements it had are apOverrides.
 	rsnOverriding bool
+	apOverrides   overrides
 	// noPTKRekey: the driver cannot replace the pairwise key of a connection
 	// without the risk of sending frames in the clear or under the wrong key.
 	// Like iwd, we then leave when the AP renews the key, and join again.
@@ -317,6 +319,25 @@ func (h *handshake) checkRSNEs(kd *keyData) error {
 	}
 	if !bytes.Equal(rsnxe, h.apRSNXE) {
 		return fatalf(reasonIEIn4WayDiffers, "RSN extension element %x differs from the beacon's %x (downgrade attack?)", rsnxe, h.apRSNXE)
+	}
+	// An AP with RSN override elements repeats them
+	// for a station whose SNonce has the cookie.
+	// They decided what we chose, like the RSN element.
+	// An attacker who strips them from the beacon we see
+	// gets us to use the RSN element: WPA2 instead of WPA3.
+	// The beacon then has none and message 3/4 has them,
+	// which is why we send the cookie to every AP, like wpa_supplicant.
+	for _, o := range []struct {
+		name          string
+		got, beaconed []byte
+	}{
+		{"RSN Override", kd.overrides.rsne, h.apOverrides.rsne},
+		{"RSN Override 2", kd.overrides.rsne2, h.apOverrides.rsne2},
+		{"RSNX Override", kd.overrides.rsnxe, h.apOverrides.rsnxe},
+	} {
+		if h.rsnOverriding && !bytes.Equal(o.got, o.beaconed) {
+			return fatalf(reasonIEIn4WayDiffers, "%s element %x differs from the beacon's %x (downgrade attack?)", o.name, o.got, o.beaconed)
+		}
 	}
 	rsnes := kd.rsnes
 	if len(rsnes) == 0 || len(rsnes) > 2 {

@@ -132,6 +132,7 @@ type keyData struct {
 	igtk   *groupKey
 	// transitionDisable is the bitmap of the Transition Disable KDE (0: none).
 	transitionDisable byte
+	overrides         overrides // RSN override elements
 }
 
 // The only bit of Transition Disable that we honour.
@@ -195,6 +196,10 @@ func parseKeyData(b []byte) (*keyData, error) {
 				return nil, err
 			}
 			kd.igtk = igtk
+		default:
+			if err := kd.overrides.add(e); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &kd, nil

@@ -605,7 +605,56 @@ func TestIGTK(t *testing.T) {
 	}
 }
 
-// A station that sends an RSN Selection element
+// An AP in Wi-Fi 7 compatibility mode offers WPA2 in its RSN element
+// and WPA3 in RSN override elements.
+// An attacker who strips those from the beacon gets us to use WPA2,
+// and with message 2/4 what it takes to guess the passphrase offline.
+func TestOverrideDowngrade(t *testing.T) {
+	weaker := overrides{rsne: wifi7.rsne, rsnxe: wifi7.rsnxe}
+	for _, tt := range []struct {
+		name          string
+		beacon, elems overrides // elems: of message 3/4
+		notSupported  bool
+		want          string // empty: accepted
+	}{
+		{name: "none"},
+		{name: "the beacon's", beacon: wifi7, elems: wifi7},
+		{name: "stripped from the beacon", elems: wifi7, want: "RSN Override element dd18506f9a29"},
+		{name: "one stripped from the beacon", beacon: weaker, elems: wifi7, want: "RSN Override 2 element dd18506f9a2a0100000fac040100000fac090100000fac18cc00 differs from the beacon's  (downgrade attack?)"},
+		{name: "only in the beacon", beacon: wifi7, want: "RSN Override element  differs from the beacon's dd18506f9a29"},
+		{name: "another extension", beacon: wifi7, elems: overrides{rsne: wifi7.rsne, rsne2: wifi7.rsne2, rsnxe: mustHex("dd05506f9a2b00")}, want: "RSNX Override element dd05506f9a2b00 differs"},
+		// Where the firmware joins, we use the RSN element whatever else there is.
+		{name: "we do not use them", elems: wifi7, notSupported: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newTestPair(t)
+			sta.rsnOverriding, sta.apOverrides = !tt.notSupported, tt.beacon
+			ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+			elems := [][]byte{apRSNE, ap.gtkKDE()}
+			for _, e := range [][]byte{tt.elems.rsne, tt.elems.rsne2, tt.elems.rsnxe} {
+				if e != nil {
+					elems = append(elems, e)
+				}
+			}
+			m3 := ap.message3With(elems...)
+			if tt.want != "" {
+				wantFatal(t, sta, m3, tt.want)
+				return
+			}
+			if resp := mustHandle(t, sta, m3); resp.pairwiseKey == nil {
+				t.Errorf("handle() = %+v, want keys", resp)
+			}
+		})
+	}
+
+	// Which of the two would we compare?
+	ap, sta := newTestPair(t)
+	sta.rsnOverriding, sta.apOverrides = true, wifi7
+	ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+	wantFatal(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), wifi7.rsne, wifi7.rsne2, wifi7.rsnxe, wifi7.rsne2), "more than one RSN override element 506f9a2a")
+}
+
+// A station that knows RSN overriding
 // ends its SNonce with a cookie.
 func TestSNonceCookie(t *testing.T) {
 	for _, overriding := range []bool{false, true} {

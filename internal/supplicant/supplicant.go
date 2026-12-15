@@ -508,7 +508,8 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			apRSNXE: ap.rsnxe,
 			mfp:     ap.n.mfp,
 
-			rsnOverriding: ap.n.overriding,
+			rsnOverriding: labor.rsnOverriding(),
+			apOverrides:   ap.overrides,
 			noPTKRekey:    labor.noPTKRekey,
 		},
 	}

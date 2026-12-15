@@ -35,6 +35,7 @@ func FuzzParseKeyData(f *testing.F) {
 	f.Add(append(bytes.Clone(apRSNE), gtkKDE(1, bytes.Repeat([]byte{0x47}, tkLen))...))
 	f.Add([]byte{elemVendor, 0, 0, 0})
 	f.Add(igtkKDE(4, [6]byte{1}, bytes.Repeat([]byte{0x49}, tkLen)))
+	f.Add(slices.Concat(apRSNE, wifi7.rsne, wifi7.rsne2, wifi7.rsnxe))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		kd, err := parseKeyData(b)
 		if err != nil || kd.gtk == nil {
