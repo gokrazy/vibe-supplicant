@@ -24,7 +24,8 @@ type Config struct {
 
 	// AnonymousIdentity is the identity sent in the clear,
 	// of which eduroam needs only the realm.
-	// Empty means Identity.
+	// Empty means "anonymous@" and Identity's realm with PEAP and TTLS,
+	// and Identity with EAP-TLS.
 	AnonymousIdentity string `json:"anonymous_identity"`
 
 	Password string `json:"password"`
@@ -155,6 +156,14 @@ func (c *Config) Load() (*Settings, error) {
 	s.outerIdentity = c.AnonymousIdentity
 	if s.outerIdentity == "" {
 		s.outerIdentity = c.Identity
+		if s.method.tunnel {
+			// Not the user name in the clear, which wpa_supplicant sends:
+			// the server learns it inside the tunnel.
+			s.outerIdentity = "anonymous"
+			if _, realm, ok := strings.Cut(c.Identity, "@"); ok {
+				s.outerIdentity += "@" + realm
+			}
+		}
 	}
 	pem, err := os.ReadFile(c.CAFile)
 	if err != nil {

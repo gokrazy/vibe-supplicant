@@ -44,7 +44,7 @@ func TestConversation(t *testing.T) {
 		{
 			name: "PEAP",
 			typ:  typePEAP,
-			want: identities{"alice@uni.example", "alice@uni.example"},
+			want: identities{"anonymous@uni.example", "alice@uni.example"},
 		},
 		{
 			name: "PEAPAnonymousIdentity",
@@ -56,12 +56,20 @@ func TestConversation(t *testing.T) {
 			name: "PEAPAfterNak",
 			typ:  typePEAP,
 			srv:  func(srv *testServer) { srv.nakFirst = typeTTLS },
-			want: identities{"alice@uni.example", "alice@uni.example"},
+			want: identities{"anonymous@uni.example", "alice@uni.example"},
+		},
+		{
+			// Without a realm, not the user name in the clear.
+			name: "PEAPNoRealm",
+			cfg:  func(c *Config) { c.Identity = "alice" },
+			typ:  typePEAP,
+			srv:  func(srv *testServer) { srv.identity = "alice" },
+			want: identities{"anonymous", "alice"},
 		},
 		{
 			name: "TTLSMSCHAPv2",
 			typ:  typeTTLS,
-			want: identities{"alice@uni.example", "alice@uni.example"},
+			want: identities{"anonymous@uni.example", "alice@uni.example"},
 		},
 		{
 			name: "TTLSPAP",
@@ -72,20 +80,20 @@ func TestConversation(t *testing.T) {
 			srv: func(srv *testServer) {
 				srv.phase2, srv.password = "pap", "a password of more than 16 bytes"
 			},
-			want: identities{"alice@uni.example", "alice@uni.example"},
+			want: identities{"anonymous@uni.example", "alice@uni.example"},
 		},
 		{
 			// Each inner message in two TLS records.
 			name: "PEAPSplitRecords",
 			typ:  typePEAP,
 			srv:  func(srv *testServer) { srv.splitRecords = true },
-			want: identities{"alice@uni.example", "alice@uni.example"},
+			want: identities{"anonymous@uni.example", "alice@uni.example"},
 		},
 		{
 			name: "TTLSSplitRecords",
 			typ:  typeTTLS,
 			srv:  func(srv *testServer) { srv.splitRecords = true },
-			want: identities{"alice@uni.example", "alice@uni.example"},
+			want: identities{"anonymous@uni.example", "alice@uni.example"},
 		},
 		{
 			name: "TLS12",
