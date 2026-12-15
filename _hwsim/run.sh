@@ -1,0 +1,539 @@
+#!/bin/sh
+# Runs one scenario: a station against hostapd,
+# on simulated WiFi radios (mac80211_hwsim).
+# Needs sudo, and Nix for hostapd, wpa_supplicant, iw and tcpdump.
+#
+#   radio 1, root network namespace:     hostapd (the AP), 10.77.0.1
+#   radio 2, network namespace vibesup:  the station, 10.77.0.2
+#
+# The scenario passes
+# if station and AP can ping each other without loss,
+# unicast (pairwise key) and broadcast (group key),
+# if the station connected exactly as often as the scenario calls for
+# (a reconnect that nobody asked for is a failure),
+# and if the keys the kernel holds for the station
+# are ones hostapd derived or chose, none of them all zeros.
+#
+# It changes the host:
+# it loads and unloads mac80211_hwsim
+# and creates the network namespace vibesup.
+# Do not run it while a real WiFi station on this machine is associated:
+# the simulated radio's scans then take too long for the roaming scenarios.
+#
+# Exit status: 0 = PASS, 1 = FAIL, 77 = hostapd could not start the AP
+# (not 2, with which the tools of a run that broke exit).
+#
+# The scenario is in the environment:
+#
+#   STATION=        what runs on the station radio:
+#                     wpa_supplicant  as the reference (default)
+#   WPAS_NETWORK=   extra lines for wpa_supplicant's network block
+#   WPAS_REFERENCE= the same, but only used if WPAS_NETWORK is not set
+#                   (what a user would configure, e.g. key_mgmt=SAE)
+#   HOSTAPD_EXTRA=  extra hostapd.conf lines (later lines override earlier ones)
+#   SSID=, PASSPHRASE=  network name and passphrase
+#   WRONG=1         give the station a wrong passphrase
+#   PSK_HEX=1       give the station the PSK as 64 hexadecimal digits
+#   HIDDEN=1        make the station probe for the SSID
+#                   (for an AP with ignore_broadcast_ssid=1)
+#   SOAK=<seconds>  keep pinging for this long,
+#                   and expect the rekeys hostapd does in that time
+#                   (pairwise every 15 s, group every 10 s) to complete
+#   RESTART_AP=1    restart hostapd, expect a reconnect
+#   KICK=1          let the connection last (35 s),
+#                   then make the AP drop the station: expect a reconnect
+#   KICK=move       the same, but the AP comes back on another channel
+#   ZOMBIE=1        let the connection last (35 s),
+#                   then make the AP forget the station without telling it,
+#                   and leave the station idle:
+#                   expect it to notice and reconnect
+#   ZOMBIE=twice    the same, and again right after the reconnect
+#   SAQUERY=1       with management frame protection required:
+#                   inject an unprotected deauthentication,
+#                   which the station must ignore
+#                   after the AP answers its SA query;
+#                   then make the AP forget the station,
+#                   which must notice and reconnect
+#   KRACK=1         make hostapd (built with CONFIG_TESTING_OPTIONS)
+#                   retransmit handshake messages, like the KRACK attacks:
+#                   the station must stay connected
+#   ROAM=1          a second AP of the network on channel 11,
+#                   in the same hostapd, bridged with the first one:
+#                   the first one's signal fades, the second one's rises,
+#                   and the station must roam
+#   EAP=peap|ttls|ttls-pap|tls|tls12
+#                   WPA2-Enterprise with hostapd's own EAP server
+#                   and certificates made for the run.
+#                   The password is the passphrase;
+#                   tls is EAP-TLS over TLS 1.3, tls12 over TLS 1.2.
+#                   With KICK=1, the station must reconnect
+#                   with the PMK of the first connection, without EAP;
+#                   with ROAM=1, the second AP must take that PMK as well (OKC)
+#   EAP_KEY_MGMT=   hostapd's wpa_key_mgmt with EAP (default: WPA-EAP)
+#   REAUTH=<n>      with EAP and SOAK: expect n reauthentications in that time
+#                   (eap_reauth_period in HOSTAPD_EXTRA says how often)
+#   RADIUS_DIR=     with EAP: a RADIUS server on 127.0.0.1:1812
+#                   is the EAP server instead (FreeRADIUS, say).
+#                   The directory holds its shared secret (secret),
+#                   the password of alice@vibe.lab (alice.password)
+#                   and certs/ with ca.pem, alice.pem and alice.key;
+#                   the server's certificate is for radius.vibe.lab
+#   CAPTURE=1       capture all frames on the air,
+#                   check that data frames are encrypted
+#   NIXPKGS=        the nixpkgs flake to take hostapd and the other tools from
+#                   (default: a pinned revision,
+#                   so that results do not change with the host's nixpkgs)
+set -eu
+. "$(dirname "$0")/lock.sh"
+
+here=$(cd "$(dirname "$0")" && pwd)
+SSID=${SSID:-vibe-hwsim}
+PASSPHRASE=${PASSPHRASE:-correct-horse-battery}
+TRY_PASSPHRASE=$PASSPHRASE
+[ "${WRONG:-0}" = 1 ] && TRY_PASSPHRASE=wrong-passphrase
+HIDDEN=${HIDDEN:-0}
+STATION=${STATION:-wpa_supplicant}
+ROAM=${ROAM:-0}
+EAP=${EAP:-}
+# The name is how lock.sh tells the hostapd of a run from any other.
+LOGS=$(mktemp -d --tmpdir vibe-hwsim.XXXXXXXXXX)
+
+# nixos-26.11 as of 2026-12-01: hostapd and wpa_supplicant 2.12.
+NIXPKGS=${NIXPKGS:-github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade}
+nixbin() { echo "$(nix build --no-link --print-out-paths "$NIXPKGS#$1" | grep -v -- -man)/bin/$2"; }
+HOSTAPD=$(nixbin hostapd hostapd)
+if [ "${KRACK:-0}" = 1 ]; then
+	HOSTAPD=$(nix build --no-link --print-out-paths --impure --expr '
+		let pkgs = (builtins.getFlake "'"$NIXPKGS"'").legacyPackages.${builtins.currentSystem};
+		in pkgs.hostapd.overrideAttrs (o: { extraConfig = o.extraConfig + "\nCONFIG_TESTING_OPTIONS=y\n"; })' |
+		grep -v -- -man)/bin/hostapd
+fi
+IW=$(nixbin iw iw)
+ARPING=$(nixbin iputils arping)
+TCPDUMP=$(nixbin tcpdump tcpdump)
+in_ns() { sudo ip netns exec vibesup "$@"; }
+hostapd_cli() { sudo "$(dirname "$HOSTAPD")/hostapd_cli" -p "$LOGS/hostapd-ctrl" -i "$AP_DEV" "$@"; }
+
+if [ -n "$EAP" ] && [ -n "${RADIUS_DIR:-}" ]; then
+	EAP_CERTS=$RADIUS_DIR/certs
+	EAP_IDENTITY=alice@vibe.lab
+	EAP_SERVER_NAME=radius.vibe.lab
+	[ "${WRONG:-0}" = 1 ] || TRY_PASSPHRASE=$(cat "$RADIUS_DIR/alice.password")
+elif [ -n "$EAP" ]; then
+	EAP_CERTS=$LOGS/certs
+	EAP_IDENTITY=alice@hwsim.example
+	EAP_SERVER_NAME=radius.hwsim.example
+	mkdir "$EAP_CERTS"
+	nix shell "$NIXPKGS#openssl" -c sh -eu "$here/certs.sh" "$EAP_CERTS" "$EAP_SERVER_NAME" "$EAP_IDENTITY" > "$LOGS/certs.log" 2>&1 ||
+		{ cat "$LOGS/certs.log"; exit 1; }
+	# EAP-TLS for the user, the tunneled methods for any outer identity
+	# (hostapd proposes the first method: the others must ask with a Nak),
+	# and the user inside the tunnel.
+	printf '"%s" TLS,PEAP,TTLS\n* PEAP,TTLS\n"%s" MSCHAPV2,TTLS-MSCHAPV2,TTLS-PAP "%s" [2]\n' \
+		"$EAP_IDENTITY" "$EAP_IDENTITY" "$PASSPHRASE" > "$LOGS/eap_users"
+fi
+if [ "${PSK_HEX:-0}" = 1 ]; then
+	TRY_PASSPHRASE=$("$(nixbin wpa_supplicant wpa_passphrase)" "$SSID" "$TRY_PASSPHRASE" | sed -n 's/^\tpsk=//p')
+fi
+
+# --- Two simulated radios, the station's in its own network namespace
+
+cleanup() {
+	set +e
+	sudo ip netns pids vibesup 2>/dev/null | xargs -r sudo kill
+	[ -n "${HOSTAPD_PID:-}" ] && sudo kill "$HOSTAPD_PID"
+	[ -n "${TCPDUMP_PID:-}" ] && sudo kill "$TCPDUMP_PID"
+	sudo ip netns del vibesup 2>/dev/null
+	[ "$ROAM" = 1 ] && sudo ip link del brhwsim
+	sudo rmmod mac80211_hwsim
+	# The copies of the RADIUS server's secret and of the user's password.
+	[ -n "${RADIUS_DIR:-}" ] && rm -f "$LOGS/hostapd.conf" "$LOGS/hostapd2.conf" "$LOGS/wpa_supplicant.conf"
+}
+trap cleanup EXIT
+
+STA_RADIO=hwsim1
+[ "$ROAM" = 1 ] && STA_RADIO=hwsim2
+sudo modprobe mac80211_hwsim radios=$((2 + ROAM))
+for _ in $(seq 50); do
+	[ -d "/sys/devices/virtual/mac80211_hwsim/$STA_RADIO/ieee80211" ] && break
+	sleep 0.1
+done
+# The radios of mac80211_hwsim, not those of real WiFi cards:
+AP_PHY=$(basename /sys/devices/virtual/mac80211_hwsim/hwsim0/ieee80211/phy*)
+STA_PHY=$(basename "/sys/devices/virtual/mac80211_hwsim/$STA_RADIO/ieee80211/phy"*)
+AP_DEV=$(ls "/sys/class/ieee80211/$AP_PHY/device/net/")
+AP_DEVS=$AP_DEV
+AP_NET=$AP_DEV # where the AP's address goes
+if [ "$ROAM" = 1 ]; then
+	AP2_PHY=$(basename /sys/devices/virtual/mac80211_hwsim/hwsim1/ieee80211/phy*)
+	AP2_DEV=$(ls "/sys/class/ieee80211/$AP2_PHY/device/net/")
+	AP_DEVS="$AP_DEV $AP2_DEV"
+	AP_NET=brhwsim
+	sudo ip link add brhwsim type bridge
+	sudo ip link set brhwsim up
+	# What the station sees of a radio's frames:
+	# its rx_rssi plus the transmit power (20 dBm).
+	# The file takes an unsigned number, which hwsim casts to int.
+	rx_rssi() { printf '%u\n' "$2" | sudo tee "/sys/kernel/debug/ieee80211/$1/hwsim/rx_rssi" >/dev/null; }
+	rx_rssi "$AP2_PHY" -95 # the second AP starts far away
+fi
+sudo ip netns add vibesup
+sudo "$IW" phy "$STA_PHY" set netns name vibesup
+STA_DEV=$(in_ns ls /sys/class/net | grep -v '^lo$')
+
+if [ "${CAPTURE:-0}" = 1 ]; then
+	# hwsim0 sees all frames of all simulated radios.
+	sudo ip link set hwsim0 up
+	sudo "$TCPDUMP" -i hwsim0 -w "$LOGS/air.pcap" 2>/dev/null &
+	TCPDUMP_PID=$!
+fi
+
+# --- The AP
+
+# The log of all hostapd runs is one file:
+# count what a restarted hostapd is expected to log again.
+count() { grep -c -- "$1" "$2" || true; }
+start_ap() {
+	enabled=$(count AP-ENABLED "$LOGS/hostapd.log")
+	# -d -K: log the keys hostapd derives and chooses, for the check of the keys below.
+	# With ROAM=1, both APs in one hostapd: only then do they share PMKs.
+	sudo "$HOSTAPD" -t -d -K "$LOGS/hostapd.conf" $([ "$ROAM" = 1 ] && echo "$LOGS/hostapd2.conf") >> "$LOGS/hostapd.log" 2>&1 &
+	HOSTAPD_PID=$!
+	for _ in $(seq 100); do
+		[ "$(count AP-ENABLED "$LOGS/hostapd.log")" -gt "$((enabled + ROAM))" ] && return
+		# hostapd exits if it cannot create the AP.
+		sudo kill -0 "$HOSTAPD_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	echo "hostapd could not start the AP:"
+	tail -5 "$LOGS/hostapd.log"
+	exit 77
+}
+: > "$LOGS/hostapd.log"
+
+cat > "$LOGS/hostapd.conf" <<EOF
+interface=$AP_DEV
+driver=nl80211
+ssid=$SSID
+hw_mode=g
+channel=6
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$PASSPHRASE
+ctrl_interface=$LOGS/hostapd-ctrl
+# Renew keys often, to see the group key handshake and repeated 4-way handshakes:
+wpa_group_rekey=10
+wpa_ptk_rekey=15
+EOF
+if [ "${KRACK:-0}" = 1 ]; then
+	# Only the retransmissions should install keys (or rather, not).
+	printf 'wpa_group_rekey=0\nwpa_ptk_rekey=0\n' >> "$LOGS/hostapd.conf"
+fi
+if [ -n "$EAP" ]; then
+	printf 'wpa_key_mgmt=%s\nieee8021x=1\n' "${EAP_KEY_MGMT:-WPA-EAP}" >> "$LOGS/hostapd.conf"
+	if [ -n "${RADIUS_DIR:-}" ]; then
+		cat >> "$LOGS/hostapd.conf" <<EOF
+own_ip_addr=127.0.0.1
+nas_identifier=hwsim
+auth_server_addr=127.0.0.1
+auth_server_port=1812
+auth_server_shared_secret=$(cat "$RADIUS_DIR/secret")
+EOF
+	else
+		cat >> "$LOGS/hostapd.conf" <<EOF
+eap_server=1
+eap_user_file=$LOGS/eap_users
+ca_cert=$EAP_CERTS/ca.pem
+server_cert=$EAP_CERTS/server.pem
+private_key=$EAP_CERTS/server.key
+EOF
+		# hostapd's EAP server does TLS 1.3 only when asked to.
+		[ "$EAP" = tls ] && echo 'tls_flags=[ENABLE-TLSv1.3]' >> "$LOGS/hostapd.conf"
+	fi
+fi
+printf '%s\n' "${HOSTAPD_EXTRA:-}" >> "$LOGS/hostapd.conf"
+if [ "$ROAM" = 1 ]; then
+	printf 'bridge=brhwsim\nokc=1\n' >> "$LOGS/hostapd.conf"
+	sed -e "s/^interface=.*/interface=$AP2_DEV/" -e 's/^channel=.*/channel=11/' "$LOGS/hostapd.conf" > "$LOGS/hostapd2.conf"
+fi
+start_ap
+sudo ip addr add 10.77.0.1/24 dev "$AP_NET"
+
+# --- The station
+
+in_ns ip link set "$STA_DEV" up
+in_ns ip addr add 10.77.0.2/24 dev "$STA_DEV"
+wpa_supplicant_conf() {
+	WPAS_NETWORK=${WPAS_NETWORK:-${WPAS_REFERENCE:-}}
+	[ "$HIDDEN" = 1 ] && WPAS_NETWORK="$WPAS_NETWORK
+	scan_ssid=1"
+	if [ -z "$EAP" ]; then
+		psk="\"$TRY_PASSPHRASE\""
+		[ "${PSK_HEX:-0}" = 1 ] && psk=$TRY_PASSPHRASE # unquoted: hexadecimal digits
+		# sae_pwe=2: both ways to derive SAE's password element.
+		printf 'sae_pwe=2\nnetwork={\n\tssid="%s"\n\tpsk=%s\n%s\n}\n' "$SSID" "$psk" "$WPAS_NETWORK"
+		return
+	fi
+	printf 'network={\n\tssid="%s"\n\tkey_mgmt=WPA-EAP WPA-EAP-SHA256\n' "$SSID"
+	case $EAP in
+	peap) printf '\teap=PEAP\n\tphase2="auth=MSCHAPV2"\n' ;;
+	ttls) printf '\teap=TTLS\n\tphase2="autheap=MSCHAPV2"\n' ;;
+	ttls-pap) printf '\teap=TTLS\n\tphase2="auth=PAP"\n' ;;
+	tls*) printf '\teap=TLS\n\tclient_cert="%s"\n\tprivate_key="%s"\n' "$EAP_CERTS/alice.pem" "$EAP_CERTS/alice.key" ;;
+	esac
+	# Only the realm outside the tunnel.
+	case $EAP in tls*) ;; *) printf '\tanonymous_identity="anonymous@%s"\n' "${EAP_IDENTITY#*@}" ;; esac
+	printf '\tidentity="%s"\n\tpassword="%s"\n\tca_cert="%s"\n\tdomain_suffix_match="%s"\n%s\n}\n' \
+		"$EAP_IDENTITY" "$TRY_PASSPHRASE" "$EAP_CERTS/ca.pem" "$EAP_SERVER_NAME" "$WPAS_NETWORK"
+}
+start_station() {
+	case "$STATION" in
+	wpa_supplicant)
+		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"
+		in_ns "$(nixbin wpa_supplicant wpa_supplicant)" -D nl80211 -i "$STA_DEV" -c "$LOGS/wpa_supplicant.conf" >> "$LOGS/station.log" 2>&1 &
+		;;
+	*)
+		echo "unknown STATION=$STATION"
+		exit 1
+		;;
+	esac
+}
+start_station
+
+# --- Checks
+
+wait_authorized() { # <seconds>
+	echo "=== waiting (up to $1 s) for the AP to authorize the station"
+	for _ in $(seq $(($1 * 2))); do
+		for d in $AP_DEVS; do
+			sudo "$IW" dev "$d" station dump | grep -q 'authorized:.*yes' && return
+		done
+		sleep 0.5
+	done
+}
+# Pings from the station are unicast frames, which use the pairwise key.
+# ARP requests from the AP are broadcast frames, which use the group key:
+# the station can only answer if it can decrypt them.
+# Every request must be answered.
+# We count, because ping and arping exit with 0 as long as some replies arrive.
+ping_both() { # <seconds>
+	echo "=== unicast pings from the station, broadcast ARP requests from the AP"
+	in_ns ping -q -i 0.2 -c $(($1 * 5)) 10.77.0.1 > "$LOGS/ping.txt" 2>&1 &
+	unicast=$!
+	# -b: broadcast every request.
+	# arping otherwise sends all but the first to the address it learned,
+	# i.e. with the pairwise key.
+	sudo "$ARPING" -b -I "$AP_NET" -c "$1" 10.77.0.2 > "$LOGS/arping.txt" 2>&1 || true
+	wait "$unicast" || true
+	grep -E 'transmitted|rtt' "$LOGS/ping.txt" || true
+	grep -E '^(Sent|Received)' "$LOGS/arping.txt" || true
+	grep -q "^$(($1 * 5)) packets transmitted, $(($1 * 5)) received" "$LOGS/ping.txt" || fail "pings were lost"
+	grep -q "^Sent $1 probes ($1 broadcast" "$LOGS/arping.txt" || fail "arping did not send $1 broadcasts"
+	# At least: the station's own ARP traffic can add a reply.
+	answered=$(sed -n 's/^Received \([0-9]*\) response.*/\1/p' "$LOGS/arping.txt")
+	[ "${answered:-0}" -ge "$1" ] || fail "ARP requests were not answered"
+}
+fail() {
+	echo "$1"
+	OK=0
+}
+sta_addr() { sudo "$IW" dev "$AP_DEV" station dump | awk '/^Station/ { print $2 }'; }
+
+OK=1
+CONNECTIONS=1
+wait_authorized 30
+ping_both 3
+
+if [ "$OK" = 1 ] && [ "$ROAM" = 1 ]; then
+	echo "=== the first AP fades (-80 dBm), the second one comes near (-30 dBm): the station must roam"
+	rx_rssi "$AP_PHY" -100
+	rx_rssi "$AP2_PHY" -50
+	roamed=0
+	for _ in $(seq 120); do
+		sudo "$IW" dev "$AP2_DEV" station dump | grep -q 'authorized:.*yes' && roamed=1 && break
+		sleep 0.5
+	done
+	[ "$roamed" = 1 ] || fail "the station did not roam to the second AP"
+	ping_both 3
+	CONNECTIONS=2
+	if [ -n "$EAP" ]; then
+		grep -E 'OKC match|PMKID found from PMKSA cache|CTRL-EVENT-EAP-STARTED' "$LOGS/hostapd.log" || true
+		[ "$(count 'OKC match for PMKID' "$LOGS/hostapd.log")" -ge 1 ] || fail "the second AP did not take the first one's PMK (OKC)"
+		[ "$(count CTRL-EVENT-EAP-STARTED "$LOGS/hostapd.log")" = 1 ] || fail "EAP more than once"
+	fi
+fi
+if [ "$OK" = 1 ] && [ "${RESTART_AP:-0}" = 1 ]; then
+	echo "=== restarting the AP"
+	sudo kill "$HOSTAPD_PID"
+	sleep 3
+	start_ap
+	wait_authorized 60
+	ping_both 3
+	CONNECTIONS=2
+fi
+if [ "$OK" = 1 ] && [ "${KICK:-0}" != 0 ]; then
+	echo "=== letting the connection last, then the AP drops the station"
+	sleep 35
+	if [ "$KICK" = move ]; then
+		sudo kill "$HOSTAPD_PID"
+		sleep 1
+		sed -i 's/^channel=.*/channel=11/' "$LOGS/hostapd.conf"
+		since=$(date +%s%N)
+		start_ap
+	else
+		hostapd_cli deauthenticate "$(sta_addr)"
+		since=$(date +%s%N)
+	fi
+	sleep 0.5
+	wait_authorized 30
+	echo "reconnected after $((($(date +%s%N) - since) / 1000000)) ms (to within 500 ms)"
+	ping_both 3
+	CONNECTIONS=$((CONNECTIONS + 1))
+fi
+forget_silently() {
+	hostapd_cli deauthenticate "$(sta_addr)" tx=0
+	since=$(date +%s%N)
+	sleep 0.5
+	# No pings meanwhile: the station must notice on its own.
+	wait_authorized 60
+	echo "reconnected after $((($(date +%s%N) - since) / 1000000)) ms (to within 500 ms)"
+	ping_both 3
+	CONNECTIONS=$((CONNECTIONS + 1))
+}
+if [ "$OK" = 1 ] && [ "${ZOMBIE:-0}" != 0 ]; then
+	# Any frame from the station gets it out:
+	# the AP answers with a deauthentication (reason 7).
+	# Keep the station quiet, like an idle appliance:
+	# no IPv6 (autoconfiguration on each new association),
+	# and no ARP probes for the AP's address (5 s after the pings).
+	in_ns sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6'
+	in_ns ip neigh replace 10.77.0.1 lladdr "$(cat "/sys/class/net/$AP_DEV/address")" dev "$STA_DEV" nud permanent
+	echo "=== letting the connection last, then the AP forgets the station silently"
+	sleep 35
+	forget_silently
+	if [ "$ZOMBIE" = twice ]; then
+		echo "=== the AP forgets the station again"
+		forget_silently
+	fi
+fi
+if [ "$OK" = 1 ] && [ "${SAQUERY:-0}" = 1 ]; then
+	echo "=== an unprotected deauthentication (as anyone could send)"
+	# hostapd cannot send one (mac80211 protects it anyway),
+	# so inject it like an attacker:
+	# a radiotap header and the frame (IEEE 802.11-2020, 9.3.3.12),
+	# on a monitor interface of the AP's radio.
+	sudo "$IW" phy "$AP_PHY" interface add spoof0 type monitor
+	sudo ip link set spoof0 up
+	sudo "$(nixbin python3 python3)" -I -c '
+import socket, sys
+mac = lambda s: bytes.fromhex(s.replace(":", ""))
+dst, src = mac(sys.argv[1]), mac(sys.argv[2])
+radiotap = bytes([0, 0, 8, 0, 0, 0, 0, 0])
+reason = (7).to_bytes(2, "little") # class 3 frame from a station the AP does not know
+deauth = bytes([0xc0, 0, 0, 0]) + dst + src + src + bytes(2) + reason
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(("spoof0", 0))
+s.send(radiotap + deauth)
+' "$(sta_addr)" "$(cat "/sys/class/net/$AP_DEV/address")"
+	sleep 2
+	grep -q 'Received SA Query Request' "$LOGS/hostapd.log" || fail "the station did not send an SA query"
+	ping_both 3
+	[ "$(count AP-STA-CONNECTED "$LOGS/hostapd.log")" = 1 ] || fail "the station reconnected after an unprotected deauthentication"
+	echo "=== the AP forgets the station"
+	hostapd_cli deauthenticate "$(sta_addr)" tx=0
+	in_ns ping -q -c 3 10.77.0.1 >/dev/null || true # provokes the AP's deauthentication
+	wait_authorized 30
+	ping_both 3
+	CONNECTIONS=2
+fi
+if [ "$OK" = 1 ] && [ "${KRACK:-0}" = 1 ]; then
+	echo "=== retransmitting handshake messages (KRACK)"
+	addr=$(sta_addr)
+	# Each command makes hostapd send the message again,
+	# with the current keys and a new replay counter:
+	# what an attacker who delays and replays the AP's messages achieves.
+	for cmd in "RESEND_M3 $addr" "RESEND_GROUP_M1 $addr" \
+		"RESEND_M1 $addr" "RESEND_M3 $addr" \
+		"RESEND_M1 $addr change-anonce" "RESEND_M1 $addr" "RESEND_M3 $addr"; do
+		reply=$(hostapd_cli raw $cmd)
+		echo "hostapd_cli raw $cmd: $reply"
+		[ "$reply" = OK ] || OK=0
+		sleep 0.5
+	done
+	ping_both 3
+fi
+if [ "${SOAK:-0}" -gt 0 ]; then
+	echo "=== pinging for $SOAK seconds (spanning rekeys)"
+	ping_both "$SOAK"
+	pairwise=$(count 'pairwise key handshake completed' "$LOGS/hostapd.log")
+	group=$(count 'group key handshake completed' "$LOGS/hostapd.log")
+	echo "=== completed handshakes: $pairwise pairwise, $group group"
+	[ "$pairwise" -ge $((1 + SOAK / 15)) ] || fail "expected at least $((1 + SOAK / 15)) pairwise handshakes"
+	[ "$group" -ge $((SOAK / 10 - 1)) ] || fail "expected at least $((SOAK / 10 - 1)) group handshakes"
+	if [ "${REAUTH:-0}" -gt 0 ]; then
+		# Each one is EAP from the start, on the connection that is there.
+		eaps=$(count CTRL-EVENT-EAP-SUCCESS "$LOGS/hostapd.log")
+		echo "=== EAP succeeded $eaps times"
+		[ "$eaps" -ge $((1 + REAUTH)) ] || fail "expected at least $REAUTH reauthentications"
+	fi
+fi
+
+n=$(count AP-STA-CONNECTED "$LOGS/hostapd.log")
+[ "$n" = "$CONNECTIONS" ] || fail "$n connections, want $CONNECTIONS: the station must connect once, and again only where the scenario makes it"
+if [ -n "$EAP" ] && [ "${KICK:-0}" = 1 ]; then
+	# hostapd keeps the PMK when it drops the station.
+	echo "=== PMKSA caching"
+	grep -E 'PMKID found from PMKSA cache|CTRL-EVENT-EAP-STARTED' "$LOGS/hostapd.log" || true
+	[ "$(count 'PMKID found from PMKSA cache' "$LOGS/hostapd.log")" -ge 1 ] || fail "the station did not offer the cached PMK"
+	[ "$(count CTRL-EVENT-EAP-STARTED "$LOGS/hostapd.log")" = 1 ] || fail "EAP more than once"
+fi
+
+# mac80211 shows the keys installed on a radio in debugfs.
+# Every key of the station's radio
+# must be a pairwise or group key that hostapd logged,
+# and none may be all zeros, whatever the station did to get there.
+echo "=== keys installed on the station's radio"
+ap_keys=$(grep -oE 'TK - hexdump\(len=(16|32)\):( [0-9a-f]{2})+' "$LOGS/hostapd.log" |
+	sed -e 's/.*://' -e 's/ //g' | sort -u)
+n=0
+for f in $(sudo sh -c "ls /sys/kernel/debug/ieee80211/$STA_PHY/keys/*/key"); do
+	key=$(sudo cat "$f")
+	n=$((n + 1))
+	if [ -z "$(echo "$key" | tr -d 0)" ]; then
+		fail "all-zero key in $f"
+	elif ! echo "$ap_keys" | grep -qx "$key"; then
+		fail "key in $f is not one that hostapd logged"
+	fi
+done
+echo "$n keys installed"
+[ "$n" -ge 2 ] || fail "expected at least a pairwise and a group key"
+
+if [ -n "${TCPDUMP_PID:-}" ]; then
+	sudo kill "$TCPDUMP_PID"
+	TCPDUMP_PID=
+	sleep 1
+	# tcpdump prints encrypted data frames as "Data IV: … KeyID n"
+	# (KeyID 0: pairwise key, 1–3: group key).
+	# Anything else is plaintext.
+	echo "=== data frames on the air"
+	sudo "$TCPDUMP" -r "$LOGS/air.pcap" -nn 'type data' 2>/dev/null |
+		sed -e 's/.*Data IV:.*\(KeyID [0-9]\).*/encrypted, \1/' \
+			-e 's/.*EAPOL key.*/unencrypted: EAPOL/' \
+			-e '/^encrypted\|^unencrypted/!s/.* MHz [0-9a-z]* /UNENCRYPTED: /' \
+			> "$LOGS/air.txt"
+	sort "$LOGS/air.txt" | uniq -c
+	grep -q '^UNENCRYPTED' "$LOGS/air.txt" && fail "unencrypted data frames on the air"
+	# Only the 4-way handshake of each connection goes out in the clear.
+	clear=$(count '^unencrypted: EAPOL' "$LOGS/air.txt")
+	[ "$clear" = $((4 * CONNECTIONS)) ] || fail "$clear unencrypted EAPOL frames, want $((4 * CONNECTIONS))"
+fi
+
+echo "=== AP's view of the station"
+for d in $AP_DEVS; do sudo "$IW" dev "$d" station dump | grep -E 'Station|authorized' || true; done
+echo "=== station log"
+cat "$LOGS/station.log"
+echo "=== hostapd log (excerpt)"
+grep -E 'AP-STA|handshake completed|PSK-MISMATCH|SAE: Confirm mismatch|CTRL-EVENT-EAP-(SUCCESS|FAILURE)' "$LOGS/hostapd.log" || true
+echo "(all logs in $LOGS)"
+if [ "$OK" = 1 ]; then echo PASS; else echo FAIL; exit 1; fi
