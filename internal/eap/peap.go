@@ -140,6 +140,7 @@ func (p *peap) result(b []byte) ([]byte, error) {
 			}
 			resp = append(resp, ours...)
 		}
+		p.finished = true
 	case tlvResultFailure:
 		p.logf("EAP: the server reports failure in phase 2")
 	default:

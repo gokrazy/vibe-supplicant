@@ -154,8 +154,9 @@ type testServer struct {
 	nakFirst byte   // propose this method first (0: none)
 
 	// a rogue server, which does not know the password
-	noMSCHAPSuccess bool // PEAP: the Result TLV with success right after the MS-CHAPv2 response
-	wrongAuthResp   bool // MS-CHAPv2: the authenticator response for another password
+	noMSCHAPSuccess bool   // PEAP: the Result TLV with success right after the MS-CHAPv2 response
+	wrongAuthResp   bool   // MS-CHAPv2: the authenticator response for another password
+	commitment      []byte // EAP-TLS with TLS 1.3: the application data after the handshake (nil: the 0 byte)
 
 	// PEAP's crypto binding, the server's Crypto-Binding TLV:
 	// "" (like hostapd) with the right MAC, "none" (like FreeRADIUS), "wrongMAC",
@@ -174,6 +175,7 @@ type testServer struct {
 	tunnel   *tunnel
 	key      []byte // the MSK, from the server's TLS side
 	tlsKey   []byte // the MSK without PEAP's crypto binding
+	proved   bool   // the server's TLS side sent the last thing the peer checks
 	accepted bool   // the server's TLS side accepted the peer
 	rejected bool   // …or rejected it
 	sentLast bool   // the server's TLS side has nothing more to say
@@ -290,7 +292,7 @@ func (srv *testServer) start() []byte {
 	srv.close()
 	srv.framing = framing{}
 	srv.tunnel = newTunnel()
-	srv.accepted, srv.rejected, srv.sentLast = false, false, false
+	srv.proved, srv.accepted, srv.rejected, srv.sentLast = false, false, false, false
 	cfg := &tls.Config{
 		Certificates: []tls.Certificate{srv.pki.server},
 		MinVersion:   tls.VersionTLS12,
@@ -354,8 +356,13 @@ func (srv *testServer) runTLS(conn *tls.Conn) error {
 }
 
 func (srv *testServer) runEAPTLS(conn *tls.Conn, cs tls.ConnectionState) error {
+	srv.proved = true
 	if cs.Version >= tls.VersionTLS13 {
-		if _, err := conn.Write([]byte{0}); err != nil {
+		commitment := srv.commitment
+		if commitment == nil {
+			commitment = []byte{0}
+		}
+		if _, err := conn.Write(commitment); err != nil {
 			return err
 		}
 	}
@@ -465,6 +472,7 @@ func (srv *testServer) runPEAP(conn *tls.Conn) error {
 		wantResp = append(wantResp, ours...)
 	}
 	tlv = append(tlv, srv.extraTLV...)
+	srv.proved = true
 	if err := write(packet{code: codeRequest, id: 8, typ: typeTLV, data: tlv}.marshal()); err != nil {
 		return err
 	}
@@ -534,6 +542,7 @@ func (srv *testServer) runTTLS(conn *tls.Conn, cs tls.ConnectionState) error {
 		ident++
 	}
 	success := append([]byte{ident}, authenticatorResponse(srv.authPassword(), ntResp, peerChal, chal[:16], srv.gotInner)...)
+	srv.proved = true
 	if err := srv.write(conn, append(appendAVP(nil, avpMSCHAP2Success, vendorMicrosoft, success), srv.extraAVP...)); err != nil {
 		return err
 	}

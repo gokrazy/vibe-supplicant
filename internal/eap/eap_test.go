@@ -3,6 +3,7 @@ package eap
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -275,6 +276,69 @@ func TestUnproven(t *testing.T) {
 	}
 }
 
+// With TLS 1.3, the server says that it accepted our certificate
+// with a single byte of application data, 0. Anything else is not a success.
+func TestTLS13Commitment(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	for _, commitment := range [][]byte{{1}, {0, 0}} {
+		t.Run(fmt.Sprintf("%x", commitment), func(t *testing.T) {
+			srv := newTestServer(t, pki, typeTLS)
+			srv.tls13, srv.commitment = true, commitment
+			peer := newTestPeer(t, pki.config("tls"))
+			res, err := srv.converse(peer)
+			if res == Succeeded || peer.MSK() != nil {
+				t.Fatalf("conversation: %v, MSK %x; want no success", res, peer.MSK())
+			}
+			if err == nil || !strings.Contains(err.Error(), "unexpected application data") {
+				t.Errorf("conversation: %v; want an error about the application data", err)
+			}
+		})
+	}
+}
+
+// An EAP-Success, which anyone can send, ends the conversation
+// only once the server has sent the last thing our method checks.
+func TestEarlySuccess(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	success := packet{code: codeSuccess, id: 1}.marshal()
+	for _, tt := range []struct {
+		name  string
+		typ   byte
+		tls13 bool
+	}{
+		{"PEAP", typePEAP, false},
+		{"TTLS", typeTTLS, false},
+		{"TLS12", typeTLS, false},
+		{"TLS13", typeTLS, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestServer(t, pki, tt.typ)
+			srv.tls13 = tt.tls13
+			peer := newTestPeer(t, pki.config(configName(tt.typ)))
+			req := srv.request(typeIdentity, nil)
+			proved := false // the peer has the request with the server's proof
+			for round := 0; ; round++ {
+				if _, res, err := peer.Handle(success); res == Succeeded {
+					if !proved {
+						t.Fatalf("round %d: a forged EAP-Success ended the conversation before the server proved anything", round)
+					}
+					return
+				} else if err == nil || res != Continue {
+					t.Fatalf("round %d: forged EAP-Success: %v, %v; want an error, Continue", round, res, err)
+				}
+				resp, _, err := peer.Handle(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proved = srv.proved
+				if req, err = srv.next(resp); err != nil {
+					t.Fatalf("server: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // A retransmitted request gets the same response,
 // without going through the method again.
 func TestRetransmission(t *testing.T) {
@@ -295,5 +359,44 @@ func TestRetransmission(t *testing.T) {
 	}
 	if !bytes.Equal(first, again) {
 		t.Errorf("response to the retransmission differs")
+	}
+}
+
+// An EAP-Failure counts only as the end of a conversation in progress,
+// with the identifier of the last request. An EAP-Success likewise ends one only once.
+func TestFinal(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	peer := newTestPeer(t, pki.config("peap"))
+	failure := func(id byte) []byte { return packet{code: codeFailure, id: id}.marshal() }
+	if _, res, err := peer.Handle(failure(0)); err == nil || res != Continue {
+		t.Errorf("failure before any request: %v, %v; want an error, Continue", res, err)
+	}
+	if _, _, err := peer.Handle(packet{code: codeRequest, id: 7, typ: typeIdentity}.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []byte{6, 8, 0xab} {
+		if _, res, err := peer.Handle(failure(id)); err == nil || res != Continue {
+			t.Errorf("failure with identifier %d after request 7: %v, %v; want an error, Continue", id, res, err)
+		}
+	}
+	// Before any method, it is no sign of wrong credentials.
+	if _, res, err := peer.Handle(failure(7)); err != nil || res != Failed || peer.Started() || peer.Nakked() {
+		t.Errorf("failure with identifier 7 after request 7: %v, %v, Started() = %v, Nakked() = %v; want Failed, before any method", res, err, peer.Started(), peer.Nakked())
+	}
+	if _, res, err := peer.Handle(failure(7)); err == nil || res != Continue {
+		t.Errorf("second failure: %v, %v; want an error, Continue", res, err)
+	}
+
+	srv := newTestServer(t, pki, typePEAP)
+	if res, err := srv.converse(peer); err != nil || res != Succeeded {
+		t.Fatalf("conversation: %v, %v; want success", res, err)
+	}
+	for _, code := range []byte{codeSuccess, codeFailure} {
+		if _, res, err := peer.Handle(srv.final(code)); err == nil || res != Continue {
+			t.Errorf("packet with code %d after the conversation ended: %v, %v; want an error, Continue", code, res, err)
+		}
+	}
+	if !bytes.Equal(peer.MSK(), srv.key) {
+		t.Errorf("MSK() = %x after forged packets, want the conversation's %x", peer.MSK(), srv.key)
 	}
 }

@@ -244,6 +244,9 @@ type method struct {
 	tunnel  *tunnel
 	server  *verifier
 	key     []byte // the MSK, from the handshake on
+	// finished: we checked the server,
+	// and it accepted us as far as the method can tell.
+	finished bool
 }
 
 func newMethod(s *Settings, logf func(string, ...any)) *method {
@@ -363,15 +366,26 @@ func (m *method) readMessage(conn *tls.Conn, buf []byte) (int, error) {
 // EAP-TLS: the handshake, with our client certificate,
 // is the whole authentication.
 func newEAPTLS(m *method) func(*tls.Conn, tls.ConnectionState) error {
-	return func(conn *tls.Conn, _ tls.ConnectionState) error {
-		// With TLS 1.3, the server ends with one byte of application data
-		// (RFC 9190, 2.5). Our ACK goes out with the next read.
+	return func(conn *tls.Conn, cs tls.ConnectionState) error {
 		var b [16]byte
-		for {
-			if _, err := conn.Read(b[:]); err != nil {
+		if cs.Version >= tls.VersionTLS13 {
+			// With TLS 1.3, the server says that it accepted our certificate
+			// with one byte, 0 (RFC 9190, 2.5).
+			n, err := conn.Read(b[:])
+			if err != nil {
 				return err
 			}
+			if n != 1 || b[0] != 0 {
+				return fmt.Errorf("unexpected application data from the server: %x", b[:n])
+			}
 		}
+		m.finished = true
+		// Our ACK goes out with this read, then the server sends EAP-Success.
+		n, err := conn.Read(b[:])
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected application data from the server: %x", b[:n])
 	}
 }
 

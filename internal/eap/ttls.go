@@ -50,6 +50,8 @@ func (t *ttls) run(conn *tls.Conn, cs tls.ConnectionState) error {
 		pw := []byte(t.cfg.password)
 		pw = append(pw, make([]byte, (16-len(pw)%16)%16)...)
 		avps = appendAVP(avps, avpUserPassword, 0, pw)
+		// PAP gives the server nothing to prove.
+		t.finished = true
 	} else {
 		// The challenge (16 bytes) and the MS-CHAPv2 identifier (1 byte)
 		// come from the TLS session (RFC 5281, 11.1).
@@ -98,6 +100,7 @@ func (t *ttls) reply(b []byte) error {
 			if err := t.mschap.checkSuccess(data[1:]); err != nil {
 				return err
 			}
+			t.finished = true
 		case vendor == vendorMicrosoft && code == avpMSCHAPError:
 			if len(data) > 0 {
 				data = data[1:] // the identifier

@@ -105,6 +105,7 @@ type Peer struct {
 	lastHash [sha256.Size]byte
 	lastResp []byte
 
+	talking   bool // we answered a request, and no success or failure since
 	succeeded bool // the method is done, until the next identity request
 }
 
@@ -143,17 +144,31 @@ func (p *Peer) Handle(b []byte) (resp []byte, _ Result, _ error) {
 	}
 	resp = packet{code: codeResponse, id: pkt.id, typ: typ, data: data}.marshal()
 	p.lastID, p.lastHash, p.lastResp = pkt.id, hash, resp
+	p.talking = true
 	return resp, Continue, nil
 }
 
+// Neither an EAP-Success nor an EAP-Failure is protected,
+// so one counts only as the end of a conversation in progress
+// (RFC 4137, 4.6).
 func (p *Peer) final(pkt packet) (Result, error) {
+	if !p.talking {
+		return Continue, errors.New("EAP-Success or EAP-Failure without a conversation in progress")
+	}
 	if pkt.code == codeFailure {
+		// Not the identifier plus 1 or 2 of some old servers,
+		// which wpa_supplicant takes (eap_workaround).
+		if pkt.id != p.lastID {
+			return Continue, fmt.Errorf("EAP-Failure with identifier %d, but the last request had %d", pkt.id, p.lastID)
+		}
+		p.talking = false
 		return Failed, nil
 	}
-	if p.method == nil || p.method.key == nil {
-		return Continue, errors.New("EAP-Success before the TLS handshake completed")
+	// A success's identifier proves nothing; the 4-way handshake does.
+	if p.method == nil || !p.method.finished {
+		return Continue, errors.New("EAP-Success before the method completed")
 	}
-	p.succeeded = true
+	p.talking, p.succeeded = false, true
 	// Ends its goroutine; the key stays.
 	p.method.close()
 	return Succeeded, nil
