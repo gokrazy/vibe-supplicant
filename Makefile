@@ -1,8 +1,11 @@
-.PHONY: all test
+.PHONY: all test install
 
-all: test
+all: install
 
 test:
 	go vet ./...
 	go test -race -fullpath ./...
 	go tool staticcheck ./...
+
+install: test
+	CGO_ENABLED=0 go install ./cmd/...

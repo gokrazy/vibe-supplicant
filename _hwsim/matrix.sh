@@ -2,6 +2,7 @@
 # Runs the scenarios of run.sh against each station
 # and prints which ones pass, as a table:
 #
+#   vibesup         the supplicant of this repository
 #   firmware-like   wpa_supplicant restricted to what a WiFi chip does
 #                   when its firmware runs the 4-way handshake
 #                   (WPA2, AKM PSK, CCMP-128, no management frame protection):
@@ -10,6 +11,8 @@
 #
 # Each cell is PASS, FAIL, or "no AP" (this hostapd cannot create the AP).
 # matrix.sh fails if a cell is not what its scenario expects.
+# vibesup is under development:
+# it runs only the scenarios it is known to pass (VIBESUP_ROWS).
 # With a wrong passphrase, FAIL is expected,
 # and hostapd must have reported the mismatch:
 # failing for another reason does not count.
@@ -25,7 +28,7 @@ set -u
 here=$(dirname "$0")
 logdir=$(mktemp -d)
 only="$*"
-stations=${STATIONS:-firmware-like wpa_supplicant}
+stations=${STATIONS:-vibesup firmware-like wpa_supplicant}
 failed=0
 known=
 skipped=
@@ -39,6 +42,9 @@ FIRMWARE_LIKE='	key_mgmt=WPA-PSK
 	group=CCMP
 	ieee80211w=0
 	scan_ssid=1'
+
+# What vibesup passes so far; its cell is "-" in every other scenario.
+VIBESUP_ROWS="wpa2 capture rekey hidden unicode wpa1-wpa2 wrong-passphrase"
 
 unexpected() {
 	echo "UNEXPECTED: $1" >&2
@@ -72,6 +78,10 @@ scenario() {
 	row="| $name | $desc |"
 	for station in $stations; do
 		log="$logdir/$name-$station.log"
+		if [ "$station" = vibesup ] && ! echo " $VIBESUP_ROWS " | grep -q " $name "; then
+			row="$row - |"
+			continue
+		fi
 		case $station in
 		firmware-like) env STATION=wpa_supplicant WPAS_NETWORK="$FIRMWARE_LIKE" "$@" "$here/run.sh" > "$log" 2>&1 ;;
 		*) env STATION="$station" "$@" "$here/run.sh" > "$log" 2>&1 ;;

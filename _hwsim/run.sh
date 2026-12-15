@@ -26,7 +26,8 @@
 # The scenario is in the environment:
 #
 #   STATION=        what runs on the station radio:
-#                     wpa_supplicant  as the reference (default)
+#                     vibesup         the supplicant of this repository (default)
+#                     wpa_supplicant  as the reference
 #   WPAS_NETWORK=   extra lines for wpa_supplicant's network block
 #   WPAS_REFERENCE= the same, but only used if WPAS_NETWORK is not set
 #                   (what a user would configure, e.g. key_mgmt=SAE)
@@ -92,7 +93,14 @@ PASSPHRASE=${PASSPHRASE:-correct-horse-battery}
 TRY_PASSPHRASE=$PASSPHRASE
 [ "${WRONG:-0}" = 1 ] && TRY_PASSPHRASE=wrong-passphrase
 HIDDEN=${HIDDEN:-0}
-STATION=${STATION:-wpa_supplicant}
+STATION=${STATION:-vibesup}
+if [ "$STATION" = vibesup ]; then
+	# Test the code in this checkout, not whatever binary is installed.
+	# (Under the lock: every checkout installs to the same place.)
+	(cd "$here/.." && go install ./cmd/vibesup)
+	GOBIN=$(go env GOBIN)
+	GOBIN=${GOBIN:-$(go env GOPATH)/bin}
+fi
 ROAM=${ROAM:-0}
 EAP=${EAP:-}
 # The name is how lock.sh tells the hostapd of a run from any other.
@@ -289,6 +297,9 @@ wpa_supplicant_conf() {
 }
 start_station() {
 	case "$STATION" in
+	vibesup)
+		in_ns env PASSPHRASE="$TRY_PASSPHRASE" "$GOBIN/vibesup" -interface="$STA_DEV" -ssid="$SSID" >> "$LOGS/station.log" 2>&1 &
+		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"
 		in_ns "$(nixbin wpa_supplicant wpa_supplicant)" -D nl80211 -i "$STA_DEV" -c "$LOGS/wpa_supplicant.conf" >> "$LOGS/station.log" 2>&1 &
