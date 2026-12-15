@@ -485,6 +485,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 
 		disableTransition: c.disableTransition,
 		saQuery:           ap.n.mfp && labor.asksSAQuery(),
+		stationCheck:      labor.stationCheck(),
 		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
 		hs: &handshake{
 			akm:     ap.n.akm,

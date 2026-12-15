@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,6 +26,7 @@ type fakeDriver struct {
 	calls  []string
 	fail   map[string]error // by call
 	frames [][]byte         // management frames sent
+	gone   atomic.Bool      // the driver no longer has us associated
 	auth   [][]byte         // SAE messages sent
 }
 
@@ -63,6 +65,10 @@ func (d *fakeDriver) deauthenticate(_ net.HardwareAddr, reason uint16) error {
 }
 func (d *fakeDriver) disconnect(reason uint16) error {
 	return d.call(fmt.Sprintf("disconnect %d", reason))
+}
+
+func (d *fakeDriver) associated(net.HardwareAddr) (bool, error) {
+	return !d.gone.Load(), d.call("associated?")
 }
 
 func (d *fakeDriver) sendFrame(frame []byte) error {
@@ -324,6 +330,56 @@ func TestSessionAnotherAP(t *testing.T) {
 		st.wantCalls("disconnect 3")
 		st.events <- disconnect(reasonDeauthLeaving, false)
 		st.wantExit("the driver connected to 02:00:00:00:00:77, not to 02:00:00:00:00:00", causeLocal)
+	})
+}
+
+// With a FullMAC driver, the firmware can drop the association
+// without an event.
+func TestSessionStationCheck(t *testing.T) {
+	start := func(t *testing.T, fail map[string]error) *sessionTest {
+		st := newSessionTest(t)
+		st.s.stationCheck = stationCheckInterval
+		st.drv.fail = fail
+		st.start(t.Context())
+		// Before the authorization, there is nothing to check.
+		time.Sleep(stationCheckInterval + time.Second)
+		st.handshake()
+		return st
+	}
+
+	t.Run("gone", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := start(t, nil)
+			time.Sleep(2*stationCheckInterval + time.Second)
+			st.wantCalls("associated?", "associated?")
+			st.drv.gone.Store(true)
+			time.Sleep(stationCheckInterval)
+			st.wantExit("the driver no longer has us associated with 02:00:00:00:00:00", causeAP)
+			st.wantCalls("associated?", fmt.Sprintf("disconnect %d", reasonDeauthLeaving))
+		})
+	})
+
+	// A driver that cannot say: we keep the connection.
+	t.Run("the driver cannot say", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := start(t, map[string]error{"associated?": unix.EOPNOTSUPP})
+			st.drv.gone.Store(true)
+			time.Sleep(3*stationCheckInterval + time.Second)
+			st.wantCalls("associated?", "associated?", "associated?")
+			st.leave()
+		})
+	})
+
+	// mac80211 tells us.
+	t.Run("not with mac80211", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := startSession(t, t.Context())
+			st.handshake()
+			st.drv.gone.Store(true)
+			time.Sleep(3 * stationCheckInterval)
+			st.wantCalls()
+			st.leave()
+		})
 	})
 }
 

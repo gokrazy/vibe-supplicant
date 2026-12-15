@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"slices"
 	"testing"
@@ -96,6 +97,20 @@ func FuzzEventFromMessage(f *testing.F) {
 		if ev.frame != nil && (!bytes.Equal(ev.frame, a[unix.NL80211_ATTR_FRAME]) || !bytes.Equal(ev.from, a[unix.NL80211_ATTR_MAC])) {
 			t.Errorf("EAPOL frame %x from %x, the message has %x from %x", ev.frame, ev.from, a[unix.NL80211_ATTR_FRAME], a[unix.NL80211_ATTR_MAC])
 		}
+	})
+}
+
+func FuzzStationAssociated(f *testing.F) {
+	f.Add(encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
+		ae.Nested(unix.NL80211_ATTR_STA_INFO, func(nae *netlink.AttributeEncoder) error {
+			// struct nl80211_sta_flag_update: mask, set.
+			flags := binary.NativeEndian.AppendUint32(nil, 1<<unix.NL80211_STA_FLAG_ASSOCIATED)
+			nae.Bytes(unix.NL80211_STA_INFO_STA_FLAGS, binary.NativeEndian.AppendUint32(flags, 0))
+			return nil
+		})
+	}))
+	f.Fuzz(func(t *testing.T, reply []byte) {
+		stationAssociated(reply)
 	})
 }
 

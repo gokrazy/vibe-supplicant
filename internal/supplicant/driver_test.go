@@ -1,6 +1,7 @@
 package supplicant
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -153,6 +154,48 @@ func TestEAPOLOnPacketSocket(t *testing.T) {
 	} {
 		if got := tt.l.eapolOnPacketSocket(tt.n); got != tt.want {
 			t.Errorf("%s: eapolOnPacketSocket() = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestStationAssociated(t *testing.T) {
+	const assoc = 1 << unix.NL80211_STA_FLAG_ASSOCIATED
+	const authorized = 1 << unix.NL80211_STA_FLAG_AUTHORIZED
+	reply := func(flags []byte) []byte {
+		ae := netlink.NewAttributeEncoder()
+		ae.Uint32(unix.NL80211_ATTR_IFINDEX, 3)
+		ae.Bytes(unix.NL80211_ATTR_MAC, []byte{2, 0, 0, 0, 0, 1})
+		ae.Nested(unix.NL80211_ATTR_STA_INFO, func(nae *netlink.AttributeEncoder) error {
+			nae.Uint32(unix.NL80211_STA_INFO_INACTIVE_TIME, 1000)
+			if flags != nil {
+				nae.Bytes(unix.NL80211_STA_INFO_STA_FLAGS, flags)
+			}
+			return nil
+		})
+		b, err := ae.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	flags := func(mask, set uint32) []byte {
+		return binary.NativeEndian.AppendUint32(binary.NativeEndian.AppendUint32(nil, mask), set)
+	}
+	for _, tt := range []struct {
+		name  string
+		reply []byte
+		want  bool
+	}{
+		{"associated", reply(flags(assoc|authorized, assoc|authorized)), true},
+		// brcmfmac, after its firmware dropped the association silently.
+		{"not associated", reply(flags(assoc|authorized, 0)), false},
+		{"flag not reported", reply(flags(authorized, authorized)), true},
+		{"no flags", reply(nil), true},
+		{"short flags", reply([]byte{1, 2, 3}), true},
+	} {
+		got, err := stationAssociated(tt.reply)
+		if err != nil || got != tt.want {
+			t.Errorf("%s: stationAssociated() = %v, %v, want %v", tt.name, got, err, tt.want)
 		}
 	}
 }

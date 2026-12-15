@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -109,4 +110,15 @@ func (l labor) asksSAQuery() bool { return l.saQueryErr == nil && !l.firmwareJoi
 // or not at all: with SAE in firmware, the firmware does the key handshakes.
 func (l labor) eapolOnPacketSocket(n *negotiation) bool {
 	return !l.eapolOverNL80211 && !n.offload
+}
+
+// stationCheck is how often a session asks the driver
+// whether we are still associated (0: never, see session.checkStation):
+// only where the firmware joins,
+// and can therefore drop the association without the kernel knowing.
+func (l labor) stationCheck() time.Duration {
+	if l.firmwareJoins {
+		return stationCheckInterval
+	}
+	return 0
 }

@@ -570,6 +570,64 @@ func (nl *nl80211) installGroupKey(g *groupKey) error {
 	})
 }
 
+// associated reports whether the driver still has us associated with ap
+// (see session.checkStation).
+func (nl *nl80211) associated(ap net.HardwareAddr) (bool, error) {
+	msg, err := nl.message(unix.NL80211_CMD_GET_STATION, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_ATTR_MAC, ap)
+	})
+	if err != nil {
+		return false, err
+	}
+	var msgs []genetlink.Message
+	for try := 1; ; try++ {
+		msgs, err = nl.commands.Execute(msg, nl.family.ID, netlink.Request)
+		// brcmfmac waits for the firmware's answer interruptibly,
+		// and if a signal is pending, returns ERESTARTSYS,
+		// which the kernel cannot restart inside a netlink request
+		// (brcmf_sdio_dcmd_resp_wait): on the Pi Zero 2 W,
+		// the first check of a connection failed like this, twice.
+		// Asking again is safe for a query.
+		if try == 3 || !errors.Is(err, erestartsys) && !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil // the driver does not know the AP (any more)
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(msgs) != 1 {
+		return false, fmt.Errorf("NL80211_CMD_GET_STATION: %d replies, want 1", len(msgs))
+	}
+	return stationAssociated(msgs[0].Data)
+}
+
+// erestartsys is internal to the kernel, and escapes it here.
+const erestartsys = unix.Errno(512)
+
+// stationAssociated returns the associated flag of a station
+// in the reply to NL80211_CMD_GET_STATION,
+// or true if the driver does not report it.
+func stationAssociated(reply []byte) (bool, error) {
+	a, err := parseAttrs(reply)
+	if err != nil {
+		return false, err
+	}
+	info, err := parseAttrs(a[unix.NL80211_ATTR_STA_INFO])
+	if err != nil {
+		return false, err
+	}
+	// struct nl80211_sta_flag_update { __u32 mask; __u32 set; }
+	flags := info[unix.NL80211_STA_INFO_STA_FLAGS]
+	const associated = 1 << unix.NL80211_STA_FLAG_ASSOCIATED
+	if len(flags) != 8 || binary.NativeEndian.Uint32(flags)&associated == 0 {
+		return true, nil
+	}
+	return binary.NativeEndian.Uint32(flags[4:])&associated != 0, nil
+}
+
 // sendSAE sends an SAE message to the AP for the firmware of a FullMAC driver
 // (see session.joinWithSAEForFirmware), as a whole authentication frame.
 // Like wpa_supplicant (sme_external_auth_send_sae_commit),

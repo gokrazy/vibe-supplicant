@@ -25,6 +25,7 @@ type driver interface {
 	externalAuthDone(j *joining, status uint16) error
 	disconnect(reason uint16) error
 	sendFrame(frame []byte) error // a management frame
+	associated(ap net.HardwareAddr) (bool, error)
 }
 
 // session is one connection, from the request to connect until it ends.
@@ -51,6 +52,9 @@ type session struct {
 	// Without them, every query would end the connection,
 	// and anyone could make us reconnect with one frame.
 	saQuery bool
+	// stationCheck is how often to ask the driver
+	// whether we are still associated (0: never), see checkStation.
+	stationCheck time.Duration
 
 	// sae is our SAE exchange with the AP, before we associate
 	// (nil: none, the kernel or the firmware authenticates).
@@ -110,6 +114,20 @@ func (e *ending) Unwrap() error { return e.err }
 func leave(reason uint16, err error) error { return &ending{reason: reason, err: err} }
 
 var errDeadline = errors.New("deadline passed")
+
+// soonest returns the earliest of the times that are set (zero: none is).
+func soonest(times ...time.Time) time.Time {
+	var at time.Time
+	for _, t := range times {
+		if !t.IsZero() && (at.IsZero() || t.Before(at)) {
+			at = t
+		}
+	}
+	return at
+}
+
+// due reports whether t is set and has come.
+func due(t time.Time) bool { return !t.IsZero() && !time.Now().Before(t) }
 
 // next returns the next event,
 // or errDeadline once deadline (zero: none) has passed.
@@ -321,13 +339,26 @@ func (s *session) untilFirmwareAuthorized(deadline time.Time) error {
 
 // untilDisconnected keeps the connection's keys current.
 func (s *session) untilDisconnected() error {
+	// The checks that find a connection that died silently,
+	// each at its interval (zero: not done).
+	var checkAt time.Time
+	if s.stationCheck != 0 {
+		checkAt = time.Now().Add(s.stationCheck)
+	}
+	var checkFailed bool // the last one failed (and we logged it)
 	var asked time.Time
 	for {
-		ev, err := s.next(s.rekeys.deadline)
-		if err == errDeadline {
+		ev, err := s.next(soonest(s.rekeys.deadline, checkAt))
+		switch {
+		case err == errDeadline && due(s.rekeys.deadline):
 			return leave(reasonDeauthLeaving, s.rekeys.err())
-		}
-		if err != nil {
+		case err == errDeadline && due(checkAt):
+			checkAt = checkAt.Add(s.stationCheck)
+			if err := s.checkStation(&checkFailed); err != nil {
+				return leave(reasonDeauthLeaving, err)
+			}
+			continue
+		case err != nil:
 			return err
 		}
 		unprotected := ev.cmd == unix.NL80211_CMD_UNPROT_DEAUTHENTICATE || ev.cmd == unix.NL80211_CMD_UNPROT_DISASSOCIATE
@@ -416,6 +447,45 @@ func (s *session) apply(resp *response) error {
 	}
 	if resp.saeOnly && s.disableTransition != nil {
 		s.disableTransition()
+	}
+	return nil
+}
+
+// stationCheckInterval is how often a session asks
+// whether the firmware still has us associated (see checkStation).
+// Arbitrary, and measured in the lab:
+// it found each of the Pi 4B's silent drops (one 9 s after it happened),
+// and asking costs nothing on the air.
+const stationCheckInterval = 10 * time.Second
+
+// checkStation asks the driver whether we are still associated with the AP.
+// With FullMAC drivers (brcmfmac), the firmware associates,
+// and it can also drop the association without the driver telling the kernel.
+// In the lab, after the AP dropped the Pi 4B (SAE in firmware),
+// no event arrived, and for 15 minutes, until the supplicant was restarted,
+// the kernel and we believed to be connected while nothing got through.
+// The firmware still had the AP's entry, with its counters frozen,
+// but no longer associated.
+// (Without SAE in firmware, rekeyWatch would have noticed too,
+// but only after two intervals.)
+//
+// A query that fails does not end the connection.
+// failed says whether the last one failed (and we logged it).
+func (s *session) checkStation(failed *bool) error {
+	ok, err := s.drv.associated(s.ap)
+	if err != nil {
+		if !*failed {
+			s.logf("asking the driver whether we are still associated: %v", err)
+			*failed = true
+		}
+		return nil
+	}
+	if *failed {
+		s.logf("asking the driver whether we are still associated works again")
+		*failed = false
+	}
+	if !ok {
+		return fmt.Errorf("the driver no longer has us associated with %v, though it did not report a disconnect", s.ap)
 	}
 	return nil
 }
