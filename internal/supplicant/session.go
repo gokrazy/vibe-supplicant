@@ -78,6 +78,9 @@ type session struct {
 
 	// state
 	authorizedAt time.Time // zero: not yet
+	// cached is the PMK that we offered the AP (nil: none; see pmksa.go).
+	cached *pmksa
+	eapAt  time.Time // when EAP last succeeded (zero: not in this session)
 	// recheck is the RADIUS server's certificate
 	// if EAP accepted it while the clock was wrong (nil: it was right).
 	// We check it again at recheckAt, until the clock is right.
@@ -336,10 +339,14 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 	// how often we did, and whether the AP sent an EAP packet.
 	var startAt time.Time
 	starts, heard := 0, false
-	if s.eap != nil {
+	switch {
+	case s.cached != nil:
+		s.logf("associated with %v, waiting for the 4-way handshake with the cached PMK, or for EAP", s.ap)
+		startAt = time.Now().Add(eapolStartDelay)
+	case s.eap != nil:
 		s.logf("associated with %v, waiting for EAP", s.ap)
 		startAt = time.Now().Add(eapolStartDelay)
-	} else {
+	default:
 		s.logf("associated with %v, waiting for the 4-way handshake", s.ap)
 	}
 	for {
@@ -373,11 +380,22 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 			continue
 		}
 		if version, typ, packet, err := parseEAPOL(ev.frame); err == nil && typ == eapolEAP {
+			if s.cached != nil && !heard {
+				// Or somebody else sent this, and the AP does have it:
+				// then its message 1/4 names it.
+				s.logf("the AP started EAP: it may not have the cached PMK")
+				s.hs.pmkByPMKID = true
+			}
 			heard, startAt = true, time.Time{}
 			if err := s.handleEAP(version, packet, ev.enc); err != nil {
 				return err
 			}
 			continue
+		}
+		if s.cached != nil {
+			// The AP took our PMKID, and starts the 4-way handshake:
+			// asking it to start EAP would start over.
+			startAt = time.Time{}
 		}
 		done, err := s.handleKey(ev)
 		if err != nil {
@@ -385,6 +403,9 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 		}
 		if done {
 			s.logf("4-way handshake completed, connection authorized")
+			// The AP proved with message 3/4 that it has the PMK:
+			// when it renews the pairwise key, it need not name it.
+			s.hs.pmkByPMKID = false
 			s.authorizedNow()
 			if msg := s.rekeys.authorized(s.authorizedAt); msg != "" {
 				s.logf("%s", msg)
@@ -398,11 +419,13 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 // when the time for EAP and the 4-way handshake ran out.
 func (s *session) keysTimedOut(heard bool) error {
 	switch {
+	case s.cached != nil && !heard:
+		return errors.New("the 4-way handshake with the cached PMK did not complete in time")
 	case s.eap != nil && !heard:
 		return errors.New("the AP did not start EAP in time")
-	case s.eap != nil && s.hs.pmk == nil && !s.eap.Started():
+	case s.eap != nil && s.eapAt.IsZero() && !s.eap.Started():
 		return errors.New("EAP did not complete in time (the RADIUS server did not answer?)")
-	case s.eap != nil && s.hs.pmk == nil:
+	case s.eap != nil && s.eapAt.IsZero():
 		return fmt.Errorf("%s did not complete in time (the RADIUS server did not answer?)", s.eapMethod)
 	}
 	return errors.New("the 4-way handshake did not complete in time")
@@ -479,7 +502,8 @@ func (s *session) eapFailed(err error) error {
 // how says so for the log, if it was not by an EAP-Success.
 func (s *session) eapSucceeded(how string) {
 	// The first half of the MSK is the PMK (IEEE 802.11-2020, 12.7.1.3).
-	s.hs.pmk = s.eap.MSK()[:pmkLen]
+	s.hs.pmk, s.hs.pmkByPMKID = s.eap.MSK()[:pmkLen], false
+	s.eapAt = time.Now()
 	s.setRecheck(s.eap.ServerRecheck())
 	if s.authorizedAt.IsZero() {
 		s.logf("EAP authentication (%s) succeeded%s, waiting for the 4-way handshake", s.eapMethod, how)
@@ -507,16 +531,29 @@ func (s *session) keyAsEAPSuccess(ev *event) {
 	}
 }
 
+// pmksa returns the PMK to offer the network's APs next time:
+// that of the session's latest EAP authentication, or the one it used.
+func (s *session) pmksa() *pmksa {
+	switch {
+	case s.recheck != nil && s.recheck.Err() != nil:
+		return nil // see recheckCert
+	case s.eapAt.IsZero():
+		return s.cached
+	}
+	return &pmksa{pmk: s.hs.pmk, akm: s.hs.akm, aa: s.ap, expires: s.eapAt.Add(pmksaLifetime), recheck: s.recheck}
+}
+
 // clockCheckInterval is how often a session looks whether the clock is right
 // (see recheckCert): NTP sets it seconds after the connection is up. Arbitrary.
 const clockCheckInterval = 10 * time.Second
 
 // setRecheck makes r the certificate to check again (nil: none).
-// A reauthentication with the clock right leaves nothing to check.
+// A reauthentication with the clock right leaves nothing to check,
+// and a cached PMK's certificate may have been checked already.
 func (s *session) setRecheck(r *eap.Recheck) {
 	s.recheck = r
 	switch {
-	case r == nil:
+	case r == nil || r.Done():
 		s.recheckAt = time.Time{}
 	case s.recheckAt.IsZero():
 		s.recheckAt = time.Now().Add(clockCheckInterval)

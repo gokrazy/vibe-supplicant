@@ -287,3 +287,9 @@ func (r *Recheck) Check(now time.Time) (done bool, err error) {
 
 // Subject names the server's certificate.
 func (r *Recheck) Subject() string { return r.Certs[0].Subject.String() }
+
+// Done reports whether Check has checked the chain with the clock right.
+func (r *Recheck) Done() bool { return r.done }
+
+// Err is the result of that check.
+func (r *Recheck) Err() error { return r.err }

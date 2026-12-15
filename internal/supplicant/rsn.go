@@ -55,8 +55,8 @@ func parseRSNE(raw []byte) (*rsnInfo, error) {
 	return ri, r.err
 }
 
-// marshalRSNE is the inverse of parseRSNE.
-func marshalRSNE(ri *rsnInfo) []byte {
+// marshalRSNE is the inverse of parseRSNE, but for the PMKIDs.
+func marshalRSNE(ri *rsnInfo, pmkids ...[pmkidLen]byte) []byte {
 	b := []byte{elemRSN, 0, 1, 0} // the length follows below; version 1
 	b = binary.BigEndian.AppendUint32(b, ri.group)
 	b = binary.LittleEndian.AppendUint16(b, uint16(len(ri.pairwise)))
@@ -68,8 +68,13 @@ func marshalRSNE(ri *rsnInfo) []byte {
 		b = binary.BigEndian.AppendUint32(b, a)
 	}
 	b = binary.LittleEndian.AppendUint16(b, ri.capabilities)
+	if len(pmkids) > 0 || ri.mgmt != 0 {
+		b = binary.LittleEndian.AppendUint16(b, uint16(len(pmkids)))
+		for _, id := range pmkids {
+			b = append(b, id[:]...)
+		}
+	}
 	if ri.mgmt != 0 {
-		b = append(b, 0, 0) // no PMKIDs
 		b = binary.BigEndian.AppendUint32(b, ri.mgmt)
 	}
 	b[1] = byte(len(b) - 2)

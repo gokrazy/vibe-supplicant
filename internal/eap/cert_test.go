@@ -411,10 +411,10 @@ func TestWrongClock(t *testing.T) {
 		if r == nil {
 			t.Fatal("no recheck for a certificate checked with the clock wrong")
 		}
-		if done, err := r.Check(time.Now()); done || err != nil {
+		if done, err := r.Check(time.Now()); done || err != nil || r.Done() {
 			t.Errorf("Check with the clock wrong = %v, %v; want not done", done, err)
 		}
-		if done, err := r.Check(clockFloor.Add(time.Hour)); !done || err != nil {
+		if done, err := r.Check(clockFloor.Add(time.Hour)); !done || err != nil || !r.Done() || r.Err() != nil {
 			t.Errorf("Check with the clock right = %v, %v; want done, without an error", done, err)
 		}
 
@@ -489,7 +489,7 @@ func TestWrongClockExpired(t *testing.T) {
 			t.Errorf("Check with the clock right = %v, %v; want done, with an error", done, err)
 		}
 		// The first result with the clock right is kept.
-		if done, err := r.Check(clockFloor.Add(day + time.Hour)); !done || err == nil {
+		if done, err := r.Check(clockFloor.Add(day + time.Hour)); !done || err == nil || r.Err() == nil {
 			t.Errorf("Check again = %v, %v; want the first result", done, err)
 		}
 

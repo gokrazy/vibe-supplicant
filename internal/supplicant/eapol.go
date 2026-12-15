@@ -167,8 +167,9 @@ const transitionDisableWPA3Personal = 1 << 0 // only SAE, no PSK
 // ("key data encapsulation", IEEE 802.11-2020, 12.7.2),
 // whose body starts with one of these.
 var (
-	kdeGTK  = []byte{0x00, 0x0f, 0xac, 1}
-	kdeIGTK = []byte{0x00, 0x0f, 0xac, 9}
+	kdeGTK   = []byte{0x00, 0x0f, 0xac, 1}
+	kdePMKID = []byte{0x00, 0x0f, 0xac, 4}
+	kdeIGTK  = []byte{0x00, 0x0f, 0xac, 9}
 	// Transition Disable (WPA3 specification, section 8):
 	// the Wi-Fi Alliance's OUI, and a bitmap of the transition modes
 	// that the network no longer needs.

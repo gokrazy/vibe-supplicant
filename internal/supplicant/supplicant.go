@@ -224,6 +224,7 @@ type conn struct {
 
 	// state
 	knownTime time.Time            // the last one in the state file (see rememberTime)
+	pmksa     *pmksa               // of the last EAP authentication, to offer the network's APs
 	avoids    map[string]time.Time // BSSID → until when to prefer other APs
 	ifindex   int                  // 0: none yet
 	// saeOnly is set once an AP of the network disabled WPA3 transition mode
@@ -354,6 +355,10 @@ type result struct {
 	authorized bool             // the 4-way handshake completed
 	lasted     bool             // the connection was authorized for minSessionTime or longer
 	rekeys     rekeyMemory      // for the next connection with ap
+	// With EAP: the PMK to offer next time (nil: none new),
+	// and whether we offered one this time.
+	pmksa      *pmksa
+	offeredPMK bool
 }
 
 // backoff decides how long Run waits before the next attempt:
@@ -408,6 +413,14 @@ func (c *conn) finished(res result) {
 	// what we learned about the AP before.
 	if !res.rekeys.gtkAt.IsZero() {
 		c.rekeys = res.rekeys
+	}
+	switch {
+	case res.pmksa != nil:
+		c.pmksa = res.pmksa
+	case res.offeredPMK && !res.authorized && c.pmksa != nil:
+		// Whatever went wrong, the next attempt authenticates afresh.
+		c.logf("forgetting the cached PMK")
+		c.pmksa = nil
 	}
 	switch wasPSKFirst := c.pskFirst(); {
 	case res.sae && res.lasted:
@@ -536,6 +549,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", labor.saQueryErr)
 	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
+	cached := c.offerPMK(ap, ifi.HardwareAddr, labor)
 	s := &session{
 		drv:  nl,
 		ap:   ap.bssid,
@@ -571,6 +585,11 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		// The PMK comes from EAP, after the association.
 		s.eap, s.eapMethod, s.eapIdentity = eap.NewPeer(c.eap, c.logf), c.eap.Method(), c.eap.OuterIdentity()
 	}
+	if cached != nil {
+		// Unless the AP starts EAP: it then no longer has the PMK.
+		s.hs.pmk, s.cached = cached.pmk, cached
+		s.setRecheck(cached.recheck)
+	}
 	s.rekeys.carried = c.rekeys.of(ap.bssid)
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
@@ -581,7 +600,27 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	res.rekeys = s.rekeys.memory(ap.bssid)
 	res.authorized = !s.authorizedAt.IsZero()
 	res.lasted = res.authorized && time.Since(s.authorizedAt) >= minSessionTime
+	if s.eap != nil {
+		res.offeredPMK = s.cached != nil
+		if res.authorized {
+			res.pmksa = s.pmksa()
+		}
+	}
 	return res, err
+}
+
+// offerPMK names the PMK of the last EAP authentication, if we may use it,
+// in the RSN element that we send ap (see pmksa.go), and returns it.
+func (c *conn) offerPMK(ap *candidate, own net.HardwareAddr, labor labor) *pmksa {
+	if !ap.n.akm.eap || !labor.cachesPMKs() || !c.pmksa.usable(ap.n.akm, time.Now()) {
+		return nil
+	}
+	id := pmkid(ap.n.akm, c.pmksa.pmk, ap.bssid, own)
+	n := *ap.n
+	n.own = withPMKID(n.own, id)
+	ap.n = &n
+	c.logf("offering the PMK of the EAP authentication through %v (PMKID %x)", c.pmksa.aa, id)
+	return c.pmksa
 }
 
 // setOperstate sets the interface's operational state (see operstate.go).

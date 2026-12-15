@@ -539,6 +539,14 @@ func testCert(t *testing.T, notBefore, notAfter time.Time) *x509.Certificate {
 	return cert
 }
 
+// certRecheck is what EAP hands us for a certificate
+// that it accepted while the clock was wrong (before floor).
+func certRecheck(cert *x509.Certificate, floor time.Time) *eap.Recheck {
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	return &eap.Recheck{Certs: []*x509.Certificate{cert}, Roots: roots, Floor: floor}
+}
+
 // A device that boots in 1970 accepts the RADIUS server's certificate
 // as of a time it assumes, and gets the real time over the network.
 // Then the certificate must still be valid.
@@ -559,11 +567,8 @@ func TestSessionCertRecheck(t *testing.T) {
 				// The clock is wrong for the first hour.
 				now := time.Now()
 				cert := testCert(t, now.Add(-time.Hour), now.Add(tt.validFor))
-				roots := x509.NewCertPool()
-				roots.AddCert(cert)
-
 				et := startEAP(t, t.Context())
-				et.peer.recheck = &eap.Recheck{Certs: []*x509.Certificate{cert}, Roots: roots, Floor: now.Add(time.Hour)}
+				et.peer.recheck = certRecheck(cert, now.Add(time.Hour))
 				et.connected()
 				et.authenticate()
 				et.frame(et.ap.message1())

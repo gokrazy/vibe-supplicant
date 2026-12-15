@@ -135,9 +135,9 @@ func TestLabor(t *testing.T) {
 			if got.mfpOptional() != tt.mfpOptional || got.asksSAQuery() != tt.asksSAQuery {
 				t.Errorf("mfpOptional() = %v, asksSAQuery() = %v, want %v, %v", got.mfpOptional(), got.asksSAQuery(), tt.mfpOptional, tt.asksSAQuery)
 			}
-			// Both are what we do unless the firmware joins.
-			if got.rsnOverriding() != tt.mfpOptional {
-				t.Errorf("rsnOverriding() = %v, want %v", got.rsnOverriding(), tt.mfpOptional)
+			// All are what we do unless the firmware joins.
+			if got.rsnOverriding() != tt.mfpOptional || got.cachesPMKs() != tt.mfpOptional {
+				t.Errorf("rsnOverriding() = %v, cachesPMKs() = %v, want %v", got.rsnOverriding(), got.cachesPMKs(), tt.mfpOptional)
 			}
 		})
 	}

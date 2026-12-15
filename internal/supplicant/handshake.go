@@ -34,11 +34,16 @@ import (
 // handle turns a received frame into a reply and keys to install.
 type handshake struct {
 	// config
-	pmk  []byte
-	aa   net.HardwareAddr // authenticator address: the AP
-	spa  net.HardwareAddr // supplicant address: us
-	rsne []byte           // our RSN element (and extension element), for message 2/4
-	akm  *akm
+	pmk []byte
+	// pmkByPMKID is set while pmk is a cached PMK
+	// that the AP may no longer have: it started EAP.
+	// Then pmk answers only a message 1/4 that names it,
+	// like wpa_supplicant picks the PMK (wpa_supplicant_get_pmk).
+	pmkByPMKID bool
+	aa         net.HardwareAddr // authenticator address: the AP
+	spa        net.HardwareAddr // supplicant address: us
+	rsne       []byte           // our RSN element (and extension element), for message 2/4
+	akm        *akm
 	// ciphers decide how long the keys are; the kernel uses them.
 	ciphers cipherSuites
 	// The AP's RSN element and extension element (nil: none),
@@ -201,6 +206,18 @@ func (h *handshake) replyTo(msg *keyFrame, info uint16) *keyFrame {
 	}}
 }
 
+// namesPMK reports whether message 1/4 has a PMKID KDE
+// (IEEE 802.11-2020, 12.7.2) with the name of our PMK.
+func (h *handshake) namesPMK(msg *keyFrame) bool {
+	id := pmkid(h.akm, h.pmk, h.aa, h.spa)
+	for e := range elements(msg.data) {
+		if e.id == elemVendor && bytes.Equal(e.body, slices.Concat(kdePMKID, id[:])) {
+			return true
+		}
+	}
+	return false
+}
+
 // Message 1/4 has no MIC: anyone can send one.
 // It gets an answer, but changes nothing that we rely on.
 // The keys in use stay
@@ -220,6 +237,8 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 		// With SAE, the PMK comes from the authentication.
 		// Keys derived without one would come from public values only.
 		return nil, errors.New("message 1/4 before the authentication")
+	case h.pmkByPMKID && !h.namesPMK(msg):
+		return nil, errors.New("message 1/4 without the cached PMK's PMKID, after the AP started EAP")
 	}
 	if !h.haveSNonce {
 		rand.Read(h.snonce[:])

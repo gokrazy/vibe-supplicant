@@ -116,6 +116,11 @@ func (l labor) rsnOverriding() bool { return !l.firmwareJoins }
 // That firmware does SA Query itself.
 func (l labor) asksSAQuery() bool { return l.saQueryErr == nil && !l.firmwareJoins }
 
+// cachesPMKs reports whether we offer the AP a cached PMK (see pmksa.go).
+// A firmware that joins builds its own association request,
+// and has its own cache (NL80211_CMD_SET_PMKSA), which we leave alone.
+func (l labor) cachesPMKs() bool { return !l.firmwareJoins }
+
 // eapolOnPacketSocket reports whether the AP's EAPOL frames reach us
 // on a packet socket on the interface, rather than as nl80211 messages,
 // or not at all: with SAE in firmware, the firmware does the key handshakes.
