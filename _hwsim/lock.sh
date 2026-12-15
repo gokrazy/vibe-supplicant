@@ -11,11 +11,13 @@ if [ "${HWSIM_LOCK:-}" != held ]; then
 	export HWSIM_LOCK=held
 	exec setsid -w flock /tmp/vibe-hwsim.lock "$0" "$@"
 fi
-if sudo ip netns list | grep -q '^vibesup\b'; then
-	echo "hwsim: removing the network namespace vibesup, which a killed run left behind" >&2
-	sudo ip netns pids vibesup | xargs -r sudo kill
-	sudo ip netns del vibesup
-fi
+for ns in vibesup nm-sta nm-ap; do
+	if sudo ip netns list | grep -q "^$ns\b"; then
+		echo "hwsim: removing the network namespace $ns, which a killed run left behind" >&2
+		sudo ip netns pids "$ns" | xargs -r sudo kill
+		sudo ip netns del "$ns"
+	fi
+done
 if [ -d /sys/module/mac80211_hwsim ]; then
 	echo "hwsim: unloading mac80211_hwsim, which a killed run left behind" >&2
 	# Only the hostapd of a run: its configuration is in a run's log directory

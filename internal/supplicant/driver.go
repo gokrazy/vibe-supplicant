@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"fmt"
+	"net"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -154,3 +155,31 @@ func (l labor) stationCheck() time.Duration {
 // The firmware then asks the AP itself (SA Query), gets no answer,
 // and drops the association without a word: stationCheck finds that.
 func (l labor) probesAP() bool { return l.firmwareJoins || !l.eapolOverNL80211 }
+
+// Driver is what the driver of an interface lets us do,
+// for programs that offer only the networks we can join.
+type Driver struct {
+	SAE bool // WPA3-Personal
+	MFP bool // management frame protection
+}
+
+// QueryDriver asks the kernel about the driver of the interface ifname.
+func QueryDriver(ifname string) (*Driver, error) {
+	ifi, err := net.InterfaceByName(ifname)
+	if err != nil {
+		return nil, err
+	}
+	nl, err := dialNL80211(ifi.Index)
+	if err != nil {
+		return nil, err
+	}
+	defer nl.close()
+	w, err := nl.wiphy()
+	if err != nil {
+		return nil, err
+	}
+	return &Driver{
+		SAE: w.canSAE() || w.canSAEOffload() || w.canSAEForFirmware(),
+		MFP: w.canMFP(),
+	}, nil
+}

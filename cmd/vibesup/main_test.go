@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,36 @@ func TestLoadEAPWarns(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("warnings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// NetworkManager says which interface and which network:
+// a flag that -dbus would ignore is a mistake to report.
+func TestIgnoredWithDBus(t *testing.T) {
+	for _, tt := range []struct {
+		args       []string
+		passphrase string
+		want       []string
+	}{
+		{args: []string{"-dbus"}},
+		{args: []string{"-dbus", "-interface=wlan1", "-ssid=home"}, want: []string{"-interface", "-ssid"}},
+		{args: []string{"-dbus"}, passphrase: "correct horse", want: []string{"PASSPHRASE"}},
+		// Set to its default, it is still set.
+		{args: []string{"-dbus", "-require-sae=false"}, want: []string{"-require-sae"}},
+	} {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			fs := flag.NewFlagSet("vibesup", flag.ContinueOnError)
+			fs.Bool("dbus", false, "")
+			fs.String("interface", "wlan0", "")
+			fs.String("ssid", "", "")
+			fs.Bool("require-sae", false, "")
+			if err := fs.Parse(tt.args); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tt.want, ignoredWithDBus(fs, tt.passphrase)); diff != "" {
+				t.Errorf("ignoredWithDBus mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

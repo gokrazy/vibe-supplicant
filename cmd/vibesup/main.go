@@ -3,6 +3,12 @@
 //	PASSPHRASE=… vibesup -interface wlan0 -ssid mynet
 //	vibesup -interface wlan0 -ssid eduroam -eap eduroam.json
 //	vibesup -interface wlan0 -config wifi.json
+//
+// With -dbus, it joins no network by itself,
+// and offers itself to NetworkManager in place of wpa_supplicant
+// (see package wpasdbus):
+//
+//	vibesup -dbus
 package main
 
 import (
@@ -16,10 +22,14 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 
+	"github.com/godbus/dbus/v5"
 	"github.com/gokrazy/vibe-supplicant/internal/eap"
 	"github.com/gokrazy/vibe-supplicant/internal/supplicant"
 	"github.com/gokrazy/vibe-supplicant/internal/wifijson"
+	"github.com/gokrazy/vibe-supplicant/internal/wpasdbus"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,7 +45,29 @@ func main() {
 	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
 	roamThreshold := flag.Int("roam-threshold", 0, "look for a better AP when the signal is below this many dBm (default: -70; for testing)")
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
+	onDBus := flag.Bool("dbus", false, "serve wpa_supplicant's D-Bus API (fi.w1.wpa_supplicant1) on the system bus, for NetworkManager, instead of joining a network")
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
+	defer stop()
+	if *onDBus {
+		if ignored := ignoredWithDBus(flag.CommandLine, os.Getenv("PASSPHRASE")); len(ignored) > 0 {
+			log.Fatalf("-dbus goes without %s: NetworkManager says which interface and which network", strings.Join(ignored, ", "))
+		}
+		conn, err := dbus.ConnectSystemBus()
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		err = wpasdbus.Serve(ctx, conn, wpasdbus.Config{
+			// Wait for wpa_supplicant to stop, if it runs.
+			Queue: true,
+		})
+		if ctx.Err() == nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	var networks []supplicant.Network
 	if *configFile != "" {
@@ -60,8 +92,6 @@ func main() {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
-	defer stop()
 	err := supplicant.Run(ctx, supplicant.Config{
 		Interface:     *ifname,
 		SSID:          *ssid,
@@ -80,6 +110,24 @@ func main() {
 	if ctx.Err() == nil {
 		log.Fatal(err)
 	}
+}
+
+// dbusFlags are the flags that -dbus uses.
+var dbusFlags = []string{"dbus"}
+
+// ignoredWithDBus returns the flags set in fs that -dbus does not use,
+// and PASSPHRASE if passphrase is set.
+func ignoredWithDBus(fs *flag.FlagSet, passphrase string) []string {
+	var ignored []string
+	fs.Visit(func(f *flag.Flag) {
+		if !slices.Contains(dbusFlags, f.Name) {
+			ignored = append(ignored, "-"+f.Name)
+		}
+	})
+	if passphrase != "" {
+		ignored = append(ignored, "PASSPHRASE")
+	}
+	return ignored
 }
 
 // warnModes warns about the files that group or others can read:
