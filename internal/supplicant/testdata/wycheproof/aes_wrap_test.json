@@ -1,0 +1,513 @@
+{
+ "algorithm": "AES-WRAP",
+ "schema": "keywrap_test_schema_v1.json",
+ "numberOfTests": 42,
+ "header": [
+  "Test vectors of type Keywrap are intended for tests",
+  "checking the wrapping and unwrapping of key material."
+ ],
+ "notes": {
+  "CounterOverflow": {
+   "bugType": "FUNCTIONALITY",
+   "description": "The test vector contains a value that is long enough so that the round counter becomes larger than 256."
+  },
+  "EmptyKey": {
+   "bugType": "AUTH_BYPASS",
+   "description": "An empty key cannot be wrapped. Incorrectly wrapping an empty key may result in key independent result. Incorrectly unwrapping an empty key may allow to circumvent authentication."
+  },
+  "InvalidWrappingSize": {
+   "bugType": "MODIFIED_PARAMETER",
+   "description": "The size of the wrapped key is invalid"
+  },
+  "ModifiedIv": {
+   "bugType": "MISSING_STEP",
+   "description": "The test vector contains a ciphertext that was obtained with an incorrect IV. Unwrapping should verify that the IV is valid and hence reject this test vector."
+  },
+  "Normal": {
+   "bugType": "BASIC",
+   "description": "The test vector contains a pseudorandomly generated, valid test case. Implementations are expected to pass this test."
+  },
+  "ShortKey": {
+   "bugType": "MISSING_STEP",
+   "description": "NIST SP 800-38F does not define the wrapping of 8 byte keys. RFC 3394 Section 2 on the other hand specifies that 8 byte keys are wrapped by directly encrypting one block with AES."
+  },
+  "WrongDataSize": {
+   "bugType": "MISSING_STEP",
+   "description": "KW cannot be used to wrap a key that is not a multiple of 8 bytes. Inputs of such sizes should be rejected."
+  }
+ },
+ "testGroups": [
+  {
+   "type": "KeywrapTest",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.9"
+   },
+   "keySize": 128,
+   "tests": [
+    {
+     "tcId": 1,
+     "comment": "",
+     "flags": [
+      "Normal"
+     ],
+     "key": "6f67486d1e914419cb43c28509c7c1ea",
+     "msg": "8dc0632d92ee0be4f740028410b08270",
+     "ct": "9de453ced5d4ab46a5601708eeefefb5e593e6ae8e86b26b",
+     "result": "valid"
+    },
+    {
+     "tcId": 2,
+     "comment": "",
+     "flags": [
+      "Normal"
+     ],
+     "key": "a0b17172bb296db7f5c869e9a36b5ce3",
+     "msg": "615dd022d607c910f20178cbdf42060f",
+     "ct": "8c3aba85cc0ae1ae10b36658b068f595baf8caafb745ef3c",
+     "result": "valid"
+    },
+    {
+     "tcId": 3,
+     "comment": "",
+     "flags": [
+      "Normal"
+     ],
+     "key": "0e49d571c19b5250effd41d94bde39d6",
+     "msg": "f25e4de8caca363fd5f29442eb147b55",
+     "ct": "1de093654826f18fcd0f3fd499416ff22ed75ee12fe0b624",
+     "result": "valid"
+    },
+    {
+     "tcId": 4,
+     "comment": "wrapped key is longer than wrapping key",
+     "flags": [
+      "Normal"
+     ],
+     "key": "e0e12959109103e30ae8b5684a22e662",
+     "msg": "dbb0f2bb2be912a20430972d9842ce3fd3b928e573e1ac8e",
+     "ct": "9c3ddc23827b7b3c13105f9e8b11523baccdfb6c8b7e7825496e7a840bd32aec",
+     "result": "valid"
+    },
+    {
+     "tcId": 5,
+     "comment": "wrapped key is longer than wrapping key",
+     "flags": [
+      "Normal"
+     ],
+     "key": "dd583d9f1059861430ec8b5d8a180e9b",
+     "msg": "f2e34f356362a31b51d6e02bcd333c9e6170494ca5ff5487",
+     "ct": "afb744aaf746dcc0b57f8b378c404cbe877f44cf3d45140d60814eda3f541f01",
+     "result": "valid"
+    },
+    {
+     "tcId": 6,
+     "comment": "wrapped key is longer than wrapping key",
+     "flags": [
+      "Normal"
+     ],
+     "key": "faf5ccfae42b43cee2c5f0f3177a7c5d",
+     "msg": "4e02084833660c463830483b36dab866c64c8cf7429cac3d",
+     "ct": "cff98cd64cb51ab99b81aee82cee4274d0df3e1b6a4943d39236ea989846d0cc",
+     "result": "valid"
+    },
+    {
+     "tcId": 7,
+     "comment": "wrapped key is longer than wrapping key",
+     "flags": [
+      "Normal"
+     ],
+     "key": "c2b9d23f2831ddcdeb456853d4014db9",
+     "msg": "f4cfea98e58b939cc859554385cf3a6c7f8217f728efb431c964786de8274907",
+     "ct": "58dcfb0e7ec4d3bc8003418d865fbd520c6b24b2bde35b1be5b1c5ff32a130f33d035e5932616083",
+     "result": "valid"
+    },
+    {
+     "tcId": 8,
+     "comment": "wrapped key is longer than wrapping key",
+     "flags": [
+      "Normal"
+     ],
+     "key": "620a08f320cdedbf7ae551add348d95e",
+     "msg": "cec34eaf8e67e1ce619ddfc309531c42f16033a7e2cbc4f5eb3a548164e9b291",
+     "ct": "4ee47bd68d418586c447a39111e2ec1502ff0f1726ea91c5d97370409d89b8e66e889b638ac40ced",
+     "result": "valid"
+    },
+    {
+     "tcId": 9,
+     "comment": "wrapped key is longer than wrapping key",
+     "flags": [
+      "Normal"
+     ],
+     "key": "ed089ac274f8c7cea2415671a94b5e53",
+     "msg": "6065e41df14daeeefacac5daeb7674cdc9c1f686013b797153e80ef215893299",
+     "ct": "d3b093fd822ce454ebc251c6f21fa71c3858ee7e623ecbfbbf887398a30b40c55d0565c7a15e4015",
+     "result": "valid"
+    },
+    {
+     "tcId": 10,
+     "comment": "Round counter larger than 256",
+     "flags": [
+      "CounterOverflow"
+     ],
+     "key": "31cacbb17d6dbbecae40727c5048fe0c",
+     "msg": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "ct": "222deadde6efb760cae42fa188310e0c07e7d557529766444a9efb330907d42f0dd8f3d17b3a38bf40d68c095a9cce19daf907bf2c92f1e59b18b277ff0397fc50f45f582db936aa8afb943de01b58abfdc81daef4e038c99e4c1eb3ee447464bb8f89a4ea81e56556cc26c72883c06a7fe850d04347d68bbadc4a06775030676db8cc34aeb07e39c7f059c2bff76a7f2baf076749004ef7189f887f89029f88c5c1d0f5ee62320b423048e2ad8186e63be23c553f5576a40d967e8b527ccd783c41abc64bea1aec8a76deb3e9c9a6656756e1dac38bd25ff008888a5591af763fd73f5addd749794817070990484654a46ef442adaeacab14d12daaf87bcb91661a21593717d9b93529d813ea5fc812d708c0d8e9b68122d9f5e6267cde363780a45d07e4caa5bf14f2334f25b9d177632bb80a82894aa47b6f360b2da1138dedd4331f077c900554c7a68b5d154980bb3517ac20a78a51f6f21e42b2c4c960d31cbd22bd610819182c5e456ba7d7e903f5e60f6e0c4cc014feb4f81973ce48ad6f4dab8da51eb7",
+     "result": "valid"
+    },
+    {
+     "tcId": 11,
+     "comment": "empty keys cannot be wrapped",
+     "flags": [
+      "EmptyKey"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "",
+     "ct": "a6a6a6a6a6a6a6a6",
+     "result": "invalid"
+    },
+    {
+     "tcId": 12,
+     "comment": "wrapping an 8 byte key",
+     "flags": [
+      "ShortKey"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "0001020304050607",
+     "ct": "6f0b501f1f2f59e3ae605aa679ce43a6",
+     "result": "acceptable"
+    },
+    {
+     "tcId": 13,
+     "comment": "incorrect wrapping of 8 bytes",
+     "flags": [
+      "ShortKey"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "0001020304050607",
+     "ct": "dc26fb6911d71971df0356d6bb9ed6e6",
+     "result": "invalid"
+    },
+    {
+     "tcId": 14,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "00",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 15,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "0001",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 16,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "000102",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 17,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "00010203",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 18,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "0001020304",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 19,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "000102030405",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 20,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "00010203040506",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 21,
+     "comment": "wrapped key size must be divisible by 8",
+     "flags": [
+      "WrongDataSize"
+     ],
+     "key": "574957151fc2afe0fa3dc7a9a7da6495",
+     "msg": "000102030405060708090a0b0c0d0e0f10111213",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 22,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "",
+     "result": "invalid"
+    },
+    {
+     "tcId": 23,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "9f",
+     "result": "invalid"
+    },
+    {
+     "tcId": 24,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "dc9e9580",
+     "result": "invalid"
+    },
+    {
+     "tcId": 25,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "b9b282d138693000",
+     "result": "invalid"
+    },
+    {
+     "tcId": 26,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "0efc635b2d61e244056b9d4591ca6b",
+     "result": "invalid"
+    },
+    {
+     "tcId": 27,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "4a305dae087b0d24d62af41831338f33ae",
+     "result": "invalid"
+    },
+    {
+     "tcId": 28,
+     "comment": "invalid size of wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "",
+     "ct": "82cb927097cf31ea4affea440b0d8ca6a240b900",
+     "result": "invalid"
+    },
+    {
+     "tcId": 29,
+     "comment": "bytes appended to wrapped key",
+     "flags": [
+      "InvalidWrappingSize"
+     ],
+     "key": "fe60fc8df7d9f4ebb5416ca4e82182f7",
+     "msg": "000102030405060708090a0b0c0d0e0f",
+     "ct": "9790ab51fbcb850df6764e011ae97c85785bed2633aea66500",
+     "result": "invalid"
+    },
+    {
+     "tcId": 30,
+     "comment": "byte 0 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "0aac329ccd513edbdd6367df67999eaac9e7b51984c4d38d",
+     "result": "invalid"
+    },
+    {
+     "tcId": 31,
+     "comment": "byte 1 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "5a55dc429749ca49bb4ab01d966b19ea9a9e1402e6ab2962",
+     "result": "invalid"
+    },
+    {
+     "tcId": 32,
+     "comment": "byte 2 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "45f533f6072f640eb7e1e512d56072085567f4ad6012a97a",
+     "result": "invalid"
+    },
+    {
+     "tcId": 33,
+     "comment": "byte 3 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "84f284565df47c409107f7a0a71bc370a8ed4489d414b9e9",
+     "result": "invalid"
+    },
+    {
+     "tcId": 34,
+     "comment": "byte 4 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "3941c366554fc896e9fe52f02493ca03d439eb17c236146d",
+     "result": "invalid"
+    },
+    {
+     "tcId": 35,
+     "comment": "byte 5 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "45c9d42363d981d086a972728e130a42f5dd90bda562a85a",
+     "result": "invalid"
+    },
+    {
+     "tcId": 36,
+     "comment": "byte 6 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "037d17859519d6c0728a9eb6e64113e86919decabd3bbb88",
+     "result": "invalid"
+    },
+    {
+     "tcId": 37,
+     "comment": "byte 7 in IV changed",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "1ad10af7f6c042b267a0c7bc4d25d27c003deb50e2cc566a",
+     "result": "invalid"
+    },
+    {
+     "tcId": 38,
+     "comment": "IV changed to 0000000000000000",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "630c571b7fb8647ac5360a255f9f5d3645795ac45285cbaa",
+     "result": "invalid"
+    },
+    {
+     "tcId": 39,
+     "comment": "IV changed to RFC 5649 padding",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "16db553e467d4029d0fea62b2c440e5df6c6591f0497a99d",
+     "result": "invalid"
+    },
+    {
+     "tcId": 40,
+     "comment": "IV changed to 5959595959595959",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "097991090a156047d4784b757f262e12ce57e13a3d5d286c",
+     "result": "invalid"
+    },
+    {
+     "tcId": 41,
+     "comment": "IV changed to ffffffffffffffff",
+     "flags": [
+      "ModifiedIv"
+     ],
+     "key": "4f710eb6b5e28703becfc3dc52fa8bc1",
+     "msg": "a828cbda9b5ff0ae374f84fa01d070a5",
+     "ct": "3957c338b750a3285eb7b65c9cfe77053dd7d8149f42caa1",
+     "result": "invalid"
+    },
+    {
+     "tcId": 42,
+     "comment": "RFC 3394",
+     "flags": [
+      "Normal"
+     ],
+     "key": "000102030405060708090a0b0c0d0e0f",
+     "msg": "00112233445566778899aabbccddeeff",
+     "ct": "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5",
+     "result": "valid"
+    }
+   ]
+  }
+ ]
+}
