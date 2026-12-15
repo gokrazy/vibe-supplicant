@@ -191,9 +191,12 @@ type conn struct {
 	// an AP whose SAE does not work must not keep us off a network
 	// that still offers WPA2.
 	// A failed attempt with PSK, or retrySAEAfter, starts the count again.
-	saeFailures  int
-	pskSince     time.Time // when saeFailures reached maxSAEFailures
-	operstateErr error     // the last one, to log it once
+	saeFailures int
+	pskSince    time.Time // when saeFailures reached maxSAEFailures
+	// rekeys is how the AP of the last connection renewed the group key
+	// (see rekeyWatch).
+	rekeys       rekeyMemory
+	operstateErr error // the last one, to log it once
 }
 
 func (c *conn) run(ctx context.Context) error {
@@ -300,6 +303,7 @@ type result struct {
 	cause      cause            // why it ended
 	authorized bool             // the 4-way handshake completed
 	lasted     bool             // the connection was authorized for minSessionTime or longer
+	rekeys     rekeyMemory      // for the next connection with ap
 }
 
 // backoff decides how long Run waits before the next attempt:
@@ -347,6 +351,13 @@ func (c *conn) finished(res result) {
 	failedWithAP := res.ap != nil && !res.lasted && res.cause != causeLocal
 	if failedWithAP {
 		c.avoids[string(res.ap)] = now.Add(avoidFailedAP)
+	}
+	// Only after a connection that got a group key:
+	// an attempt that did not (no AP found, or an AP that failed us)
+	// has learned nothing, and must not make us forget
+	// what we learned about the AP before.
+	if !res.rekeys.gtkAt.IsZero() {
+		c.rekeys = res.rekeys
 	}
 	switch wasPSKFirst := c.pskFirst(); {
 	case res.sae && res.lasted:
@@ -487,11 +498,13 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			noPTKRekey: labor.noPTKRekey,
 		},
 	}
+	s.rekeys.carried = c.rekeys.of(ap.bssid)
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
 	res.ap, res.sae = ap.bssid, ap.n.akm.sae
 	err = s.run(ctx, events)
+	res.rekeys = s.rekeys.memory(ap.bssid)
 	res.authorized = !s.authorizedAt.IsZero()
 	res.lasted = res.authorized && time.Since(s.authorizedAt) >= minSessionTime
 	return res, err

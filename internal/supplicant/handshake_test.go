@@ -210,7 +210,7 @@ func testHandshakes(t *testing.T, akm *akm) {
 	ap.gtk = groupKey{index: 2, key: bytes.Repeat([]byte{0x48}, 16), rsc: [6]byte{1, 2, 3, 4, 5, 6}}
 	g1 := ap.groupMessage1()
 	resp = mustHandle(t, sta, g1)
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}, renewed: true}, resp, cmpResponse); diff != "" {
 		t.Fatalf("response to group message 1/2 mismatch (-want +got):\n%s", diff)
 	}
 	g2, err := parseKeyFrame(resp.reply)
@@ -281,7 +281,7 @@ func TestKeyReinstallation(t *testing.T) {
 	// A new group key under the index of the old one is a new key.
 	ap.gtk.key = bytes.Repeat([]byte{0x49}, 16)
 	resp := mustHandle(t, sta, ap.groupMessage1())
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}, renewed: true}, resp, cmpResponse); diff != "" {
 		t.Errorf("response to group message 1/2 with a new key mismatch (-want +got):\n%s", diff)
 	}
 	noKeys("its retransmission", mustHandle(t, sta, ap.groupMessage1()))
@@ -290,7 +290,7 @@ func TestKeyReinstallation(t *testing.T) {
 	// the AP will use that index.
 	ap.gtk.index = 2
 	resp = mustHandle(t, sta, ap.groupMessage1())
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}, renewed: true}, resp, cmpResponse); diff != "" {
 		t.Errorf("response to group message 1/2 with a new index mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -576,7 +576,7 @@ func TestIGTK(t *testing.T) {
 	// A group key handshake without an IGTK: we keep the one we have.
 	ap.gtk.index = 2
 	resp = mustHandle(t, sta, ap.groupMessage1())
-	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}}, resp, cmpResponse); diff != "" {
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{&ap.gtk}, renewed: true}, resp, cmpResponse); diff != "" {
 		t.Errorf("response to group message 1/2 mismatch (-want +got):\n%s", diff)
 	}
 	// And one that renews only the IGTK.

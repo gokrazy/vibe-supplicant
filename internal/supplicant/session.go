@@ -62,6 +62,7 @@ type session struct {
 	// state
 	authorizedAt time.Time // zero: not yet
 	ignored      int       // frames, to log them ever more rarely
+	rekeys       rekeyWatch
 	ctx          context.Context
 	events       <-chan event
 }
@@ -283,6 +284,9 @@ func (s *session) untilAuthorized(deadline time.Time, early *event) error {
 		if done {
 			s.logf("4-way handshake completed, connection authorized")
 			s.authorizedNow()
+			if msg := s.rekeys.authorized(s.authorizedAt); msg != "" {
+				s.logf("%s", msg)
+			}
 			return nil
 		}
 	}
@@ -319,7 +323,10 @@ func (s *session) untilFirmwareAuthorized(deadline time.Time) error {
 func (s *session) untilDisconnected() error {
 	var asked time.Time
 	for {
-		ev, err := s.next(time.Time{})
+		ev, err := s.next(s.rekeys.deadline)
+		if err == errDeadline {
+			return leave(reasonDeauthLeaving, s.rekeys.err())
+		}
 		if err != nil {
 			return err
 		}
@@ -357,7 +364,15 @@ func (s *session) handleKey(ev *event) (authorized bool, err error) {
 		s.logIgnored("EAPOL", err)
 		return false, nil
 	}
-	return resp.authorize, s.apply(resp)
+	if err := s.apply(resp); err != nil {
+		return false, err
+	}
+	if resp.renewed {
+		if msg := s.rekeys.renewed(time.Now()); msg != "" {
+			s.logf("%s", msg)
+		}
+	}
+	return resp.authorize, nil
 }
 
 // logIgnored logs a frame we ignore, the first ones and then ever fewer:
@@ -392,6 +407,7 @@ func (s *session) apply(resp *response) error {
 			return leave(reasonUnspecified, local(fmt.Errorf("installing %v: %w", g, err)))
 		}
 		s.logf("installed %v", g)
+		s.rekeys.installed(g, time.Now())
 	}
 	if resp.authorize {
 		if err := s.drv.authorize(s.ap); err != nil {

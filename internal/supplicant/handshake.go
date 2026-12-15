@@ -86,6 +86,8 @@ type response struct {
 	authorize    bool
 	// saeOnly: the AP disabled WPA3 transition mode (see conn.saeOnly).
 	saeOnly bool
+	// renewed: the AP renewed the group key (see rekeyWatch).
+	renewed bool
 }
 
 // A fatalError ends the connection.
@@ -276,10 +278,13 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 		return nil, fmt.Errorf("group message 1/2: %w", err)
 	}
 	// Without an IGTK, we keep the one we have, like wpa_supplicant.
-	return &response{
+	resp := &response{
 		reply:     h.ptk.sign(h.replyTo(msg, infoSecure)),
 		groupKeys: h.newGroupKeys(kd),
-	}, nil
+	}
+	// A retransmission (our reply got lost) brings no new GTK.
+	resp.renewed = slices.ContainsFunc(resp.groupKeys, func(g *groupKey) bool { return !g.isIGTK() })
+	return resp, nil
 }
 
 // checkRSNEs compares the RSN elements of message 3/4 with the AP's beacon.
