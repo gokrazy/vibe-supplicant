@@ -316,7 +316,7 @@ func (i *iface) status(st supplicant.Status, nw supplicant.Network, proto string
 		i.set("CurrentBSS", dbus.ObjectPath("/"))
 		reason := int32(0)
 		switch {
-		case st.Credentials:
+		case st.Credentials && nw.EAP == nil:
 			// 4-way handshake timeout:
 			// what wpa_supplicant reports for a wrong passphrase.
 			reason = 15
@@ -327,6 +327,8 @@ func (i *iface) status(st supplicant.Status, nw supplicant.Network, proto string
 		// NetworkManager asks for the passphrase again when it gets these.
 		switch {
 		case !st.Credentials:
+		case nw.EAP != nil:
+			i.s.conn.Emit(i.path, ifaceIface+".EAP", "completion", "failure")
 		case nw.RequireSAE || prev == supplicant.StateAuthenticating:
 			i.s.conn.Emit(i.path, ifaceIface+".SaePasswordMismatch")
 		default:
@@ -334,6 +336,14 @@ func (i *iface) status(st supplicant.Status, nw supplicant.Network, proto string
 		}
 	case supplicant.StateAssociating, supplicant.StateAuthenticating:
 		i.set("CurrentBSS", i.bssPath(st.BSSID))
+	case supplicant.StateAssociated:
+		if nw.EAP != nil {
+			i.s.conn.Emit(i.path, ifaceIface+".EAP", "started", "")
+		}
+	case supplicant.StateFourWay:
+		if nw.EAP != nil && prev == supplicant.StateAssociated {
+			i.s.conn.Emit(i.path, ifaceIface+".EAP", "completion", "success")
+		}
 	}
 	mode := "INACTIVE"
 	if st.State != supplicant.StateDisconnected && st.State != supplicant.StateScanning {
@@ -368,6 +378,10 @@ func authMode(akm uint32, nw supplicant.Network, proto string) string {
 		return "SAE"
 	case akm == 0x000fac18:
 		return "SAE-EXT-KEY"
+	case akm == 0x000fac01 && nw.EAP != nil:
+		return "EAP-" + strings.ToUpper(nw.EAP.Method)
+	case akm == 0x000fac05:
+		return "WPA2-EAP-SHA256"
 	}
 	return "UNKNOWN"
 }
@@ -406,7 +420,10 @@ func (i *iface) networkFromOptions(o options) (supplicant.Network, error) {
 	}
 	switch {
 	case has("WPA-EAP", "WPA-EAP-SHA256", "IEEE8021X"):
-		return nw, errors.New("WPA2/WPA3-Enterprise is not supported")
+		var err error
+		if nw.EAP, err = i.eapFromOptions(o); err != nil {
+			return nw, err
+		}
 	case has("SAE", "SAE-EXT-KEY", "WPA-PSK", "WPA-PSK-SHA256", "FT-PSK", "FT-SAE"):
 		var err error
 		if nw.Passphrase, err = o.psk(); err != nil {

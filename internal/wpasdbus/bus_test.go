@@ -30,9 +30,44 @@ func testBus(t *testing.T) (conn *dbus.Conn, gone func()) {
 // peer is the other end of a testBus.
 type peer struct {
 	conn net.Conn
+	// Written by us for the bus, and for a client that calls (see call).
+	writeMu sync.Mutex
+	replies chan *dbus.Message
 
 	mu      sync.Mutex
 	signals []*dbus.Message // what we emitted
+}
+
+func (p *peer) send(msg *dbus.Message) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	return msg.EncodeTo(p.conn, binary.LittleEndian)
+}
+
+// call calls a method of ours as a client on the bus would,
+// and returns what the reply holds.
+func (p *peer) call(t *testing.T, path dbus.ObjectPath, iface, member string, args ...any) []any {
+	t.Helper()
+	err := p.send(&dbus.Message{Type: dbus.TypeMethodCall, Body: args, Headers: map[dbus.HeaderField]dbus.Variant{
+		dbus.FieldPath:      dbus.MakeVariant(path),
+		dbus.FieldInterface: dbus.MakeVariant(iface),
+		dbus.FieldMember:    dbus.MakeVariant(member),
+		dbus.FieldSender:    dbus.MakeVariant(":1.2"),
+		dbus.FieldSignature: dbus.MakeVariant(dbus.SignatureOf(args...)),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reply := <-p.replies:
+		if reply.Type != dbus.TypeMethodReply {
+			t.Fatalf("%s.%s: %v", iface, member, reply)
+		}
+		return reply.Body
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s.%s: no reply", iface, member)
+	}
+	return nil
 }
 
 // emitted returns how many signals member of iface went out for path.
@@ -63,7 +98,7 @@ func syncBus(t *testing.T, conn *dbus.Conn) {
 func testPeer(t *testing.T) (*dbus.Conn, *peer) {
 	t.Helper()
 	ours, theirs := net.Pipe()
-	p := &peer{conn: theirs}
+	p := &peer{conn: theirs, replies: make(chan *dbus.Message, 1)}
 	go func() {
 		defer theirs.Close()
 		r := bufio.NewReader(theirs)
@@ -85,6 +120,10 @@ func testPeer(t *testing.T) (*dbus.Conn, *peer) {
 				p.mu.Unlock()
 				continue
 			}
+			if msg.Type == dbus.TypeMethodReply || msg.Type == dbus.TypeError {
+				p.replies <- msg
+				continue
+			}
 			var body []any
 			switch msg.Headers[dbus.FieldMember].Value() {
 			case "Hello":
@@ -98,7 +137,7 @@ func testPeer(t *testing.T) (*dbus.Conn, *peer) {
 				dbus.FieldReplySerial: dbus.MakeVariant(msg.Serial()),
 				dbus.FieldSignature:   dbus.MakeVariant(dbus.SignatureOf(body...)),
 			}}
-			if err := reply.EncodeTo(theirs, binary.LittleEndian); err != nil {
+			if err := p.send(reply); err != nil {
 				return
 			}
 		}
@@ -122,20 +161,26 @@ func testPeer(t *testing.T) (*dbus.Conn, *peer) {
 func busIface(t *testing.T) (i *iface, gone func()) {
 	t.Helper()
 	conn, gone := testBus(t)
+	return ifaceOn(t, conn), gone
+}
+
+func ifaceOn(t *testing.T, conn *dbus.Conn) *iface {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	i = &iface{
+	i := &iface{
 		s:    &server{cfg: Config{StateDir: t.TempDir(), Logf: t.Logf}, conn: conn},
 		name: "wlan0", path: rootPath + "/Interfaces/0",
 		ctx: ctx, cancel: cancel,
 		bsses:    make(map[string]*bss),
 		networks: make(map[dbus.ObjectPath]*network),
+		blobs:    make(map[string][]byte),
 		state:    "inactive",
 	}
 	if err := i.export(&supplicant.Driver{SAE: true, MFP: true}); err != nil {
 		t.Fatal(err)
 	}
-	return i, gone
+	return i
 }
 
 func TestServeBusGone(t *testing.T) {

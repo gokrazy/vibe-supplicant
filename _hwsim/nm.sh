@@ -64,6 +64,10 @@
 #                                an AP without management frame protection:
 #                                no connection, and the supplicant's log
 #                                must say that it skipped the AP for that
+#                   peap         WPA2-Enterprise, PEAP with EAP-MSCHAPv2,
+#                                hostapd's EAP server;
+#                                a profile with CA certificate, server name,
+#                                identity, anonymous identity and password
 #   SUPPLICANT=     vibesup (default), or wpa_supplicant as the reference
 #   SWAP=1          with MODE=wpa2: what a laptop's owner does to try vibesup.
 #                   Connect with wpa_supplicant behind NetworkManager,
@@ -81,6 +85,7 @@ MODE=${MODE:-list}
 case "$MODE" in
 offer | list) ;;
 wpa2 | wpa2-wrong | sae | open | pmf | pmf-unprotected) ;;
+peap) ;;
 *)
 	echo "unknown MODE=$MODE"
 	exit 1
@@ -208,6 +213,15 @@ sta_ns ip link set lo up
 
 # --- The AP
 
+if [ "$MODE" = peap ]; then
+	EAP_CERTS=$LOGS/certs
+	EAP_IDENTITY=alice@hwsim.example
+	EAP_SERVER_NAME=radius.hwsim.example
+	mkdir "$EAP_CERTS"
+	nix shell "$NIXPKGS#openssl" -c sh -eu "$here/certs.sh" "$EAP_CERTS" "$EAP_SERVER_NAME" "$EAP_IDENTITY" > "$LOGS/certs.log" 2>&1 ||
+		{ cat "$LOGS/certs.log"; exit 1; }
+	printf '* PEAP\n"%s" MSCHAPV2 "%s" [2]\n' "$EAP_IDENTITY" "$PASSPHRASE" > "$LOGS/eap_users"
+fi
 cat > "$LOGS/hostapd.conf" <<END
 interface=$AP_DEV
 driver=nl80211
@@ -232,6 +246,19 @@ pmf-unprotected)
 	;;
 sae)
 	printf 'wpa=2\nwpa_key_mgmt=SAE\nrsn_pairwise=CCMP\nieee80211w=2\nsae_pwe=2\nwpa_passphrase=%s\n' "$PASSPHRASE"
+	;;
+peap)
+	cat <<END
+wpa=2
+wpa_key_mgmt=WPA-EAP
+rsn_pairwise=CCMP
+ieee8021x=1
+eap_server=1
+eap_user_file=$LOGS/eap_users
+ca_cert=$EAP_CERTS/ca.pem
+server_cert=$EAP_CERTS/server.pem
+private_key=$EAP_CERTS/server.key
+END
 	;;
 esac >> "$LOGS/hostapd.conf"
 printf '%s\n' "${HOSTAPD_EXTRA:-}" >> "$LOGS/hostapd.conf"
@@ -399,6 +426,17 @@ pmf | pmf-unprotected)
 		wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$TRY_PASSPHRASE" wifi-sec.pmf required
 	nmcli -w 60 con up "$SSID" ifname "$STA_DEV" || CONNECT=$?
 	;;
+peap)
+	echo "=== connecting"
+	nmcli con add type wifi con-name "$SSID" ifname "$STA_DEV" ssid "$SSID" \
+		connection.autoconnect no \
+		wifi-sec.key-mgmt wpa-eap \
+		802-1x.eap peap 802-1x.phase2-auth mschapv2 \
+		802-1x.identity "$EAP_IDENTITY" 802-1x.anonymous-identity "anonymous@${EAP_IDENTITY#*@}" \
+		802-1x.password "$TRY_PASSPHRASE" \
+		802-1x.ca-cert "$EAP_CERTS/ca.pem" 802-1x.domain-suffix-match "$EAP_SERVER_NAME"
+	nmcli -w 60 con up "$SSID" ifname "$STA_DEV" || CONNECT=$?
+	;;
 esac
 [ "$MODE" = offer ] || [ "$MODE" = list ] || nmcli -f GENERAL.STATE,GENERAL.REASON,GENERAL.CONNECTION,IP4.ADDRESS dev show "$STA_DEV" || true
 
@@ -485,6 +523,7 @@ wpa2-wrong | pmf-unprotected)
 	open) want=NONE ;;
 	sae) want=SAE ;;
 	pmf) want=WPA2-PSK-SHA256 ;;
+	peap) want=EAP-PEAP ;;
 	# The profiles do not restrict wifi-sec.proto: WPA and RSN.
 	*) want=WPA2-PSK+WPA-PSK ;;
 	esac

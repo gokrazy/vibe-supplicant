@@ -38,6 +38,7 @@ type iface struct {
 	scanning bool
 	networks map[dbus.ObjectPath]*network
 	nextNet  int
+	blobs    map[string][]byte
 	// The selected network, and the supplicant that joins it (see start).
 	current    *network
 	stop       context.CancelFunc
@@ -61,6 +62,7 @@ func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
 		ctx: ctx, cancel: cancel,
 		bsses:    make(map[string]*bss),
 		networks: make(map[dbus.ObjectPath]*network),
+		blobs:    make(map[string][]byte),
 		state:    "inactive",
 		run:      supplicant.Run,
 	}
@@ -74,7 +76,7 @@ func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
 
 // export puts the interface on the bus.
 func (i *iface) export(drv *supplicant.Driver) error {
-	keyMgmt := []string{"none", "wpa-psk", "wpa-psk-sha256"}
+	keyMgmt := []string{"none", "wpa-psk", "wpa-psk-sha256", "wpa-eap", "wpa-eap-sha256", "ieee8021x"}
 	if drv.SAE {
 		keyMgmt = append(keyMgmt, "sae", "sae-ext-key")
 	}
@@ -131,6 +133,9 @@ func (i *iface) export(drv *supplicant.Driver) error {
 	if err != nil {
 		return err
 	}
+	if err := i.s.export(ifaceProps{i.props, i}, i.path, propsIface); err != nil {
+		return err
+	}
 	// The methods last: they use the properties.
 	return i.s.exportMethods(i.methods(), i.path, ifaceIface)
 }
@@ -149,6 +154,10 @@ func (i *iface) methods() map[string]any {
 		"Reattach":          i.reassociate,
 		"Reconnect":         i.reassociate,
 		"Disconnect":        i.disconnect,
+
+		"AddBlob":    i.addBlob,
+		"RemoveBlob": i.removeBlob,
+		"GetBlob":    i.getBlob,
 	}
 }
 
@@ -161,13 +170,24 @@ func (i *iface) close() {
 	i.cancel()
 	i.stopSupplicant("", nil)
 	i.wg.Wait()
-	i.scanner.Close()
+	if i.scanner != nil { // nil: in a test
+		i.scanner.Close()
+	}
+	i.unexport()
+}
+
+// unexport takes from the bus, and from the state directory,
+// what the interface has put there.
+func (i *iface) unexport() {
 	i.mu.Lock()
 	for _, b := range i.bsses {
 		i.s.export(nil, b.path, propsIface)
 	}
 	for path := range i.networks {
 		i.s.export(nil, path, propsIface)
+	}
+	for name := range i.blobs {
+		i.removeBlobFile(name)
 	}
 	i.mu.Unlock()
 	i.s.export(nil, i.path, ifaceIface)

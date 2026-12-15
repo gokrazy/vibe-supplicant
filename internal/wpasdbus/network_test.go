@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/gokrazy/vibe-supplicant/internal/eap"
 	"github.com/gokrazy/vibe-supplicant/internal/supplicant"
 	"github.com/google/go-cmp/cmp"
 )
@@ -518,6 +519,8 @@ func TestCurrentAuthMode(t *testing.T) {
 		{state: supplicant.StateCompleted, akm: 0x000fac08, want: "SAE"},
 		{state: supplicant.StateCompleted, akm: 0x000fac18, nw: supplicant.Network{RequireSAE: true}, want: "SAE-EXT-KEY"},
 		{state: supplicant.StateCompleted, nw: supplicant.Network{Open: true}, want: "NONE"},
+		{state: supplicant.StateCompleted, akm: 0x000fac01, nw: supplicant.Network{EAP: &eap.Config{Method: "peap"}}, want: "EAP-PEAP"},
+		{state: supplicant.StateCompleted, akm: 0x000fac05, nw: supplicant.Network{EAP: &eap.Config{Method: "ttls"}}, want: "WPA2-EAP-SHA256"},
 		{state: supplicant.StateDisconnected, akm: 0x000fac02, want: "INACTIVE"},
 	} {
 		i, _ := busIface(t)

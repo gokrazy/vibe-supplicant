@@ -22,6 +22,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 
@@ -45,13 +46,16 @@ const (
 	errInvalidArgs  = "fi.w1.wpa_supplicant1.InvalidArgs"
 	errUnknownNet   = "fi.w1.wpa_supplicant1.NetworkUnknown"
 	errNotConnected = "fi.w1.wpa_supplicant1.NotConnected"
+	errBlobExists   = "fi.w1.wpa_supplicant1.BlobExists"
+	errBlobUnknown  = "fi.w1.wpa_supplicant1.BlobUnknown"
 	errUnknown      = "fi.w1.wpa_supplicant1.UnknownError"
 )
 
 // Config is the configuration of Serve.
 type Config struct {
 	// StateDir holds the supplicant's state file of each interface
-	// (<interface>-state.json).
+	// (<interface>-state.json),
+	// and the certificates that NetworkManager hands over.
 	StateDir string
 	// RoamThreshold, if not zero, replaces the supplicant's.
 	RoamThreshold int
@@ -100,6 +104,7 @@ func Serve(ctx context.Context, conn *dbus.Conn, cfg Config) error {
 		// It does without what is missing here:
 		// "ap", "p2p", "mesh", "fils", "ft", "sha384", "owe".
 		"Capabilities":   {Value: []string{"pmf"}},
+		"EapMethods":     {Value: []string{"TLS", "PEAP", "TTLS", "MSCHAPV2"}},
 		"Interfaces":     {Value: []dbus.ObjectPath{}, Emit: prop.EmitTrue},
 		"DebugLevel":     rw("info"),
 		"DebugTimestamp": rw(false),
@@ -153,6 +158,12 @@ func Serve(ctx context.Context, conn *dbus.Conn, cfg Config) error {
 		}
 	default:
 		return fmt.Errorf("D-Bus name %s is taken (is wpa_supplicant running?)", busName)
+	}
+	// The blob files of a run that ended without closing its interfaces:
+	// they can be private keys. Only now: until we have the name,
+	// they can be those of the one who has it.
+	if err := os.RemoveAll(filepath.Join(cfg.StateDir, "blobs")); err != nil {
+		return err
 	}
 	cfg.Logf("serving %s on D-Bus", busName)
 	defer s.close()
