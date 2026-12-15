@@ -35,6 +35,30 @@ func TestMSCHAPv2(t *testing.T) {
 	if want := unhex(t, "82 30 9E CD 8D 70 8B 5E A0 8F AA 39 81 CD 83 54 42 33 11 4A 3D 85 D6 DF"); !bytes.Equal(ntResp, want) {
 		t.Errorf("ntResponse = %X, want %X", ntResp, want)
 	}
+	if got, want := authenticatorResponse(password, ntResp, peerChallenge, authChallenge, user), "S=407A5589115FD0D6209F510FE9C04566932CDA56"; got != want {
+		t.Errorf("authenticatorResponse = %s, want %s", got, want)
+	}
+
+	newExchange := func() *mschapv2 {
+		m := &mschapv2{identity: user, password: password, random: func(b []byte) { copy(b, peerChallenge) }}
+		m.respond(authChallenge)
+		return m
+	}
+	m := newExchange()
+	if err := m.checkSuccess([]byte("S=407A5589115FD0D6209F510FE9C04566932CDA56 M=welcome")); err != nil || !m.proven {
+		t.Errorf("checkSuccess(right) = %v, proven %v", err, m.proven)
+	}
+
+	m = newExchange()
+	if err := m.checkSuccess([]byte("S=407A5589115FD0D6209F510FE9C04566932CDA57")); err == nil || m.proven {
+		t.Errorf("checkSuccess(wrong) = %v, proven %v, want an error", err, m.proven)
+	}
+	// Not even the response that fits our state before we responded:
+	// it is the same every time, and so proves nothing.
+	m = &mschapv2{identity: user, password: password}
+	if err := m.checkSuccess([]byte(authenticatorResponse(password, nil, nil, nil, user))); err == nil || m.proven {
+		t.Errorf("checkSuccess before our response = %v, proven %v, want an error", err, m.proven)
+	}
 }
 
 func TestUserName(t *testing.T) {

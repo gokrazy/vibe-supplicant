@@ -200,6 +200,43 @@ func TestRogueServer(t *testing.T) {
 	}
 }
 
+// A server with the right certificate (its private key stolen, say)
+// that shows no MS-CHAPv2 proof that the password is known
+// does not get past phase 2: we do not take its word for the success.
+// The proof need not be its own, though: such a server can pass the inner
+// exchange on to the real one. Against that, there is only the certificate check.
+func TestUnproven(t *testing.T) {
+	pki := newTestPKI(t, "radius.uni.example")
+	for _, tt := range []struct {
+		name    string
+		typ     byte
+		phase2  string
+		srv     func(*testServer)
+		wantErr string
+	}{
+		{"PEAPNoMSCHAPSuccess", typePEAP, "", func(srv *testServer) { srv.noMSCHAPSuccess = true }, "without having proven"},
+		{"PEAPWrongAuthResp", typePEAP, "", func(srv *testServer) { srv.wrongAuthResp = true }, "authenticator response is wrong"},
+		{"TTLSWrongAuthResp", typeTTLS, "mschapv2", func(srv *testServer) { srv.wrongAuthResp = true }, "authenticator response is wrong"},
+		{"TTLSWrongIdent", typeTTLS, "mschapv2", func(srv *testServer) { srv.wrongIdent = true }, "MS-CHAP2-Success with identifier"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := pki.config(configName(tt.typ))
+			cfg.Phase2 = tt.phase2
+			srv := newTestServer(t, pki, tt.typ)
+			srv.phase2 = tt.phase2
+			tt.srv(srv)
+			peer := newTestPeer(t, cfg)
+			res, err := srv.converse(peer)
+			if res == Succeeded || peer.MSK() != nil {
+				t.Fatalf("conversation: %v, MSK %x; want no success", res, peer.MSK())
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("conversation: %v; want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // A retransmitted request gets the same response,
 // without going through the method again.
 func TestRetransmission(t *testing.T) {

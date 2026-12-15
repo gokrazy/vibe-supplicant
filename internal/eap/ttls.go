@@ -32,6 +32,7 @@ const (
 type ttls struct {
 	*method
 	mschap mschapv2
+	ident  byte // the MS-CHAPv2 identifier of our response
 }
 
 func newTTLS(m *method) func(*tls.Conn, tls.ConnectionState) error {
@@ -57,7 +58,8 @@ func (t *ttls) run(conn *tls.Conn, cs tls.ConnectionState) error {
 			return fmt.Errorf("exporting the challenge: %w", err)
 		}
 		peerChallenge, ntResp := t.mschap.respond(chal[:challengeLen])
-		resp := []byte{chal[challengeLen], 0} // identifier, flags
+		t.ident = chal[challengeLen]
+		resp := []byte{t.ident, 0} // identifier, flags
 		resp = append(resp, peerChallenge...)
 		resp = append(resp, make([]byte, 8)...)
 		resp = append(resp, ntResp...)
@@ -88,6 +90,14 @@ func (t *ttls) reply(b []byte) error {
 		}
 		b = rest
 		switch {
+		case vendor == vendorMicrosoft && code == avpMSCHAP2Success && !t.cfg.pap:
+			// The identifier of our response (RFC 2548, 2.3.3) comes first.
+			if len(data) < 1 || data[0] != t.ident {
+				return fmt.Errorf("MS-CHAP2-Success with identifier %x, want %02x", data[:min(len(data), 1)], t.ident)
+			}
+			if err := t.mschap.checkSuccess(data[1:]); err != nil {
+				return err
+			}
 		case vendor == vendorMicrosoft && code == avpMSCHAPError:
 			if len(data) > 0 {
 				data = data[1:] // the identifier

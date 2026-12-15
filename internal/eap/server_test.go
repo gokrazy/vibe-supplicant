@@ -151,7 +151,12 @@ type testServer struct {
 	only13   bool   // do nothing but TLS 1.3
 	nakFirst byte   // propose this method first (0: none)
 
+	// a rogue server, which does not know the password
+	noMSCHAPSuccess bool // PEAP: the Result TLV with success right after the MS-CHAPv2 response
+	wrongAuthResp   bool // MS-CHAPv2: the authenticator response for another password
+
 	splitRecords bool // PEAP, TTLS: write each inner message in two TLS records
+	wrongIdent   bool // TTLS: MS-CHAP2-Success with another identifier
 
 	// state of a conversation
 	id       byte
@@ -381,7 +386,7 @@ func (srv *testServer) runPEAP(conn *tls.Conn) error {
 		return fmt.Errorf("phase 2: bad MS-CHAPv2 response %x", r)
 	}
 	val := r[6 : 6+49]
-	peerChal, ntResp, name := val[:16], val[24:48], string(r[6+49:])
+	peerChal, ntResp, name := val[:16], bytes.Clone(val[24:48]), string(r[6+49:])
 	if !bytes.Equal(ntResp, ntResponse(chal, peerChal, name, srv.password)) || name != srv.identity {
 		// Wrong password: failure, then the Result TLV with failure.
 		if err := write(append([]byte{typeMSCHAPv2, opFailure, 7, 0, 0}, "E=691 R=0 V=3 M=wrong"...)); err != nil {
@@ -397,16 +402,17 @@ func (srv *testServer) runPEAP(conn *tls.Conn) error {
 		_, err = conn.Read(buf)
 		return err
 	}
-	// The peer does not check the authenticator response yet.
-	s := append([]byte{typeMSCHAPv2, opSuccess, 7, 0, 0}, "S=0000000000000000000000000000000000000000 M=welcome"...)
-	if err := write(s); err != nil {
-		return err
-	}
-	if n, err = conn.Read(buf); err != nil {
-		return err
-	}
-	if !bytes.Equal(buf[:n], []byte{typeMSCHAPv2, opSuccess}) {
-		return fmt.Errorf("phase 2: expected MS-CHAPv2 success response, got %x", buf[:n])
+	if !srv.noMSCHAPSuccess {
+		s := append([]byte{typeMSCHAPv2, opSuccess, 7, 0, 0}, authenticatorResponse(srv.authPassword(), ntResp, peerChal, chal, name)+" M=welcome"...)
+		if err := write(s); err != nil {
+			return err
+		}
+		if n, err = conn.Read(buf); err != nil {
+			return err
+		}
+		if !bytes.Equal(buf[:n], []byte{typeMSCHAPv2, opSuccess}) {
+			return fmt.Errorf("phase 2: expected MS-CHAPv2 success response, got %x", buf[:n])
+		}
 	}
 	tlv := []byte{0x80, tlvResult, 0, 2, 0, tlvResultSuccess}
 	if err := write(packet{code: codeRequest, id: 8, typ: typeTLV, data: tlv}.marshal()); err != nil {
@@ -464,7 +470,11 @@ func (srv *testServer) runTTLS(conn *tls.Conn, cs tls.ConnectionState) error {
 		_, err := conn.Read(buf)
 		return err
 	}
-	success := append([]byte{chal[16]}, "S=0000000000000000000000000000000000000000"...)
+	ident := chal[16]
+	if srv.wrongIdent {
+		ident++
+	}
+	success := append([]byte{ident}, authenticatorResponse(srv.authPassword(), ntResp, peerChal, chal[:16], srv.gotInner)...)
 	if err := srv.write(conn, appendAVP(nil, avpMSCHAP2Success, vendorMicrosoft, success)); err != nil {
 		return err
 	}
@@ -483,6 +493,15 @@ func (srv *testServer) write(conn *tls.Conn, b []byte) error {
 	}
 	_, err := conn.Write(b)
 	return err
+}
+
+// authPassword is the password
+// from which the server computes its authenticator response.
+func (srv *testServer) authPassword() string {
+	if srv.wrongAuthResp {
+		return srv.password + "!"
+	}
+	return srv.password
 }
 
 var _ net.Conn = (*tunnel)(nil)

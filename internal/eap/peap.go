@@ -112,6 +112,12 @@ func (p *peap) result(b []byte) ([]byte, error) {
 	resp := []byte{tlvMandatory >> 8, tlvResult, 0, 2, 0, byte(status)}
 	switch status {
 	case tlvResultSuccess:
+		// A server with the right certificate (its private key stolen, say)
+		// must still show a proof that the password is known:
+		// its own, or one it got from the real server by passing our exchange on.
+		if !p.mschap.proven {
+			return nil, errors.New("phase 2: the server reports success without having proven in MS-CHAPv2 that it knows our password")
+		}
 	case tlvResultFailure:
 		p.logf("EAP: the server reports failure in phase 2")
 	default:

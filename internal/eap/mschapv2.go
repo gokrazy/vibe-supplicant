@@ -6,9 +6,11 @@ package eap
 // Only the TLS tunnel protects it.
 
 import (
+	"bytes"
 	"crypto/des"
 	"crypto/sha1"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -85,15 +87,54 @@ func desKey(k []byte) []byte {
 	return out
 }
 
+// authenticatorResponse is GenerateAuthenticatorResponse (RFC 2759, 8.7).
+func authenticatorResponse(password string, ntResp, peerChallenge, authChallenge []byte, userName string) string {
+	hashHash := md4.New()
+	hashHash.Write(ntPasswordHash(password))
+	h := sha1.New()
+	h.Write(hashHash.Sum(nil))
+	h.Write(ntResp)
+	h.Write([]byte("Magic server to client signing constant"))
+	digest := h.Sum(nil)
+	h = sha1.New()
+	h.Write(digest)
+	h.Write(challengeHash(peerChallenge, authChallenge, userName))
+	h.Write([]byte("Pad to make it do more than one iteration"))
+	return "S=" + strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+}
+
 type mschapv2 struct {
+	// config
 	identity, password string
 	random             func([]byte)
+
+	// state, from our response
+	peerChallenge, authChallenge, ntResp []byte
+
+	proven bool // the server's authenticator response checked out
 }
 
 func (m *mschapv2) respond(authChallenge []byte) (peerChallenge, ntResp []byte) {
-	peerChallenge = make([]byte, challengeLen)
-	m.random(peerChallenge)
-	return peerChallenge, ntResponse(authChallenge, peerChallenge, userName(m.identity), m.password)
+	m.authChallenge = bytes.Clone(authChallenge)
+	m.peerChallenge = make([]byte, challengeLen)
+	m.random(m.peerChallenge)
+	m.ntResp = ntResponse(m.authChallenge, m.peerChallenge, userName(m.identity), m.password)
+	return m.peerChallenge, m.ntResp
+}
+
+// The authenticator response ("S=<40 hex digits>", then maybe " M=<message>")
+// proves that the server knows the hash of our password.
+func (m *mschapv2) checkSuccess(msg []byte) error {
+	if m.ntResp == nil {
+		return errors.New("MS-CHAPv2 success before our response")
+	}
+	want := authenticatorResponse(m.password, m.ntResp, m.peerChallenge, m.authChallenge, userName(m.identity))
+	got, _, _ := strings.Cut(string(msg), " ")
+	if !strings.EqualFold(got, want) {
+		return errors.New("MS-CHAPv2: the server's authenticator response is wrong: it does not know our password (a rogue server?)")
+	}
+	m.proven = true
+	return nil
 }
 
 // failure describes a failure message ("E=691 R=0 C=… V=3 M=…", RFC 2759, 6).
@@ -151,6 +192,9 @@ func (m *mschapv2) handleEAP(data []byte, logf func(string, ...any)) ([]byte, er
 		binary.BigEndian.PutUint16(resp[2:], uint16(len(resp)))
 		return resp, nil
 	case opSuccess:
+		if err := m.checkSuccess(body); err != nil {
+			return nil, err
+		}
 		return []byte{opSuccess}, nil
 	case opFailure:
 		logf("EAP: %s", failure(body))
