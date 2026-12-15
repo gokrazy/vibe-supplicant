@@ -16,6 +16,7 @@ import (
 const (
 	frameControlAuth = 0x00b0 // management frame, subtype authentication
 	mgmtHeaderLen    = 2 + 2 + 3*6 + 2
+	sourceOffset     = 2 + 2 + 6
 	authAlg          = 3     // SAE
 	authHeaderLen    = 3 * 2 // algorithm, transaction, status
 
@@ -64,6 +65,17 @@ func (s status) String() string {
 
 // ErrPassword is wrapped by errors that a wrong password explains best.
 var ErrPassword = errors.New("wrong passphrase?")
+
+// Ignored is the error for a frame that does not end the exchange:
+// the AP's own frame can still follow.
+type Ignored struct{ Err error }
+
+func (e *Ignored) Error() string { return e.Err.Error() }
+func (e *Ignored) Unwrap() error { return e.Err }
+
+func ignoref(format string, a ...any) error {
+	return &Ignored{Err: fmt.Errorf(format, a...)}
+}
 
 type Config struct {
 	SSID     []byte // for H2E
@@ -152,22 +164,31 @@ func (x *Exchange) committed() bool { return x.side.peer != nil }
 // Handle takes an authentication frame from the AP, header included.
 // It returns our next message, if any, like Commit does,
 // and whether the AP authenticated us.
+//
+// Anyone can send such a frame.
+// One that mac80211 goes on waiting after (ieee80211_rx_mgmt_auth)
+// gets an Ignored error, so that a forged one does not end the attempt:
+// the transaction and status we wait for, but content we cannot use.
 func (x *Exchange) Handle(frame []byte) (reply []byte, done bool, err error) {
-	if len(frame) < mgmtHeaderLen+authHeaderLen {
-		return nil, false, errors.New("SAE: invalid authentication frame")
+	if len(frame) < mgmtHeaderLen+authHeaderLen ||
+		!bytes.Equal(frame[sourceOffset:sourceOffset+6], x.ap) {
+		return nil, false, ignoref("SAE: invalid authentication frame")
 	}
+	alg := binary.LittleEndian.Uint16(frame[mgmtHeaderLen:])
 	tx := binary.LittleEndian.Uint16(frame[mgmtHeaderLen+2:])
 	st := status(binary.LittleEndian.Uint16(frame[mgmtHeaderLen+4:]))
 	body := frame[mgmtHeaderLen+authHeaderLen:]
-	switch tx {
-	case txCommit:
+	switch {
+	case alg != authAlg:
+		return nil, false, ignoref("SAE: authentication frame for algorithm %d", alg)
+	case tx == txCommit:
 		reply, err := x.handleCommit(st, body)
 		return reply, false, err
-	case txConfirm:
+	case tx == txConfirm:
 		err := x.handleConfirm(st, body)
 		return nil, err == nil, err
 	}
-	return nil, false, fmt.Errorf("SAE: authentication frame with transaction %d", tx)
+	return nil, false, ignoref("SAE: authentication frame with transaction %d", tx)
 }
 
 func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
@@ -180,14 +201,14 @@ func (x *Exchange) handleCommit(st status, body []byte) ([]byte, error) {
 		return nil, fmt.Errorf("SAE: the AP rejected our commit, status: %v", st)
 	}
 	if len(body) < groupLen+commitLen || binary.LittleEndian.Uint16(body) != group {
-		return nil, errors.New("SAE: commit from the AP is too short or not for group 19")
+		return nil, ignoref("SAE: commit from the AP is too short or not for group 19")
 	}
 	peer, err := parseCommit(body[groupLen : groupLen+commitLen])
 	if err != nil {
-		return nil, err
+		return nil, &Ignored{err}
 	}
 	if err := x.side.process(peer); err != nil {
-		return nil, err
+		return nil, &Ignored{err}
 	}
 	return x.confirm(), nil
 }
@@ -203,15 +224,18 @@ func nextElement(b []byte) (id byte, body, rest []byte, err error) {
 // with the anti-clogging token that the AP sent (12.4.6).
 func (x *Exchange) retryWithToken(body []byte) ([]byte, error) {
 	if len(body) < groupLen || binary.LittleEndian.Uint16(body) != group {
-		return nil, errors.New("SAE: anti-clogging token request not for group 19")
+		return nil, ignoref("SAE: anti-clogging token request not for group 19")
 	}
 	token := body[groupLen:]
 	if x.h2e {
 		id, container, _, err := nextElement(token)
 		if err != nil || id != elemExtension || len(container) < 1 || container[0] != extTokenContainer {
-			return nil, errors.New("SAE: anti-clogging token request without a token container")
+			return nil, ignoref("SAE: anti-clogging token request without a token container")
 		}
 		token = container[1:]
+	}
+	if len(token) == 0 {
+		return nil, ignoref("SAE: anti-clogging token request with an empty token")
 	}
 	x.token = bytes.Clone(token)
 	return x.Commit(), nil
@@ -227,7 +251,8 @@ func (x *Exchange) handleConfirm(st status, body []byte) error {
 	case st != statusSuccess:
 		return fmt.Errorf("SAE: the AP did not confirm, status: %v", st)
 	case !x.committed():
-		return errors.New("SAE: confirm from the AP before its commit")
+		// mac80211 goes on waiting for a commit.
+		return ignoref("SAE: confirm from the AP before its commit")
 	case len(body) < confirmLen:
 		return fmt.Errorf("SAE: confirm from the AP has %d bytes, want at least %d", len(body), confirmLen)
 	}

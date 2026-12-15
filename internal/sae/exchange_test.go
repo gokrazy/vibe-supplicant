@@ -156,28 +156,71 @@ func TestFailures(t *testing.T) {
 		password string
 		frame    func(ap *fakeAP, sta *Exchange) []byte // the frame that fails
 		want     string
+		ignored  bool // the frame does not end the attempt
 	}{
 		{"WrongPassword", "wrong", func(ap *fakeAP, sta *Exchange) []byte {
 			sta.Handle(ap.receiveCommit(sta.Commit()))
 			return ap.frame(txConfirm, statusSuccess, ap.confirm())
-		}, "does not verify: wrong passphrase?"},
+		}, "does not verify: wrong passphrase?", false},
 		{"ConfirmRejected", "wrong", func(ap *fakeAP, sta *Exchange) []byte {
 			sta.Handle(ap.receiveCommit(sta.Commit()))
 			return ap.frame(txConfirm, statusChallengeFailure, nil)
-		}, "rejected our confirm: wrong passphrase?"},
+		}, "rejected our confirm: wrong passphrase?", false},
 		{"Rejected", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			return ap.frame(txCommit, 1, nil)
-		}, "status: 1 (unspecified failure)"},
+		}, "status: 1 (unspecified failure)", false},
 		{"GroupNotSupported", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			return ap.frame(txCommit, statusGroupNotSupported, []byte{group, 0})
-		}, "group 19"},
+		}, "group 19", false},
 		{"RejectedBeforeCommit", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			return ap.frame(txConfirm, statusChallengeFailure, nil)
-		}, "refused before its commit, status: 15"},
+		}, "refused before its commit, status: 15", false},
+		{"ConfirmFirst", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(txConfirm, statusSuccess, make([]byte, 34))
+		}, "before its commit", true},
+		{"OtherGroup", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(txCommit, statusSuccess, append([]byte{20, 0}, ap.side.own.bytes()...))
+		}, "group 19", true},
+		{"ShortCommit", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			f := ap.receiveCommit(sta.Commit())
+			return f[:len(f)-1]
+		}, "too short", true},
+		{"ScalarOne", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			f := ap.receiveCommit(sta.Commit())
+			scalar := f[mgmtHeaderLen+authHeaderLen+groupLen:][:feLen]
+			clear(scalar)
+			scalar[feLen-1] = 1
+			return f
+		}, "scalar out of range", true},
+		{"Reflection", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(txCommit, statusSuccess, append([]byte{group, 0}, sta.side.own.bytes()...))
+		}, "reflection", true},
+		{"OtherSender", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			f := ap.receiveCommit(sta.Commit())
+			f[sourceOffset+5] ^= 1
+			return f
+		}, "invalid authentication frame", true},
+		{"ShortFrame", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.receiveCommit(sta.Commit())[:mgmtHeaderLen+authHeaderLen-1]
+		}, "invalid authentication frame", true},
+		{"OtherAlgorithm", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			f := ap.receiveCommit(sta.Commit())
+			f[mgmtHeaderLen] = 0 // Open System
+			return f
+		}, "algorithm 0", true},
+		{"OtherTransaction", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(3, statusSuccess, nil)
+		}, "transaction 3", true},
+		{"TokenRequestOtherGroup", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(txCommit, statusTokenRequired, []byte{20, 0, 1})
+		}, "not for group 19", true},
+		{"EmptyToken", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
+			return ap.frame(txCommit, statusTokenRequired, []byte{group, 0})
+		}, "empty token", true},
 		{"ShortConfirm", testPassword, func(ap *fakeAP, sta *Exchange) []byte {
 			sta.Handle(ap.receiveCommit(sta.Commit()))
 			return ap.frame(txConfirm, statusSuccess, ap.confirm()[:33])
-		}, "33 bytes, want at least 34"},
+		}, "33 bytes, want at least 34", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ap, sta := newPair(t, tt.password, false)
@@ -185,8 +228,22 @@ func TestFailures(t *testing.T) {
 			if done || err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("Handle() = %v, %v; want an error containing %q", done, err, tt.want)
 			}
+			if ignored := errors.As(err, new(*Ignored)); ignored != tt.ignored {
+				t.Errorf("Handle() = %v: ignored %v, want %v", err, ignored, tt.ignored)
+			}
 			if wrong := errors.Is(err, ErrPassword); wrong != (tt.password != testPassword) {
 				t.Errorf("Handle() = %v: ErrPassword %v, want %v", err, wrong, !wrong)
+			}
+			if !tt.ignored {
+				return
+			}
+			// The exchange with the AP goes on after an ignored frame.
+			confirm, _, err := sta.Handle(ap.receiveCommit(sta.Commit()))
+			if err != nil {
+				t.Fatalf("the AP's commit after the ignored frame: %v", err)
+			}
+			if _, done, err := sta.Handle(ap.receiveConfirm(confirm)); !done || err != nil {
+				t.Errorf("the AP's confirm after the ignored frame: done %v, %v", done, err)
 			}
 		})
 	}
