@@ -92,8 +92,14 @@ func newSideWith(pwe *nistec.P256Point, private, mask *bigmod.Nat) *side {
 	return &side{pwe: pwe, private: private, own: &commit{scalar: scalar, element: element}}
 }
 
+// errReflected is for our own commit, sent back to us (12.4.8.6.4).
+var errReflected = errors.New("SAE commit: reflection of our own commit")
+
 // process derives the keys from the peer's commit (12.4.5.4).
 func (s *side) process(peer *commit) error {
+	if s.own.scalar.Equal(peer.scalar) == 1 && s.own.element.Equal(peer.element) == 1 {
+		return errReflected
+	}
 	// K = rand (peer-commit-scalar PWE + PEER-COMMIT-ELEMENT)
 	shared, err := nistec.NewP256Point().ScalarMult(s.pwe, peer.scalar.Bytes(modQ))
 	if err != nil {

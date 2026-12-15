@@ -2,6 +2,7 @@ package sae
 
 import (
 	"encoding/hex"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -312,5 +313,22 @@ func TestInfinity(t *testing.T) {
 	}
 	if s.peer != nil || s.pmk != [32]byte{} {
 		t.Errorf("process() derived keys: PMK %x", s.pmk)
+	}
+}
+
+// TestReflection checks that our own commit, sent back to us, is refused:
+// our own confirm, sent back as well, would verify.
+func TestReflection(t *testing.T) {
+	s := newSide(j10PWE(t))
+	reflected, err := parseCommit(s.own.bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.process(reflected)
+	if !errors.Is(err, errReflected) {
+		t.Errorf("process(our own commit) = %v, want %v", err, errReflected)
+	}
+	if err == nil && s.verifies(1, s.ownConfirm(1)) {
+		t.Error("our own confirm verifies as the peer's")
 	}
 }
