@@ -1,0 +1,9 @@
+#!/bin/sh
+# Keeps vendorHash in nix/package.nix in step with go.mod and go.sum:
+# when a commit changes either, update the hash and add it to the commit.
+# Install with: make hooks
+set -e
+if git diff --cached --name-only | grep -qx 'go\.mod\|go\.sum'; then
+	scripts/update-vendorhash
+	git add nix/package.nix
+fi

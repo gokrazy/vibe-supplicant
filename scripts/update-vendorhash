@@ -1,0 +1,27 @@
+#!/bin/sh
+# Updates vendorHash in nix/package.nix to match go.mod and go.sum:
+# builds the Go modules with a placeholder hash and takes the one Nix reports.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+f=nix/package.nix
+fake=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+old=$(sed -n 's/^ *vendorHash = "\(.*\)";$/\1/p' "$f")
+if [ -z "$old" ]; then
+	echo "$f: no vendorHash line found" >&2
+	exit 1
+fi
+sed -i "s|vendorHash = \"$old\";|vendorHash = \"$fake\";|" "$f"
+log=$(nix build --no-link .#vibesup.goModules 2>&1) || true
+new=$(printf '%s\n' "$log" | sed -n 's/^ *got: *\(sha256-[^ ]*\)$/\1/p')
+if [ -z "$new" ]; then
+	sed -i "s|vendorHash = \"$fake\";|vendorHash = \"$old\";|" "$f"
+	printf '%s\n' "$log" >&2
+	echo "update-vendorhash: no hash in the build output (see above); left $f as it was" >&2
+	exit 1
+fi
+sed -i "s|vendorHash = \"$fake\";|vendorHash = \"$new\";|" "$f"
+if [ "$new" = "$old" ]; then
+	echo "vendorHash unchanged: $new"
+else
+	echo "vendorHash: $old -> $new"
+fi

@@ -101,6 +101,37 @@ For quick one-off testing from the command line, pass the passphrase in `PASSPHR
 PASSPHRASE="correct horse battery staple" sudo -E vibesup -interface wlan0 -ssid home
 ```
 
+## On NixOS
+
+The flake provides the package (`packages.<system>.vibesup`, `overlays.default`) and a NixOS module (`nixosModules.default`), which turns off `networking.wireless` (wpa_supplicant) and runs `vibesup` instead:
+
+```nix
+# flake.nix
+inputs.vibe-supplicant = {
+  url = "github:gokrazy/vibe-supplicant";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+# in nixosSystem's modules:
+vibe-supplicant.nixosModules.default
+```
+
+With NetworkManager, `vibesup` takes wpa_supplicant's place on D-Bus (keep `networking.networkmanager.wifi.backend` at its default, `"wpa_supplicant"`):
+
+```nix
+services.vibesup.enable = true;
+```
+
+Standalone, with `systemd-networkd` for the addresses, give each interface a `wifi.json` outside the Nix store (it holds passwords; for example a sops-nix or agenix secret):
+
+```nix
+services.vibesup = {
+  enable = true;
+  interfaces.wlan0.configFile = "/run/secrets/wlan0.json";
+};
+```
+
+`nix flake check` runs NixOS VM tests of both modes on `mac80211_hwsim` radios (`make check`). After changing `go.mod` or `go.sum`, run `make vendorhash` to update `vendorHash` in `nix/package.nix`, or install the pre-commit hook that does it (`make hooks`).
+
 ## Verifying and troubleshooting
 
 - `journalctl -u vibe-supplicant@wlan0 -f` (or `journalctl -u vibesup-nm -f` under NetworkManager): scan results, access point selection, handshakes, and roam events.
