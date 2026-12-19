@@ -138,7 +138,7 @@ services.vibesup = {
 - `iw dev wlan0 link`: active access point Basic Service Set Identifier (BSSID), SSID, signal in `dBm`, and bit rate.
 - `networkctl status wlan0`: operational state (`dormant` until the handshake authorizes the link, `routable` once DHCP finishes).
 
-On failure, `vibe-supplicant` and `vibesup` retry with exponential backoff (5 seconds to 5 minutes for credential errors; 5 seconds to 30 seconds for scan or access-point errors). Ten consecutive local errors exit non-zero so the service supervisor restarts the binary.
+On failure, `vibe-supplicant` and `vibesup` try another access point of the network right away if the scan found one, else retry with exponential backoff (5 seconds to 5 minutes for credential errors; 5 seconds to 30 seconds for scan or access-point errors). Ten consecutive local errors exit non-zero so the service supervisor restarts the binary.
 
 ## Running tests
 

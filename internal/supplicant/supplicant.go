@@ -452,6 +452,14 @@ func (c *conn) run(ctx context.Context) error {
 		} else {
 			local = 0
 		}
+		if res.tryOthers() {
+			// Without waiting, and without a scan (see findAP):
+			// the scan that found the AP is fresh.
+			// It counts as no failure for the backoff:
+			// every AP gets one such attempt (see conn.avoids).
+			c.logf("%v; trying another AP", err)
+			continue
+		}
 		delay := b.after(res)
 		c.logf("%v; reconnecting in %v", err, delay)
 		select {
@@ -523,7 +531,10 @@ type result struct {
 	offeredPMK bool
 	roamTo     *bss   // the connection ended to roam to this AP (see roam.go)
 	freqMHz    uint32 // the AP's channel (0: it is not where the connection ended)
-	n          *negotiation
+	// others: the scan that found ap found other APs of the network
+	// that did not fail recently.
+	others bool
+	n      *negotiation
 }
 
 // backoff decides how long Run waits before the next attempt:
@@ -554,6 +565,16 @@ func (b *backoff) after(res result) time.Duration {
 		return next(&b.retry, maxRetryBackoff)
 	}
 	return next(&b.scan, maxRetryBackoff)
+}
+
+// tryOthers reports whether, after res, we try another AP of the network
+// right away: the AP failed us before the connection was authorized,
+// as one does that steers us to another band
+// (status 37, "request declined", on 2.4 GHz),
+// and the scan had found others.
+// Not when the passphrase seems wrong: it is the network's.
+func (res result) tryOthers() bool {
+	return res.ap != nil && !res.authorized && res.cause == causeAP && res.others
 }
 
 // failedOnOurSide tells whether an attempt counts towards maxLocalFailures.
@@ -790,7 +811,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
-	res.ap, res.sae, res.freqMHz, res.n = ap.bssid, ap.n.akm.sae, ap.freqMHz, ap.n
+	res.ap, res.sae, res.freqMHz, res.n, res.others = ap.bssid, ap.n.akm.sae, ap.freqMHz, ap.n, ap.others
 	err = s.run(ctx, events)
 	if s.roamed {
 		res.freqMHz = 0

@@ -397,3 +397,27 @@ func TestEnded(t *testing.T) {
 		})
 	}
 }
+
+// Only an AP that failed us gets us to try another one right away,
+// and only if the scan found one.
+func TestTryOthers(t *testing.T) {
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	for _, tt := range []struct {
+		name string
+		res  result
+		want bool
+	}{
+		{"the AP refused us", result{ap: ap, cause: causeAP, others: true}, true},
+		{"the only AP refused us", result{ap: ap, cause: causeAP}, false},
+		{"a wrong passphrase", result{ap: ap, cause: causeCredentials, others: true}, false},
+		{"our side failed", result{ap: ap, cause: causeLocal, others: true}, false},
+		{"no AP", result{cause: causeNoAP, others: true}, false},
+		{"a connection that was authorized", result{ap: ap, cause: causeAP, authorized: true, others: true}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.res.tryOthers(); got != tt.want {
+				t.Errorf("tryOthers() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

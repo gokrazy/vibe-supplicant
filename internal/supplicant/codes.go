@@ -54,6 +54,8 @@ var statusNames = map[uint16]string{
 	17: "the AP has too many stations",
 	30: "refused temporarily, try again later",
 	31: "management frame protection policy violation",
+	// What APs that steer clients to another band answer, among others.
+	37: "request declined",
 	40: "invalid element",
 	41: "invalid group cipher",
 	42: "invalid pairwise cipher",
