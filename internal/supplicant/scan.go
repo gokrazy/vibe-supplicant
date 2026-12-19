@@ -2,6 +2,7 @@ package supplicant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -322,6 +323,12 @@ type candidate struct {
 	nw      *network
 	n       *negotiation
 	avoided bool // failed recently
+	// fast: on 5 or 6 GHz, with a signal from which we would not roam away
+	// (see chooseAP).
+	fast bool
+	// others: the scan found other APs of the network
+	// that did not fail recently (see result.tryOthers).
+	others bool
 	// freqs are the channels on which the scan found the network's APs.
 	freqs []uint32
 }
@@ -342,12 +349,22 @@ type candidate struct {
 //     A failure need not be the AP's fault:
 //     nothing protects the frames before the association,
 //     which is why this does not outrank 1.
-//  3. The strongest signal.
-//  4. The method we prefer (see akms).
+//  3. 5 or 6 GHz with a signal from which we would not roam away
+//     (see roam.go) over 2.4 GHz:
+//     at a few meters from an AP, 2.4 GHz has the stronger signal,
+//     but less bandwidth, and more neighbours on its channels.
+//     APs that steer clients to the other band refuse us on 2.4 GHz
+//     (status 37, request declined).
+//  4. The strongest signal.
+//  5. The method we prefer (see akms).
 //     PSK-SHA256 and PSK expose the passphrase alike,
-//     which is why this does not outrank 2 and 3.
+//     which is why this does not outrank 2 to 4.
 func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
+	usable := 0 // that did not fail recently
+	// The signal (mBm) above which the kernel no longer reports it as weak,
+	// once roaming has seen it fall below the threshold (see roam.go).
+	notWeak := int32(cmp.Or(c.cfg.RoamThreshold, roamThreshold)+roamHysteresis) * 100
 	var freqs []uint32 // of the network's APs
 	now := time.Now()
 	of := ""
@@ -375,7 +392,11 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 			c.logf("  %v: %v, skipping", b.bssid, err)
 			continue
 		}
-		cand := &candidate{bss: b, nw: nw, n: n, avoided: now.Before(c.avoids[string(b.bssid)])}
+		cand := &candidate{
+			bss: b, nw: nw, n: n,
+			avoided: now.Before(c.avoids[string(b.bssid)]),
+			fast:    b.freqMHz >= 5000 && b.signal != math.MinInt32 && b.signal >= notWeak,
+		}
 		failed := ""
 		if cand.avoided {
 			failed = " (failed recently)"
@@ -384,6 +405,9 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 		if best == nil || cand.better(best, can.pskFirst) {
 			best = cand
 		}
+		if !cand.avoided {
+			usable++
+		}
 		if !slices.Contains(freqs, b.freqMHz) {
 			freqs = append(freqs, b.freqMHz)
 		}
@@ -391,7 +415,10 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 	if best == nil {
 		return nil, withCause(causeNoAP, fmt.Errorf("no suitable AP found for SSID %q", nw.ssid))
 	}
-	best.freqs = freqs
+	if !best.avoided {
+		usable--
+	}
+	best.others, best.freqs = usable > 0, freqs
 	return best, nil
 }
 
@@ -401,6 +428,9 @@ func (a *candidate) better(b *candidate, pskFirst bool) bool {
 	}
 	if a.avoided != b.avoided {
 		return !a.avoided
+	}
+	if a.fast != b.fast {
+		return a.fast
 	}
 	if a.signal != b.signal {
 		return a.signal > b.signal

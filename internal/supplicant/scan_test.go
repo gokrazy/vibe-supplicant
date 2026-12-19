@@ -254,6 +254,31 @@ func TestChooseAP(t *testing.T) {
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{wpa3} }),
 		}, want: 1, wantLog: "none we can use"},
+		{name: "5 GHz with a good signal, not a stronger AP on 2.4 GHz", bsses: []*bss{
+			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),
+			with(ap(2, -6600), func(b *bss) { b.freqMHz = 5220 }),
+		}, want: 2},
+		{name: "6 GHz with a good signal, not a stronger AP on 2.4 GHz", bsses: []*bss{
+			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),
+			with(ap(2, -6000), func(b *bss) { b.freqMHz = 5955 }),
+		}, want: 2},
+		{name: "2.4 GHz, not 5 GHz with a weak signal", bsses: []*bss{
+			with(ap(1, -5000), func(b *bss) { b.freqMHz = 2412 }),
+			with(ap(2, -6700), func(b *bss) { b.freqMHz = 5220 }),
+		}, want: 1},
+		{name: "the stronger of two on 5 GHz", bsses: []*bss{
+			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),
+			with(ap(2, -6000), func(b *bss) { b.freqMHz = 5180 }),
+			with(ap(3, -5000), func(b *bss) { b.freqMHz = 5500 }),
+		}, want: 3},
+		{name: "5 GHz, not one that failed recently", avoid: 2, bsses: []*bss{
+			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),
+			with(ap(2, -4000), func(b *bss) { b.freqMHz = 5220 }),
+		}, want: 1},
+		{name: "SAE on 2.4 GHz, not 5 GHz without it", sae: saeByUs, bsses: []*bss{
+			with(ap(1, -5000), func(b *bss) { b.freqMHz, b.rsnes = 2412, [][]byte{wpa3} }),
+			with(ap(2, -4000), func(b *bss) { b.freqMHz = 5220 }),
+		}, want: 1},
 		{name: "at equal signal, the better method", bsses: []*bss{
 			ap(1, -4000),
 			with(ap(2, -4000), func(b *bss) { b.rsnes = [][]byte{sha256} }),
@@ -610,4 +635,38 @@ func encodeAttrs(t testing.TB, fn func(ae *netlink.AttributeEncoder)) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// others tells whether there is another AP to try right away.
+func TestChooseAPOthers(t *testing.T) {
+	ap := func(last byte, signal int32) *bss {
+		return &bss{bssid: net.HardwareAddr{2, 0, 0, 0, 0, last}, signal: signal, ssid: []byte("vibe"), rsnes: [][]byte{apRSNE}}
+	}
+	for _, tt := range []struct {
+		name  string
+		bsses []*bss
+		avoid byte
+		want  bool
+	}{
+		{name: "the only one", bsses: []*bss{ap(1, -4000)}},
+		{name: "two", bsses: []*bss{ap(1, -4000), ap(2, -5000)}, want: true},
+		{name: "the other one failed recently", bsses: []*bss{ap(1, -4000), ap(2, -5000)}, avoid: 2},
+		{name: "the chosen one failed recently", bsses: []*bss{ap(1, -4000)}, avoid: 1},
+		{name: "the same AP, where it was before", bsses: []*bss{ap(1, -4000), {bssid: net.HardwareAddr{2, 0, 0, 0, 0, 1}, signal: -4000, ssid: []byte("vibe"), rsnes: [][]byte{apRSNE}, freqMHz: 2462, seenAgo: time.Second}}},
+		{name: "two others, one failed recently", bsses: []*bss{ap(1, -4000), ap(2, -5000), ap(3, -6000)}, avoid: 2, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &conn{
+				logf:   t.Logf,
+				avoids: map[string]time.Time{string(net.HardwareAddr{2, 0, 0, 0, 0, tt.avoid}): time.Now().Add(time.Minute)},
+			}
+			got, err := c.chooseAP(&network{ssid: []byte("vibe")}, tt.bsses, 10*time.Second, capabilities{ciphers: withBIP, psk: true, noSAE: "the driver does not support it"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.others != tt.want {
+				t.Errorf("chooseAP() chose %v with others %v, want %v", got.bssid, got.others, tt.want)
+			}
+		})
+	}
 }
