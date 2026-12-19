@@ -86,6 +86,7 @@ All driver-specific adaptations live in `labor` in [`internal/supplicant/driver.
 | EAPOL frames | `NL80211_CMD_CONTROL_PORT_FRAME` with per-frame encryption flags | `AF_PACKET` (`0x888e`) when control-port-over-nl80211 is absent |
 | Optional Management Frame Protection (MFP) | Enabled whenever the access point and driver support it | Enabled only when required by the access point, `RequireMFP`, or SAE |
 | Wi-Fi 7 RSN Override and SA Query | Enabled (RSN Overriding, SNonce cookies, userspace SA Queries) | Disabled |
+| Beacon protection | Installs the AP's Beacon Integrity Group Temporal Key (BIGTK) with Management Frame Protection, if the driver advertises `NL80211_EXT_FEATURE_BEACON_PROTECTION` or `_CLIENT` (`iwlwifi`, `ath12k`, `mac80211_hwsim`; not `rtw88`); the kernel then drops beacons without a valid signature and reports them (`NL80211_CMD_UNPROT_BEACON`, at most every 10 seconds), which the log shows; `-no-beacon-protection` (`Config.NoBeaconProtection`) turns it off, for access points whose beacon protection is broken | Same feature check (`brcmfmac` advertises neither) |
 | Roaming and Pairwise Master Key Security Association (PMKSA) caching | Userspace Connection Quality Monitor (CQM) roaming (`-70 dBm`) and 12-hour EAP PMKSA / Opportunistic Key Caching (OKC) | Firmware roaming (`NL80211_CMD_ROAM` triggers a clean reconnect); PMKSA caching disabled |
 | Connection liveness | Kernel `mlme` disconnect events | Adds 10-second `GET_STATION` poll and 30-second `0x88b5` access point probe |
 | Pairwise key renewal | Rekeys in place if the driver advertises `CAN_REPLACE_PTK0`; otherwise reconnects cleanly | Same `CAN_REPLACE_PTK0` check |
@@ -160,10 +161,10 @@ sequenceDiagram
     AP-->>STA: EAPOL-Key M1/4 (ANonce)
     Note over STA: Derive PTK (KDF-SHA256) + SNonce cookie
     STA->>AP: EAPOL-Key M2/4 (SNonce, RSNE, MIC)
-    AP-->>STA: EAPOL-Key M3/4 (RSNE/Override, GTK, IGTK, TD)
+    AP-->>STA: EAPOL-Key M3/4 (RSNE/Override, GTK, IGTK, BIGTK, TD)
     Note over STA: Verify MIC, raw RSNE/Override, non-zero keys
     STA->>AP: EAPOL-Key M4/4 (MIC)
-    STA->>K: NEW_KEY (PTK, GTK, IGTK) + SET_STATION (AUTH)
+    STA->>K: NEW_KEY (PTK, GTK, IGTK, BIGTK) + SET_STATION (AUTH)
     STA->>K: rtnetlink RTM_SETLINK (IF_OPER_UP)
 ```
 
@@ -220,6 +221,6 @@ Testing runs in three layers:
 
 | Script | Scope | Key assertions |
 |---|---|---|
-| [`_hwsim/matrix.sh`](../_hwsim/matrix.sh) | Radio scenario matrix (WPA2, WPA3, KRACK, SA Query, Wi-Fi 7 RSN Override, roaming, EAP, optional FreeRADIUS) comparing `vibesup`, `firmware-like`, and `wpa_supplicant` | 100% unicast `ping` and broadcast `arping`, exact connection counts, `operstate`, and kernel debugfs keys matching `hostapd` |
+| [`_hwsim/matrix.sh`](../_hwsim/matrix.sh) | Radio scenario matrix (WPA2, WPA3, KRACK, SA Query, Wi-Fi 7 RSN Override and beacon protection, roaming, EAP, optional FreeRADIUS) comparing `vibesup`, `firmware-like`, and `wpa_supplicant` | 100% unicast `ping` and broadcast `arping`, exact connection counts, `operstate`, and kernel debugfs keys matching `hostapd` |
 | [`_hwsim/nm.sh`](../_hwsim/nm.sh) | NetworkManager end-to-end modes (`offer`, `list`, `wpa2`, `wpa2-wrong`, `sae`, `open`, `peap`, `pmf`, `pmf-unprotected`, `swap`) | `nmcli` connect and DHCP, `CurrentAuthMode`, `PskMismatch`, spoofed-deauth SA Queries, and live D-Bus swap |
 | [`_hwsim/parity.sh`](../_hwsim/parity.sh) | Regression gate running all `matrix.sh` scenarios and all `nm.sh` modes against `vibesup` | Fails on any scenario mismatch or dropped packet |

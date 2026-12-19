@@ -44,7 +44,7 @@ func FuzzParseKeyData(f *testing.F) {
 		if g := kd.gtk; g.index < 1 || g.index > 3 || len(g.key) == 0 || isZero(g.key) {
 			t.Errorf("parseKeyData(%x): group key %d of %d bytes", b, g.index, len(g.key))
 		}
-		if g := kd.igtk; g != nil && (!g.isIGTK() || g.index > 5 || len(g.key) == 0 || isZero(g.key)) {
+		if g := kd.igtk; g != nil && (g.isGTK() || g.index > 5 || len(g.key) == 0 || isZero(g.key)) {
 			t.Errorf("parseKeyData(%x): IGTK %d of %d bytes", b, g.index, len(g.key))
 		}
 	})
@@ -100,7 +100,7 @@ func FuzzHandle(f *testing.F) {
 func FuzzAuthenticatedKeyData(f *testing.F) {
 	const (
 		connected = 1 << iota // the 4-way handshake completed
-		mfp                   // PSK-SHA256 with management frame protection
+		mfp                   // PSK-SHA256 with management and beacon protection
 	)
 	gtk := gtkKDE(1, bytes.Repeat([]byte{0x47}, tkLen))
 	igtk := igtkKDE(4, [6]byte{1}, bytes.Repeat([]byte{0x49}, tkLen))
@@ -108,11 +108,12 @@ func FuzzAuthenticatedKeyData(f *testing.F) {
 	f.Add(byte(connected), gtkKDE(2, bytes.Repeat([]byte{0x48}, tkLen)))
 	f.Add(byte(mfp), slices.Concat(apRSNE, gtk, igtk))
 	f.Add(byte(connected|mfp), slices.Concat(gtk, igtkKDE(5, [6]byte{2}, bytes.Repeat([]byte{0x4a}, tkLen))))
+	f.Add(byte(mfp), slices.Concat(apRSNE, gtk, igtk, bigtkKDE(6, [6]byte{3}, bytes.Repeat([]byte{0x42}, tkLen))))
 	f.Fuzz(func(t *testing.T, state byte, kd []byte) {
 		ap, sta := newTestPair(t)
 		if state&mfp != 0 {
 			ap, sta = newTestPairWith(t, akmPSKSHA256)
-			sta.mfp = true
+			sta.mfp, sta.beaconProt = true, true
 		}
 		var frame []byte
 		if state&connected != 0 {
@@ -138,10 +139,10 @@ func FuzzAuthenticatedKeyData(f *testing.F) {
 			switch {
 			case len(g.key) == 0 || isZero(g.key):
 				t.Errorf("group key %d: %x", g.index, g.key)
-			case g.isIGTK() && (g.index > 5 || !sta.mfp):
-				t.Errorf("IGTK %d, management frame protection %v", g.index, sta.mfp)
-			case !g.isIGTK() && g.index < 1:
+			case g.index < 1 || g.index > 7:
 				t.Errorf("group key %d", g.index)
+			case !g.isGTK() && !sta.mfp:
+				t.Errorf("integrity key %d without management frame protection", g.index)
 			}
 		}
 		if k := resp.pairwiseKey; k != nil && isZero(k) {

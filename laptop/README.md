@@ -121,6 +121,26 @@ wifi.scan-rand-mac-address=no
 
 On NixOS: `networking.networkmanager.wifi.scanRandMacAddress = false;`.
 
+### Beacon protection
+
+Where the AP offers beacon protection
+and the driver can check beacons (iwlwifi can, rtw88 and brcmfmac cannot),
+vibesup hands the kernel the AP's beacon key,
+and the kernel drops beacons that the AP did not sign:
+a forged one cannot announce a channel switch, say.
+wpa_supplicant does that only with `beacon_prot=1`,
+which NetworkManager never sets.
+The log says when the kernel dropped a beacon
+("the kernel dropped a beacon in the AP's name…", at most every 10 s).
+
+An AP whose beacon protection is broken
+loses you its beacons, and with them the connection.
+For such an AP, turn beacon protection off:
+
+```
+sudo laptop/nm-swap on -no-beacon-protection
+```
+
 ## Standalone
 
 This is for a machine on which NetworkManager does not run,

@@ -259,6 +259,17 @@ func (w *wiphyInfo) canRandomizeScanAddr() bool {
 	return w.flags&unix.NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR != 0
 }
 
+// checksBeacons reports whether the kernel checks the AP's beacons
+// with a BIGTK that we install (see handshake.beaconProt).
+// Either feature lets a station install one (cfg80211_valid_key_idx),
+// and wpa_supplicant reads them the same way.
+// iwlwifi (unless the kernel runs in FIPS mode),
+// ath12k and mac80211_hwsim can; rtw88 and brcmfmac cannot.
+func (w *wiphyInfo) checksBeacons() bool {
+	return w.features.has(unix.NL80211_EXT_FEATURE_BEACON_PROTECTION_CLIENT) ||
+		w.features.has(unix.NL80211_EXT_FEATURE_BEACON_PROTECTION)
+}
+
 // canMFP reports whether the driver can do management frame protection.
 func (w *wiphyInfo) canMFP() bool { return slices.Contains(w.ciphers, cipherBIPCMAC) }
 

@@ -120,6 +120,29 @@ func TestLabor(t *testing.T) {
 			asksSAQuery: true,
 		},
 		{
+			name:        "mac80211 with beacon protection",
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0, unix.NL80211_EXT_FEATURE_BEACON_PROTECTION_CLIENT)),
+			want:        labor{eapolOverNL80211: true, beaconProt: true, sae: saeByUs},
+			mfpOptional: true,
+			asksSAQuery: true,
+		},
+		{
+			// It reads the feature of APs as well, like the kernel.
+			name:        "mac80211 with beacon protection for APs",
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0, unix.NL80211_EXT_FEATURE_BEACON_PROTECTION)),
+			want:        labor{eapolOverNL80211: true, beaconProt: true, sae: saeByUs},
+			mfpOptional: true,
+			asksSAQuery: true,
+		},
+		{
+			name:        "mac80211 with beacon protection, told not to use it",
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0, unix.NL80211_EXT_FEATURE_BEACON_PROTECTION_CLIENT)),
+			cfg:         Config{NoBeaconProtection: true},
+			want:        labor{eapolOverNL80211: true, sae: saeByUs},
+			mfpOptional: true,
+			asksSAQuery: true,
+		},
+		{
 			name:        "mac80211, told not to renew the pairwise key",
 			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
 			cfg:         Config{NoPTKRekey: true},

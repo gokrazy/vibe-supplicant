@@ -601,8 +601,86 @@ func TestIGTK(t *testing.T) {
 	ap, sta = newTestPair(t)
 	ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
 	resp = mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), kde()))
-	if len(resp.groupKeys) != 1 || resp.groupKeys[0].isIGTK() {
+	if len(resp.groupKeys) != 1 || !resp.groupKeys[0].isGTK() {
 		t.Errorf("group keys without management frame protection: %v, want only the GTK", resp.groupKeys)
+	}
+}
+
+func bigtkKDE(index uint16, pn [6]byte, key []byte) []byte {
+	b := []byte{elemVendor, byte(4 + 2 + 6 + len(key)), 0x00, 0x0f, 0xac, 14, byte(index), byte(index >> 8)}
+	return append(append(b, pn[:]...), key...)
+}
+
+// With beacon protection,
+// the AP signs its beacons with the BIGTK,
+// which comes with the IGTK.
+func TestBIGTK(t *testing.T) {
+	igtk := &groupKey{index: 4, key: bytes.Repeat([]byte{0x49}, tkLen), rsc: [6]byte{7}}
+	bigtk := &groupKey{index: 6, key: bytes.Repeat([]byte{0x42}, tkLen), rsc: [6]byte{9}}
+	igtkElem := igtkKDE(uint16(igtk.index), igtk.rsc, igtk.key)
+	kde := func() []byte { return bigtkKDE(uint16(bigtk.index), bigtk.rsc, bigtk.key) }
+	newPair := func(beaconProt bool) (*testAP, *handshake) {
+		ap, sta := newTestPair(t)
+		sta.mfp, sta.beaconProt = true, beaconProt
+		ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+		return ap, sta
+	}
+
+	ap, sta := newPair(true)
+	resp := mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), igtkElem, kde()))
+	want := &response{reply: resp.reply, replyInClear: true, pairwiseKey: ap.ptk.tk, groupKeys: []*groupKey{&ap.gtk, igtk, bigtk}, authorize: true}
+	if diff := cmp.Diff(want, resp, cmpResponse); diff != "" {
+		t.Fatalf("response to message 3/4 mismatch (-want +got):\n%s", diff)
+	}
+
+	// Installing it again would let an attacker replay the AP's earlier beacons.
+	resp = mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), igtkElem, kde()))
+	if diff := cmp.Diff(&response{reply: resp.reply}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to a retransmitted message 3/4 mismatch (-want +got):\n%s", diff)
+	}
+
+	// A group key handshake that renews only the BIGTK.
+	bigtk = &groupKey{index: 7, key: bytes.Repeat([]byte{0x43}, tkLen), rsc: [6]byte{10}}
+	resp = mustHandle(t, sta, ap.groupMessage1With(ap.gtkKDE(), igtkElem, kde()))
+	if diff := cmp.Diff(&response{reply: resp.reply, groupKeys: []*groupKey{bigtk}}, resp, cmpResponse); diff != "" {
+		t.Errorf("response to group message 1/2 with a new BIGTK mismatch (-want +got):\n%s", diff)
+	}
+
+	// Where the kernel cannot check beacons (or without management frame
+	// protection), we ignore the BIGTK, however malformed.
+	for _, mfp := range []bool{true, false} {
+		ap, sta = newTestPair(t)
+		sta.mfp, sta.beaconProt = mfp, !mfp
+		ap.receiveMessage2(mustHandle(t, sta, ap.message1()).reply)
+		resp = mustHandle(t, sta, ap.message3With(apRSNE, ap.gtkKDE(), igtkElem, bigtkKDE(1, [6]byte{}, make([]byte, 3))))
+		if slices.ContainsFunc(resp.groupKeys, func(g *groupKey) bool { return g.index >= 6 }) {
+			t.Errorf("management frame protection %v, beacon protection %v: group keys %v, want no BIGTK", sta.mfp, sta.beaconProt, resp.groupKeys)
+		}
+	}
+
+	// One we would install must be well-formed.
+	for _, tt := range []struct {
+		name, wantErr string
+		kde           []byte
+	}{
+		{name: "index 4", kde: bigtkKDE(4, bigtk.rsc, bigtk.key), wantErr: "BIGTK with index 4, want 6 or 7"},
+		{name: "bytes swapped", kde: bigtkKDE(0x0700, bigtk.rsc, bigtk.key)},
+		{name: "truncated", kde: []byte{elemVendor, 4 + 7, 0x00, 0x0f, 0xac, 14, 6, 0, 1, 2, 3, 4, 5}, wantErr: "truncated BIGTK"},
+		{name: "all zeros", kde: bigtkKDE(6, bigtk.rsc, make([]byte, tkLen)), wantErr: "BIGTK of all zeros"},
+		{name: "for BIP-GMAC-256 with BIP-CMAC-128", kde: bigtkKDE(6, bigtk.rsc, bytes.Repeat([]byte{0x42}, 32)), wantErr: "BIGTK of 32 bytes, want 16 (BIP-CMAC-128)"},
+		{name: "twice", kde: append(kde(), kde()...), wantErr: "more than one BIGTK"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ap, sta := newPair(true)
+			m3 := ap.message3With(apRSNE, ap.gtkKDE(), igtkElem, tt.kde)
+			if tt.wantErr != "" {
+				wantFatal(t, sta, m3, tt.wantErr)
+				return
+			}
+			if resp := mustHandle(t, sta, m3); len(resp.groupKeys) != 3 || resp.groupKeys[2].index != 7 {
+				t.Errorf("group keys %v, want a BIGTK with index 7", resp.groupKeys)
+			}
+		})
 	}
 }
 

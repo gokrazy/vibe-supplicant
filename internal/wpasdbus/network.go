@@ -208,6 +208,8 @@ func (i *iface) join(n *network) error {
 		RoamThreshold: i.s.cfg.RoamThreshold,
 		Logf:          i.logf,
 		Status:        func(st supplicant.Status) { i.status(st, nw, n.opts.get("proto")) },
+
+		NoBeaconProtection: i.s.cfg.NoBeaconProtection,
 	}
 	// Now, for an error that NetworkManager shows.
 	if err := cfg.Validate(); err != nil {

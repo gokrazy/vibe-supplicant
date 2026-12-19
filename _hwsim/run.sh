@@ -81,6 +81,14 @@
 #                   after the AP answers its SA query;
 #                   then make the AP forget the station,
 #                   which must notice and reconnect
+#   FORGE_BEACON=1  with beacon_prot=1 in HOSTAPD_EXTRA:
+#                   forge a beacon of the AP that announces a channel switch,
+#                   which the station must ignore.
+#                   With STATION=vibesup, also expect it to install the BIGTK,
+#                   the kernel to report no beacons of the AP itself
+#                   (not even across SOAK's rekeys), but the forged one
+#   NO_BEACON_PROT=1  with STATION=vibesup: turn beacon protection off
+#                   (-no-beacon-protection); expect no BIGTK installed
 #   KRACK=1         make hostapd (built with CONFIG_TESTING_OPTIONS)
 #                   retransmit handshake messages, like the KRACK attacks:
 #                   the station must stay connected
@@ -352,6 +360,7 @@ start_station() {
 		flags=
 		[ "$HIDDEN" = 1 ] && flags="$flags -hidden"
 		[ "${NO_PTK_REKEY:-0}" = 1 ] && flags="$flags -no-ptk-rekey"
+		[ "${NO_BEACON_PROT:-0}" = 1 ] && flags="$flags -no-beacon-protection"
 		[ -n "${EAPOL:-}" ] && flags="$flags -eapol=$EAPOL"
 		passphrase=$TRY_PASSPHRASE
 		if [ -n "$EAP" ]; then
@@ -658,6 +667,64 @@ if [ "${SOAK:-0}" -gt 0 ]; then
 		eaps=$(count CTRL-EVENT-EAP-SUCCESS "$LOGS/hostapd.log")
 		echo "=== EAP succeeded $eaps times"
 		[ "$eaps" -ge $((1 + REAUTH)) ] || fail "expected at least $REAUTH reauthentications"
+	fi
+fi
+
+if [ "$STATION" = vibesup ] && [ "${NO_BEACON_PROT:-0}" = 1 ]; then
+	grep -q 'installed beacon integrity key' "$LOGS/station.log" && fail "the station installed a BIGTK, although told not to"
+fi
+if [ "$OK" = 1 ] && [ "${FORGE_BEACON:-0}" = 1 ]; then
+	unprotected="the kernel dropped a beacon in the AP's name"
+	if [ "$STATION" = vibesup ]; then
+		grep -q 'installed beacon integrity key' "$LOGS/station.log" || fail "the station installed no BIGTK"
+		grep -q "$unprotected" "$LOGS/station.log" && fail "the kernel dropped beacons of the AP itself"
+	fi
+	echo "=== a forged beacon announces a channel switch (as anyone could send)"
+	# Take one of the AP's beacons off the air (hwsim0 sees all frames),
+	# drop its signature (the Management MIC element),
+	# add a Channel Switch Announcement (IEEE 802.11-2024, 9.4.2.18)
+	# and send it on a monitor interface of the AP's radio, as in SAQUERY.
+	# Believed, it sends the station to channel 11, away from the AP.
+	sudo ip link set hwsim0 up
+	sudo "$IW" phy "$AP_PHY" interface add spoof0 type monitor
+	sudo ip link set spoof0 up
+	sudo "$(nixbin python3 python3)" -I -c '
+import socket, sys, time
+bssid = bytes.fromhex(sys.argv[1].replace(":", ""))
+r = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) # ETH_P_ALL
+r.bind(("hwsim0", 0))
+r.settimeout(5)
+while True:
+	f = r.recv(4096)
+	f = f[int.from_bytes(f[2:4], "little"):] # after the radiotap header
+	if len(f) > 36 and f[0] == 0x80 and f[16:22] == bssid:
+		break
+# The elements follow the header (24 bytes), timestamp, interval and capabilities (12).
+forged, elems = f[:36], f[36:]
+mmie = False
+while len(elems) >= 2:
+	n = 2 + elems[1]
+	if elems[0] == 76:
+		mmie = True
+	else:
+		forged += elems[:n]
+	elems = elems[n:]
+print("the beacon had a Management MIC element:", mmie)
+csa = bytes([37, 3, 1, 11, 3]) # stop transmitting, switch to channel 11 in 3 beacon intervals
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(("spoof0", 0))
+for _ in range(3):
+	s.send(bytes([0, 0, 8, 0, 0, 0, 0, 0]) + forged + csa)
+	time.sleep(0.1)
+' "$(cat "/sys/class/net/$AP_DEV/address")" | tee "$LOGS/forged.txt"
+	grep -q 'Management MIC element: True' "$LOGS/forged.txt" || fail "the AP's beacon was not protected"
+	# Long enough for a station that believed it
+	# to switch, lose the AP and connect again,
+	# which the count of connections below catches.
+	sleep 10
+	ping_both 3
+	if [ "$STATION" = vibesup ]; then
+		grep -q "$unprotected" "$LOGS/station.log" || fail "the station did not report the forged beacon"
 	fi
 fi
 

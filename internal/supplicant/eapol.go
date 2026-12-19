@@ -130,21 +130,26 @@ func (p *ptk) verifies(f *keyFrame) bool {
 
 // groupKey is a key the AP shares with all its stations:
 // the GTK, with which it encrypts broadcast data frames,
-// or the IGTK, with which it signs broadcast management frames
-// (with management frame protection).
+// the IGTK, with which it signs broadcast management frames
+// (with management frame protection),
+// or the BIGTK, with which it signs its beacons (beacon protection).
+// IGTK and BIGTK are for the group management cipher.
 type groupKey struct {
-	index uint8 // 1 to 3 (GTK) or 4 to 5 (IGTK); the AP alternates when it renews the key
+	index uint8 // 1 to 3 (GTK), 4 to 5 (IGTK) or 6 to 7 (BIGTK); the AP alternates when it renews the key
 	key   []byte
 	rsc   [6]byte // receive sequence counter: the kernel drops older frames
 }
 
-func (g *groupKey) isIGTK() bool { return g.index >= 4 }
+func (g *groupKey) isGTK() bool { return g.index <= 3 }
 
 func (g *groupKey) String() string {
-	if g.isIGTK() {
+	switch {
+	case g.isGTK():
+		return fmt.Sprintf("group key %d", g.index)
+	case g.index <= 5:
 		return fmt.Sprintf("integrity group key %d", g.index)
 	}
-	return fmt.Sprintf("group key %d", g.index)
+	return fmt.Sprintf("beacon integrity key %d", g.index)
 }
 
 // keyData is what the key data of message 3/4 or group message 1/2,
@@ -154,6 +159,13 @@ type keyData struct {
 	rsnxes [][]byte // RSN extension elements
 	gtk    *groupKey
 	igtk   *groupKey
+	// bigtkKDE is what follows the selector in the BIGTK KDE (nil: none),
+	// unparsed: what is in a key that we do not install
+	// must not end the connection.
+	// The handshake parses it into bigtk if it installs it
+	// (see handshake.beaconProt).
+	bigtkKDE []byte
+	bigtk    *groupKey
 	// transitionDisable is the bitmap of the Transition Disable KDE (0: none).
 	transitionDisable byte
 	overrides         overrides // RSN override elements
@@ -170,6 +182,7 @@ var (
 	kdeGTK   = []byte{0x00, 0x0f, 0xac, 1}
 	kdePMKID = []byte{0x00, 0x0f, 0xac, 4}
 	kdeIGTK  = []byte{0x00, 0x0f, 0xac, 9}
+	kdeBIGTK = []byte{0x00, 0x0f, 0xac, 14}
 	// Transition Disable (WPA3 specification, section 8):
 	// the Wi-Fi Alliance's OUI, and a bitmap of the transition modes
 	// that the network no longer needs.
@@ -216,11 +229,16 @@ func parseKeyData(b []byte) (*keyData, error) {
 			if kd.igtk != nil {
 				return nil, errors.New("more than one IGTK")
 			}
-			igtk, err := parseIGTK(e.body[len(kdeIGTK):])
+			igtk, err := parseIntegrityKey(e.body[len(kdeIGTK):], "IGTK", 4)
 			if err != nil {
 				return nil, err
 			}
 			kd.igtk = igtk
+		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeBIGTK):
+			if kd.bigtkKDE != nil {
+				return nil, errors.New("more than one BIGTK")
+			}
+			kd.bigtkKDE = e.body[len(kdeBIGTK):]
 		default:
 			if err := kd.overrides.add(e); err != nil {
 				return nil, err
@@ -248,27 +266,29 @@ func parseGTK(b []byte) (*groupKey, error) {
 	return g, nil
 }
 
-// parseIGTK parses what follows the selector in an IGTK KDE:
+// parseIntegrityKey parses what follows the selector
+// in an IGTK KDE (first index 4) or a BIGTK KDE (first index 6):
 // the key's index (little endian), the packet number of the AP's last
 // protected frame, and the key.
-func parseIGTK(b []byte) (*groupKey, error) {
+func parseIntegrityKey(b []byte, name string, first uint8) (*groupKey, error) {
 	if len(b) < 2+6 {
-		return nil, errors.New("truncated IGTK")
+		return nil, fmt.Errorf("truncated %s", name)
 	}
 	g := &groupKey{key: b[8:], rsc: [6]byte(b[2:8])}
-	// Deployed APs put junk into the index's high byte, or swap its bytes.
+	// Deployed APs put junk into the IGTK index's high byte,
+	// or swap its bytes.
 	// Like wpa_supplicant and iwd, we accept those.
 	switch lo, hi := b[0], b[1]; {
-	case lo == 4 || lo == 5:
+	case lo == first || lo == first+1:
 		g.index = lo
-	case lo == 0 && (hi == 4 || hi == 5):
+	case lo == 0 && (hi == first || hi == first+1):
 		g.index = hi
 	default:
-		return nil, fmt.Errorf("IGTK with index %d, want 4 or 5", binary.LittleEndian.Uint16(b))
+		return nil, fmt.Errorf("%s with index %d, want %d or %d", name, binary.LittleEndian.Uint16(b), first, first+1)
 	}
 	if isZero(g.key) {
-		// Anyone could forge broadcast management frames under it.
-		return nil, errors.New("IGTK of all zeros")
+		// Anyone could forge the frames it protects.
+		return nil, fmt.Errorf("%s of all zeros", name)
 	}
 	return g, nil
 }

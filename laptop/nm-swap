@@ -5,7 +5,7 @@
 # it notices the new owner of the D-Bus name fi.w1.wpa_supplicant1
 # and starts over with it (the connection drops for a few seconds).
 #
-#   sudo laptop/nm-swap on [path/to/vibesup]   # default: ~/go/bin/vibesup of $SUDO_USER
+#   sudo laptop/nm-swap on [path/to/vibesup] [flags]   # default: ~/go/bin/vibesup of $SUDO_USER
 #   sudo laptop/nm-swap off
 #   sudo laptop/nm-swap status
 #
@@ -43,7 +43,13 @@ wait_owner() {
 
 case "${1:-}" in
 on)
-	bin=${2:-}
+	shift
+	bin=
+	if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+		bin=$1
+		shift
+	fi
+	# The rest are flags for vibesup -dbus, e.g. -no-beacon-protection.
 	if [ -z "$bin" ]; then
 		home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
 		bin=$home/go/bin/vibesup
@@ -64,7 +70,7 @@ on)
 	install -D -m 755 "$bin" /run/vibe-supplicant/vibesup
 	systemd-run --unit="$unit" --description="vibesup for NetworkManager" \
 		-p StateDirectory=vibe-supplicant \
-		/run/vibe-supplicant/vibesup -dbus -dbus-state-dir=/var/lib/vibe-supplicant
+		/run/vibe-supplicant/vibesup -dbus -dbus-state-dir=/var/lib/vibe-supplicant "$@"
 	sleep 1
 	systemctl is-active --quiet "$unit" || {
 		journalctl -u "$unit" -n 20 --no-pager

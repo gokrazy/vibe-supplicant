@@ -127,7 +127,7 @@ func (w *rekeyWatch) renewed(now time.Time) string {
 // installed records a group key we installed,
 // in the 4-way handshake or in a group key handshake.
 func (w *rekeyWatch) installed(g *groupKey, now time.Time) {
-	if !g.isIGTK() {
+	if g.isGTK() {
 		w.gtk, w.gtkAt = sha256.Sum256(g.key), now
 	}
 }

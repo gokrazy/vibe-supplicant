@@ -50,6 +50,10 @@ type handshake struct {
 	// from its beacon or probe response.
 	apRSNE, apRSNXE []byte
 	mfp             bool // management frame protection: the AP sends an IGTK
+	// beaconProt: with mfp, we hand the kernel the BIGTK the AP sends, if any,
+	// and from then on the kernel drops beacons of the AP without its signature
+	// (beacon protection, since IEEE 802.11-2020).
+	beaconProt bool
 	// rsnOverriding: we know RSN overriding (see labor.rsnOverriding),
 	// and our SNonce says so, whatever the AP's beacon had.
 	// The RSN override elements it had are apOverrides.
@@ -83,9 +87,10 @@ type handshake struct {
 	// get a station to do that by replaying message 3/4 or group message 1/2.
 	// mac80211 refuses to install the same key again (since Linux 4.14),
 	// but drivers that do not use it (brcmfmac) rely on us.
-	installedTK   []byte
-	installedGTK  *groupKey
-	installedIGTK *groupKey
+	installedTK    []byte
+	installedGTK   *groupKey
+	installedIGTK  *groupKey
+	installedBIGTK *groupKey
 }
 
 // response says what to do about a message, in this order:
@@ -94,7 +99,7 @@ type response struct {
 	reply        []byte
 	replyInClear bool        // unencrypted, even if a pairwise key is installed
 	pairwiseKey  []byte      // nil: none
-	groupKeys    []*groupKey // GTK and IGTK, unless installed already
+	groupKeys    []*groupKey // GTK, IGTK and BIGTK, unless installed already
 	authorize    bool
 	// saeOnly: the AP disabled WPA3 transition mode (see conn.saeOnly).
 	saeOnly bool
@@ -318,6 +323,9 @@ func (h *handshake) newGroupKeys(kd *keyData) []*groupKey {
 	if h.mfp {
 		add(&h.installedIGTK, kd.igtk)
 	}
+	if h.mfp && h.beaconProt {
+		add(&h.installedBIGTK, kd.bigtk)
+	}
 	return keys
 }
 
@@ -343,7 +351,7 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 		groupKeys: h.newGroupKeys(kd),
 	}
 	// A retransmission (our reply got lost) brings no new GTK.
-	resp.renewed = slices.ContainsFunc(resp.groupKeys, func(g *groupKey) bool { return !g.isIGTK() })
+	resp.renewed = slices.ContainsFunc(resp.groupKeys, (*groupKey).isGTK)
 	return resp, nil
 }
 
@@ -474,8 +482,17 @@ func (h *handshake) keyData(msg *keyFrame) (*keyData, error) {
 	if group := cipherOf(h.ciphers.group); len(kd.gtk.key) != group.keyLen {
 		return nil, fatalf(reasonInvalidGroupCipher, "GTK of %d bytes, want %d (%s)", len(kd.gtk.key), group.keyLen, group.name)
 	}
-	if mgmt := cipherOf(h.ciphers.mgmt); h.mfp && kd.igtk != nil && len(kd.igtk.key) != mgmt.keyLen {
+	mgmt := cipherOf(h.ciphers.mgmt)
+	if h.mfp && kd.igtk != nil && len(kd.igtk.key) != mgmt.keyLen {
 		return nil, fatalf(reasonUnspecified, "IGTK of %d bytes, want %d (%s)", len(kd.igtk.key), mgmt.keyLen, mgmt.name)
+	}
+	if h.mfp && h.beaconProt && kd.bigtkKDE != nil {
+		if kd.bigtk, err = parseIntegrityKey(kd.bigtkKDE, "BIGTK", 6); err != nil {
+			return nil, fatalf(reasonUnspecified, "%w", err)
+		}
+		if len(kd.bigtk.key) != mgmt.keyLen {
+			return nil, fatalf(reasonUnspecified, "BIGTK of %d bytes, want %d (%s)", len(kd.bigtk.key), mgmt.keyLen, mgmt.name)
+		}
 	}
 	copy(kd.gtk.rsc[:], msg.RSC[:])
 	return kd, nil

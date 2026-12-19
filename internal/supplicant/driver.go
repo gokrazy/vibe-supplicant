@@ -26,6 +26,7 @@ type labor struct {
 	firmwareJoins    bool // FullMAC
 	eapolOverNL80211 bool // EAPOL frames come and go as nl80211 messages, not on a packet socket
 	noPTKRekey       bool // see handshake.noPTKRekey
+	beaconProt       bool // see handshake.beaconProt
 	saQueryErr       error
 	// sae is how SAE runs with this driver. noSAE says why it does not.
 	sae   saeWay
@@ -66,6 +67,7 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 		firmwareJoins:    !w.softMAC(),
 		eapolOverNL80211: w.features.has(unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211),
 		noPTKRekey:       cfg.NoPTKRekey || !w.features.has(unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
+		beaconProt:       w.checksBeacons() && !cfg.NoBeaconProtection,
 		saQueryErr:       nl.saQueryErr,
 	}
 	switch {

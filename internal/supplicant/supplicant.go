@@ -30,6 +30,10 @@
 //   - Where EAPOL frames come over a packet socket (brcmfmac),
 //     forged EAP packets can hold up or break a reauthentication,
 //     after which the AP disconnects us.
+//   - Beacon protection only where the driver checks beacons,
+//     and without saying so in our association request
+//     (Extended Capabilities bit 84), like wpa_supplicant:
+//     hostapd sends the BIGTK to every station with management frame protection.
 //   - Roaming without IEEE 802.11r, k or v:
 //     we find other APs by scanning, and connect to them anew.
 //   - The last time we saw the clock right, which the state file keeps,
@@ -112,6 +116,13 @@ type Config struct {
 	// that cannot replace the pairwise key safely, as most cannot:
 	// we then reconnect when the AP renews the key. For testing.
 	NoPTKRekey bool
+
+	// NoBeaconProtection leaves the AP's BIGTK uninstalled
+	// (see handshake.beaconProt):
+	// the kernel then takes any beacon in the AP's name, forged or not.
+	// For an AP whose beacon protection is broken,
+	// whose beacons the kernel would otherwise drop, and with them the connection.
+	NoBeaconProtection bool
 
 	// Logf is where the log goes (nil: log.Printf).
 	Logf func(format string, v ...any)
@@ -775,14 +786,15 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		probeAP:           probeAP,
 		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
 		hs: &handshake{
-			akm:     ap.n.akm,
-			ciphers: ap.n.ciphers,
-			aa:      ap.bssid,
-			spa:     ifi.HardwareAddr,
-			rsne:    ap.n.own,
-			apRSNE:  apRSNE,
-			apRSNXE: ap.rsnxe,
-			mfp:     ap.n.mfp,
+			akm:        ap.n.akm,
+			ciphers:    ap.n.ciphers,
+			aa:         ap.bssid,
+			spa:        ifi.HardwareAddr,
+			rsne:       ap.n.own,
+			apRSNE:     apRSNE,
+			apRSNXE:    ap.rsnxe,
+			mfp:        ap.n.mfp,
+			beaconProt: labor.beaconProt,
 
 			rsnOverriding: labor.rsnOverriding(),
 			apOverrides:   ap.overrides,

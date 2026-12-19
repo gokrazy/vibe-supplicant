@@ -710,6 +710,10 @@ func (s *session) whileConnected(ev event) error {
 		}
 		_, err := s.handleKey(&ev)
 		return err
+	case ev.cmd == unix.NL80211_CMD_UNPROT_BEACON:
+		// Only with a BIGTK installed (see handshake.beaconProt),
+		// at most every 10 s.
+		s.logf("the kernel dropped a beacon in the AP's name without a valid signature: forged, or the AP's beacon protection is broken")
 	case s.roam == nil:
 	case ev.cmd == unix.NL80211_CMD_NOTIFY_CQM:
 		s.roam.cqm(ev.attrs)
@@ -772,9 +776,9 @@ func (s *session) apply(resp *response) error {
 		s.logf("installed the pairwise key")
 	}
 	for _, g := range resp.groupKeys {
-		cipher := s.hs.ciphers.group
-		if g.isIGTK() {
-			cipher = s.hs.ciphers.mgmt
+		cipher := s.hs.ciphers.mgmt // IGTK, BIGTK
+		if g.isGTK() {
+			cipher = s.hs.ciphers.group
 		}
 		if err := s.drv.installGroupKey(cipher, g); err != nil {
 			return leave(reasonUnspecified, local(fmt.Errorf("installing %v: %w", g, err)))

@@ -184,6 +184,11 @@ scenario gcmp "WPA2-PSK, GCMP-128 and BIP-GMAC-128 (MFP required)" \
 	WPAS_REFERENCE="$(printf 'pairwise=GCMP\ngroup=GCMP\ngroup_mgmt=BIP-GMAC-128\nieee80211w=2')" CANNOT=firmware-like
 scenario wpa3-ext-key "WPA3 with SAE-EXT-KEY (AKM 24), GCMP-256; a spoofed deauthentication, then the AP forgets the station" \
 	HOSTAPD_EXTRA="$EXTKEY" WPAS_REFERENCE="$EXTKEY_REFERENCE" SAQUERY=1 CANNOT=firmware-like
+scenario beacon-prot "WPA3 with SAE-EXT-KEY, GCMP-256 and beacon protection, 20 s of rekeys; a forged beacon announces a channel switch" \
+	HOSTAPD_EXTRA="$(printf '%s\nbeacon_prot=1' "$EXTKEY")" WPAS_REFERENCE="$(printf '%s\nbeacon_prot=1' "$EXTKEY_REFERENCE")" \
+	SOAK=20 FORGE_BEACON=1 CANNOT=firmware-like
+scenario beacon-prot-off "the same AP, 20 s of rekeys, the station told not to use beacon protection" \
+	HOSTAPD_EXTRA="$(printf '%s\nbeacon_prot=1' "$EXTKEY")" SOAK=20 NO_BEACON_PROT=1 ONLY=vibesup
 scenario rsn-override "Wi-Fi 7 AP: PSK in the RSN element, SAE in RSN Override, SAE-EXT-KEY with GCMP-256 in RSN Override 2; 20 s of rekeys" \
 	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK\nsae_pwe=2\nrsn_override_key_mgmt=SAE\nrsn_override_pairwise=CCMP\nrsn_override_mfp=2\nrsn_override_key_mgmt_2=SAE-EXT-KEY\nrsn_override_pairwise_2=GCMP-256\nrsn_override_mfp_2=2')" SOAK=20
 scenario roam "WPA2-PSK, two APs: the first one fades, the second one comes near" \

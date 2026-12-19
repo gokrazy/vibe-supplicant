@@ -59,6 +59,8 @@ type Config struct {
 	StateDir string
 	// RoamThreshold, if not zero, replaces the supplicant's.
 	RoamThreshold int
+	// NoBeaconProtection is passed on to the supplicant.
+	NoBeaconProtection bool
 	// Queue: if wpa_supplicant has the bus name,
 	// wait until it gives it up (when it stops) instead of failing.
 	// NetworkManager then changes over to us without a gap

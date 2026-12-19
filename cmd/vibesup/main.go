@@ -45,6 +45,7 @@ func main() {
 	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
 	roamThreshold := flag.Int("roam-threshold", 0, "look for a better AP when the signal is below this many dBm (default: -70; for testing)")
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
+	noBeaconProt := flag.Bool("no-beacon-protection", false, "do not install the AP's beacon protection key: take any beacon in its name, for an AP whose beacon protection is broken")
 	onDBus := flag.Bool("dbus", false, "serve wpa_supplicant's D-Bus API (fi.w1.wpa_supplicant1) on the system bus, for NetworkManager, instead of joining a network")
 	stateDir := flag.String("dbus-state-dir", "/var/lib/vibe-supplicant", "with -dbus: where the state files go, one per interface")
 	flag.Parse()
@@ -61,8 +62,9 @@ func main() {
 		}
 		defer conn.Close()
 		err = wpasdbus.Serve(ctx, conn, wpasdbus.Config{
-			StateDir:      *stateDir,
-			RoamThreshold: *roamThreshold,
+			StateDir:           *stateDir,
+			RoamThreshold:      *roamThreshold,
+			NoBeaconProtection: *noBeaconProt,
 			// Wait for wpa_supplicant to stop, if it runs.
 			Queue: true,
 		})
@@ -108,7 +110,8 @@ func main() {
 		NoPTKRekey:    *noPTKRekey,
 		RoamThreshold: *roamThreshold,
 
-		EAPOLTransport: *eapol,
+		EAPOLTransport:     *eapol,
+		NoBeaconProtection: *noBeaconProt,
 	})
 	if ctx.Err() == nil {
 		log.Fatal(err)
@@ -116,7 +119,7 @@ func main() {
 }
 
 // dbusFlags are the flags that -dbus uses.
-var dbusFlags = []string{"dbus", "dbus-state-dir", "roam-threshold"}
+var dbusFlags = []string{"dbus", "dbus-state-dir", "roam-threshold", "no-beacon-protection"}
 
 // ignoredWithDBus returns the flags set in fs that -dbus does not use,
 // and PASSPHRASE if passphrase is set.
