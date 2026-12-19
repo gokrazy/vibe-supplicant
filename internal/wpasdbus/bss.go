@@ -1,9 +1,11 @@
 package wpasdbus
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -41,6 +43,8 @@ func (i *iface) scan(args map[string]dbus.Variant) *dbus.Error {
 	i.mu.Lock()
 	running := i.scanning
 	i.scanning = true
+	first := !i.scanned
+	i.scanned = true
 	i.mu.Unlock()
 	if running {
 		return nil
@@ -49,7 +53,7 @@ func (i *iface) scan(args map[string]dbus.Variant) *dbus.Error {
 	i.wg.Go(func() {
 		ctx, cancel := context.WithTimeout(i.ctx, time.Minute)
 		defer cancel()
-		err := i.scanner.Scan(ctx, ssids, freqs)
+		err := i.scanKnownFirst(ctx, ssids, freqs, first)
 		if err != nil {
 			i.logf("scanning: %v", err)
 		}
@@ -60,6 +64,72 @@ func (i *iface) scan(args map[string]dbus.Variant) *dbus.Error {
 		i.set("Scanning", false)
 		i.s.conn.Emit(i.path, ifaceIface+".ScanDone", err == nil)
 	})
+	return nil
+}
+
+// scanKnownFirst scans the channels freqs (nil: all).
+//
+// The first Scan after the interface was added (first),
+// which NetworkManager asks for right after, also after a suspend,
+// first scans only the channels of the networks that we connected to
+// (supplicant.KnownChannels), which takes a fraction of a second
+// instead of the few seconds of a scan of all channels.
+// If that finds one of those networks, the Scan ends there,
+// and NetworkManager, which waits for it, connects seconds sooner.
+// Otherwise, it scans all channels.
+//
+// The price: until the next Scan, which scans all channels,
+// NetworkManager lists only the networks on those channels.
+// It asks for one when somebody wants to see the list.
+func (i *iface) scanKnownFirst(ctx context.Context, ssids [][]byte, freqs []uint32, first bool) error {
+	scan := func(freqs []uint32) error {
+		_, err := i.scanner.Scan(ctx, ssids, freqs)
+		return err
+	}
+	if !first || freqs != nil {
+		return scan(freqs)
+	}
+	known, knownFreqs, err := supplicant.KnownChannels(i.stateFile())
+	if err != nil {
+		i.logf("reading the channels of known networks: %v", err)
+	}
+	if len(knownFreqs) == 0 {
+		return scan(nil)
+	}
+	i.logf("scanning %s MHz first, the channels of the networks we connected to", strings.Trim(fmt.Sprint(knownFreqs), "[]"))
+	maxAge, err := i.scanner.Scan(ctx, ssids, knownFreqs)
+	if ctx.Err() != nil {
+		return err
+	}
+	if err == nil {
+		var results []supplicant.ScanResult
+		results, err = i.scanner.Results()
+		if err == nil {
+			if ssid := findKnown(results, known, maxAge); ssid != nil {
+				i.logf("found %q there", ssid)
+				return nil
+			}
+		}
+	}
+	if err != nil {
+		i.logf("scanning the channels of known networks: %v; scanning all channels", err)
+	} else {
+		i.logf("none of the networks we connected to there; scanning all channels")
+	}
+	return scan(nil)
+}
+
+// findKnown returns the first of the SSIDs known
+// that results has an AP of, seen no longer than maxAge ago
+// (nil: none).
+func findKnown(results []supplicant.ScanResult, known [][]byte, maxAge time.Duration) []byte {
+	for _, ssid := range known {
+		if slices.ContainsFunc(results, func(r supplicant.ScanResult) bool {
+			return r.SeenAgo <= maxAge && bytes.Equal(r.SSID, ssid)
+		}) {
+			return ssid
+		}
+	}
 	return nil
 }
 

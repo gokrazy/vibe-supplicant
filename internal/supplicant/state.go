@@ -20,7 +20,29 @@ type state struct {
 	// KnownTime is the last time we saw the clock right
 	// (see conn.rememberTime), with an EAP network.
 	KnownTime time.Time `json:"known_time,omitzero"`
+
+	// Known lists the networks that we connected to,
+	// the one of the last connection first,
+	// with the channels on which we saw their APs then:
+	// a first scan of only those channels finds them in a fraction
+	// of the time that a scan of all channels takes (see KnownChannels).
+	Known []knownNetwork `json:"known,omitempty"`
 }
+
+// knownNetwork is a network that we connected to, in state.Known.
+type knownNetwork struct {
+	SSID string `json:"ssid"` // in hexadecimal digits
+	// Freqs are the channels (MHz) on which the scan
+	// that found the AP of the last connection saw the network's APs,
+	// that AP's first.
+	Freqs []uint32 `json:"freqs"`
+}
+
+// maxKnownChannels is how many channels state.Known holds at most,
+// and so the first scan (see KnownChannels).
+// On an Intel AX211, a scan of 2 channels takes 0.12 s,
+// one of all channels (2.4, 5 and 6 GHz) 3 to 5 s.
+const maxKnownChannels = 8
 
 // readState reads the state file. No name or no file is an empty state.
 func readState(name string) (state, error) {
@@ -125,4 +147,73 @@ func (c *conn) rememberSAEOnly(name string) error {
 		st.SAEOnly = append(st.SAEOnly, ssid)
 	}
 	return writeState(name, st)
+}
+
+// rememberChannels records in the state file
+// that we connected to ap, and on which channels we saw its network's APs.
+// The networks of earlier connections stay
+// as long as their channels fit into maxKnownChannels.
+// It writes the file only when that changes what it holds:
+// SD cards wear out.
+func (c *conn) rememberChannels(ap *candidate) {
+	name := c.cfg.StateFile
+	if name == "" {
+		return
+	}
+	st, err := readState(name)
+	if err != nil {
+		c.logf("reading %s: %v (not remembering the channels)", name, err)
+		return
+	}
+	ssid := hex.EncodeToString(ap.nw.ssid)
+	var freqs []uint32
+	for _, f := range append([]uint32{ap.freqMHz}, ap.freqs...) {
+		if !slices.Contains(freqs, f) && len(freqs) < maxKnownChannels {
+			freqs = append(freqs, f)
+		}
+	}
+	known := []knownNetwork{{SSID: ssid, Freqs: freqs}}
+	all := slices.Clone(freqs)
+	for _, k := range st.Known {
+		if k.SSID == ssid {
+			continue
+		}
+		more := slices.DeleteFunc(slices.Clone(k.Freqs), func(f uint32) bool { return slices.Contains(all, f) })
+		if len(all)+len(more) > maxKnownChannels {
+			break
+		}
+		all = append(all, more...)
+		known = append(known, k)
+	}
+	if slices.EqualFunc(known, st.Known, func(a, b knownNetwork) bool { return a.SSID == b.SSID && slices.Equal(a.Freqs, b.Freqs) }) {
+		return
+	}
+	st.Known = known
+	if err := writeState(name, st); err != nil {
+		c.logf("remembering the channels in %s: %v", name, err)
+	}
+}
+
+// KnownChannels returns, from the state file name,
+// the SSIDs of the networks that we connected to, the last one first,
+// and the channels on which we saw them (at most maxKnownChannels).
+// No name or no file: none.
+func KnownChannels(name string) (ssids [][]byte, freqs []uint32, _ error) {
+	st, err := readState(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, k := range st.Known {
+		ssid, err := hex.DecodeString(k.SSID)
+		if err != nil {
+			continue
+		}
+		ssids = append(ssids, ssid)
+		for _, f := range k.Freqs {
+			if !slices.Contains(freqs, f) && len(freqs) < maxKnownChannels {
+				freqs = append(freqs, f)
+			}
+		}
+	}
+	return ssids, freqs, nil
 }

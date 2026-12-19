@@ -204,7 +204,7 @@ func (i *iface) join(n *network) error {
 	cfg := supplicant.Config{
 		Interface:     i.name,
 		Networks:      []supplicant.Network{nw},
-		StateFile:     filepath.Join(i.s.cfg.StateDir, i.name+"-state.json"),
+		StateFile:     i.stateFile(),
 		RoamThreshold: i.s.cfg.RoamThreshold,
 		Logf:          i.logf,
 		Status:        func(st supplicant.Status) { i.status(st, nw, n.opts.get("proto")) },
@@ -253,6 +253,11 @@ func (i *iface) join(n *network) error {
 		}
 	}()
 	return nil
+}
+
+// stateFile is the supplicant's state file for the interface.
+func (i *iface) stateFile() string {
+	return filepath.Join(i.s.cfg.StateDir, i.name+"-state.json")
 }
 
 // stopSupplicant ends the connection or the attempts to connect, if any

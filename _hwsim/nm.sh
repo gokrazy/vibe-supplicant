@@ -68,6 +68,15 @@
 #                                hostapd's EAP server;
 #                                a profile with CA certificate, server name,
 #                                identity, anonymous identity and password
+#                   sleep        WPA2-Personal, then three times
+#                                what a suspend does to NetworkManager
+#                                (its Sleep method): it removes the interface
+#                                from the supplicant, and on waking adds it
+#                                again, scans and reconnects.
+#                                Prints how long each reconnect took.
+#                                Before the third wake, the AP moves
+#                                from channel 6 to 11: the channel that
+#                                the supplicant remembers is wrong.
 #   SUPPLICANT=     vibesup (default), or wpa_supplicant as the reference
 #   SWAP=1          with MODE=wpa2: what a laptop's owner does to try vibesup.
 #                   Connect with wpa_supplicant behind NetworkManager,
@@ -85,7 +94,7 @@ MODE=${MODE:-list}
 case "$MODE" in
 offer | list) ;;
 wpa2 | wpa2-wrong | sae | open | pmf | pmf-unprotected) ;;
-peap) ;;
+peap | sleep) ;;
 *)
 	echo "unknown MODE=$MODE"
 	exit 1
@@ -234,7 +243,7 @@ case "$MODE" in
 offer | list)
 	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' "$PASSPHRASE"
 	;;
-wpa2 | wpa2-wrong)
+wpa2 | wpa2-wrong | sleep)
 	printf 'wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' "$PASSPHRASE"
 	;;
 pmf)
@@ -414,7 +423,7 @@ open)
 	echo "=== connecting"
 	nmcli -w 60 dev wifi connect "$SSID" ifname "$STA_DEV" || CONNECT=$?
 	;;
-wpa2 | wpa2-wrong | sae)
+wpa2 | wpa2-wrong | sae | sleep)
 	echo "=== connecting"
 	nmcli -w 60 dev wifi connect "$SSID" password "$TRY_PASSPHRASE" ifname "$STA_DEV" || CONNECT=$?
 	;;
@@ -474,6 +483,42 @@ s.send(radiotap + deauth)
 	[ "$(grep -c AP-STA-CONNECTED "$LOGS/hostapd.log")" = 1 ] || fail "the station reconnected after an unprotected deauthentication"
 	[ "$(dev_state)" = "100 (connected)" ] || fail "NetworkManager does not report connected after the deauthentication: $(dev_state)"
 	ping_ap || fail "pings were lost after the deauthentication"
+}
+nm_sleep() { # true or false
+	on_bus "$DBUS/dbus-send" --system --print-reply --dest=org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
+		org.freedesktop.NetworkManager.Sleep "boolean:$1" > /dev/null
+}
+sleep_wake() {
+	for n in 1 2 3; do
+		echo "=== sleep $n"
+		nm_sleep true
+		wait_state 10 "10 (unmanaged)" || fail "NetworkManager did not go to sleep: $(dev_state)"
+		if [ "$n" = 3 ]; then
+			echo "moving the AP to channel 11"
+			ap_ns "$(dirname "$HOSTAPD")/hostapd_cli" -p "$LOGS/hostapd-ctrl" chan_switch 5 2462 > /dev/null
+			for _ in $(seq 50); do
+				grep -q 'AP-CSA-FINISHED freq=2462' "$LOGS/hostapd.log" && break
+				sleep 0.1
+			done
+			grep -q 'AP-CSA-FINISHED freq=2462' "$LOGS/hostapd.log" || { fail "the AP did not move to channel 11"; return; }
+		fi
+		sleep 1
+		start=$(date +%s%N)
+		nm_sleep false
+		# Every 50 ms, for the time it took.
+		connected=0
+		for _ in $(seq 600); do
+			if [ "$(dev_state)" = "100 (connected)" ]; then
+				connected=1
+				break
+			fi
+			sleep 0.05
+		done
+		end=$(date +%s%N)
+		[ "$connected" = 1 ] || { fail "NetworkManager did not reconnect after waking: $(dev_state)"; return; }
+		echo "reconnected $(((end - start) / 1000000)) ms after waking"
+	done
+	ping_ap || fail "pings were lost after waking"
 }
 swap() {
 	echo "=== starting vibesup, then stopping wpa_supplicant"
@@ -535,6 +580,7 @@ wpa2-wrong | pmf-unprotected)
 	fi
 	[ "$MODE" = pmf ] && [ "$OK" = 1 ] && unprotected_deauth
 	[ "$SWAP" = 1 ] && [ "$OK" = 1 ] && swap
+	[ "$MODE" = sleep ] && [ "$OK" = 1 ] && sleep_wake
 	echo "=== disconnecting"
 	nmcli dev disconnect "$STA_DEV" || fail "nmcli dev disconnect failed"
 	wait_state 10 "30 (disconnected)" || fail "NetworkManager does not report disconnected: $(dev_state)"

@@ -1,6 +1,7 @@
 package supplicant
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gokrazy/vibe-supplicant/internal/eap"
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestStateFile(t *testing.T) {
@@ -209,5 +211,102 @@ func TestStateFileUnreadable(t *testing.T) {
 	}
 	if c, err = newConn(cfg); err != nil || !c.saeOnly {
 		t.Errorf("after a restart: not SAE only (%v)", err)
+	}
+}
+
+func TestRememberChannels(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "state.json")
+	c := &conn{cfg: Config{StateFile: name}, logf: t.Logf}
+	nw := func(ssid string) *network { return &network{ssid: []byte(ssid)} }
+	connect := func(ssid string, freq uint32, freqs ...uint32) {
+		t.Helper()
+		c.rememberChannels(&candidate{bss: &bss{freqMHz: freq}, nw: nw(ssid), freqs: freqs})
+	}
+	known := func() []knownNetwork {
+		t.Helper()
+		st, err := readState(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Known
+	}
+
+	if ssids, freqs, err := KnownChannels(name); ssids != nil || freqs != nil || err != nil {
+		t.Errorf("without a state file: %q, %v, %v, want none", ssids, freqs, err)
+	}
+	connect("home", 5220, 2412, 5220)
+	connect("work", 2437, 2437)
+	ssids, freqs, err := KnownChannels(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([][]byte{[]byte("work"), []byte("home")}, ssids); diff != "" {
+		t.Errorf("SSIDs mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]uint32{2437, 5220, 2412}, freqs); diff != "" {
+		t.Errorf("channels mismatch (-want +got):\n%s", diff)
+	}
+
+	// The channels of the last scan replace those of the one before:
+	// the network's APs may have moved.
+	connect("home", 5500, 5500, 5180)
+	want := []knownNetwork{
+		{SSID: "686f6d65", Freqs: []uint32{5500, 5180}},
+		{SSID: "776f726b", Freqs: []uint32{2437}},
+	}
+	if diff := cmp.Diff(want, known()); diff != "" {
+		t.Errorf("known networks mismatch (-want +got):\n%s", diff)
+	}
+
+	// No write when nothing changes: the file is on an SD card.
+	if os.Geteuid() != 0 {
+		dir := filepath.Dir(name)
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		var log []string
+		c.logf = func(format string, v ...any) { log = append(log, fmt.Sprintf(format, v...)) }
+		connect("home", 5500, 5180, 5500)
+		if log != nil {
+			t.Errorf("wrote the state file although nothing changed: %q", log)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		c.logf = t.Logf
+	}
+
+	// Earlier networks stay while their channels fit into maxKnownChannels,
+	// and what else the file holds stays.
+	c.network = nw("home")
+	c.disableTransition()
+	connect("campus", 5180, 5180, 5200, 5220, 5240, 5260)
+	want = []knownNetwork{
+		{SSID: "63616d707573", Freqs: []uint32{5180, 5200, 5220, 5240, 5260}},
+		{SSID: "686f6d65", Freqs: []uint32{5500, 5180}},
+		{SSID: "776f726b", Freqs: []uint32{2437}},
+	}
+	if diff := cmp.Diff(want, known()); diff != "" {
+		t.Errorf("known networks mismatch (-want +got):\n%s", diff)
+	}
+	connect("cafe", 2462, 2462, 2412)
+	want = []knownNetwork{
+		{SSID: "63616665", Freqs: []uint32{2462, 2412}},
+		{SSID: "63616d707573", Freqs: []uint32{5180, 5200, 5220, 5240, 5260}},
+		{SSID: "686f6d65", Freqs: []uint32{5500, 5180}}, // one more channel: 8
+	}
+	if diff := cmp.Diff(want, known()); diff != "" {
+		t.Errorf("known networks mismatch (-want +got):\n%s", diff)
+	}
+	st, err := readState(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.SAEOnly) != 1 {
+		t.Errorf("SAE only %q, want the network of before", st.SAEOnly)
+	}
+	connect("huge", 5180, 5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5500)
+	if got := known(); len(got) != 1 || len(got[0].Freqs) != maxKnownChannels {
+		t.Errorf("known networks %v, want one with %d channels", got, maxKnownChannels)
 	}
 }

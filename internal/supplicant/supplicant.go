@@ -743,6 +743,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			c.rememberTime(time.Now())
 			c.cfg.Status(Status{State: StateCompleted, BSSID: ap.bssid, AKM: ap.n.akm.suite})
 			c.cfg.Authorized(true)
+			c.rememberChannels(ap)
 		},
 		status:     func(state string) { c.cfg.Status(Status{State: state, BSSID: ap.bssid, AKM: ap.n.akm.suite}) },
 		clockRight: func() { c.rememberTime(time.Now()) },

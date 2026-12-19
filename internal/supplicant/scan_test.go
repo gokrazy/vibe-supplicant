@@ -557,7 +557,7 @@ func TestScannerScan(t *testing.T) {
 
 		ended() // what is left of an earlier scan
 		done := make(chan error, 1)
-		go func() { done <- s.Scan(t.Context(), nil, nil) }()
+		go func() { _, err := s.Scan(t.Context(), nil, nil); done <- err }()
 		time.Sleep(time.Second) // past the socket's pauses, not to the scan's timeout
 		synctest.Wait()
 		select {
@@ -574,7 +574,7 @@ func TestScannerScan(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithCancel(t.Context())
-		go func() { done <- s.Scan(ctx, nil, nil) }()
+		go func() { _, err := s.Scan(ctx, nil, nil); done <- err }()
 		time.Sleep(time.Second)
 		synctest.Wait()
 		cancel()
@@ -589,7 +589,7 @@ func TestScannerScan(t *testing.T) {
 		busy = true
 		mu.Unlock()
 		ctx, cancel = context.WithCancel(t.Context())
-		go func() { done <- s.Scan(ctx, nil, nil) }()
+		go func() { _, err := s.Scan(ctx, nil, nil); done <- err }()
 		time.Sleep(time.Second)
 		synctest.Wait()
 		cancel()

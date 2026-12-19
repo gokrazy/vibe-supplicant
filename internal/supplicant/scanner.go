@@ -109,8 +109,9 @@ func (s *Scanner) Close() {
 // Scan scans the channels freqs (none: all),
 // probing for ssids (none: for the wildcard, the empty SSID, alone),
 // with as many scans as the driver needs for them.
-// The results are then in Results.
-func (s *Scanner) Scan(ctx context.Context, ssids [][]byte, freqs []uint32) error {
+// The results are then in Results:
+// those up to maxAge old are from this scan.
+func (s *Scanner) Scan(ctx context.Context, ssids [][]byte, freqs []uint32) (maxAge time.Duration, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(ssids) == 0 {
@@ -122,14 +123,13 @@ func (s *Scanner) Scan(ctx context.Context, ssids [][]byte, freqs []uint32) erro
 		select {
 		case ev := <-s.events:
 			if ev.err != nil {
-				return ev.err
+				return 0, ev.err
 			}
 		default:
 			drained = true
 		}
 	}
-	_, err := s.nl.scanFor(ctx, scanBatches(ssids, s.maxSSIDs), freqs, s.events)
-	return err
+	return s.nl.scanFor(ctx, scanBatches(ssids, s.maxSSIDs), freqs, s.events)
 }
 
 // Results returns the kernel's scan results for the interface as they are,

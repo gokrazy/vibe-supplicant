@@ -33,7 +33,7 @@ git -C "$here" diff HEAD > "$out/diff"
 	echo "parity: $(git -C "$here" rev-parse --abbrev-ref HEAD) $rev, $(date -Is)"
 	STATIONS=vibesup "$here/matrix.sh" "$@" || failed=1
 	if [ $# = 0 ]; then
-		for mode in offer list wpa2 wpa2-wrong sae open peap pmf pmf-unprotected swap; do
+		for mode in offer list wpa2 wpa2-wrong sae open peap pmf pmf-unprotected swap sleep; do
 			if [ "$mode" = swap ]; then
 				MODE=wpa2 SWAP=1 "$here/nm.sh" > "$out/nm-$mode.log" 2>&1
 			else

@@ -322,6 +322,8 @@ type candidate struct {
 	nw      *network
 	n       *negotiation
 	avoided bool // failed recently
+	// freqs are the channels on which the scan found the network's APs.
+	freqs []uint32
 }
 
 // chooseAP chooses among the scan results for ssid that we can join,
@@ -346,6 +348,7 @@ type candidate struct {
 //     which is why this does not outrank 2 and 3.
 func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
+	var freqs []uint32 // of the network's APs
 	now := time.Now()
 	of := ""
 	if len(c.nets) > 1 {
@@ -381,10 +384,14 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 		if best == nil || cand.better(best, can.pskFirst) {
 			best = cand
 		}
+		if !slices.Contains(freqs, b.freqMHz) {
+			freqs = append(freqs, b.freqMHz)
+		}
 	}
 	if best == nil {
 		return nil, withCause(causeNoAP, fmt.Errorf("no suitable AP found for SSID %q", nw.ssid))
 	}
+	best.freqs = freqs
 	return best, nil
 }
 
