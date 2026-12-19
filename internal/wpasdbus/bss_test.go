@@ -176,3 +176,31 @@ func TestApplyAfterClose(t *testing.T) {
 		t.Errorf("%d BSS objects exported after close, want none", len(i.bsses))
 	}
 }
+
+func TestFindKnown(t *testing.T) {
+	results := []supplicant.ScanResult{
+		{SSID: []byte("neighbour"), SeenAgo: 100 * time.Millisecond},
+		{SSID: []byte("work"), SeenAgo: 200 * time.Millisecond},
+		{SSID: []byte("home"), SeenAgo: time.Minute}, // before the suspend
+	}
+	for _, tt := range []struct {
+		name  string
+		known []string
+		want  string
+	}{
+		{"none known", nil, ""},
+		{"one of them", []string{"home", "work"}, "work"},
+		{"only an old result", []string{"home"}, ""},
+		{"not there", []string{"cafe"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var known [][]byte
+			for _, s := range tt.known {
+				known = append(known, []byte(s))
+			}
+			if got := findKnown(results, known, 300*time.Millisecond); string(got) != tt.want {
+				t.Errorf("findKnown() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

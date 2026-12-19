@@ -36,6 +36,7 @@ type iface struct {
 	bsses    map[string]*bss // by BSSID
 	nextBSS  int
 	scanning bool
+	scanned  bool // a Scan came (see scanKnownFirst)
 	networks map[dbus.ObjectPath]*network
 	nextNet  int
 	blobs    map[string][]byte
