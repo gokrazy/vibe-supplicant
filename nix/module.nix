@@ -198,6 +198,12 @@ in
           # also at boot, so that it is there before NetworkManager looks.
           wantedBy = [ "multi-user.target" ];
           before = [ "NetworkManager.service" ];
+          # Restart after switch-to-configuration reloaded systemd, instead
+          # of stopping before and starting after: NetworkManager asks for
+          # the name again right after the stop, and D-Bus activation would
+          # start the old unit (the old vibesup), which the switch then
+          # leaves running.
+          stopIfChanged = false;
           serviceConfig = hardening // {
             Type = "dbus";
             BusName = busName;
