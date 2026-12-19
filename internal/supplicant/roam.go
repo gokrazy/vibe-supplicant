@@ -80,7 +80,7 @@ type roamDriver interface {
 	setCQM(thresholdDBm int32, hystDB uint32) error
 	// triggerScan also makes us receive scan events.
 	// busy: another program's scan is running instead of ours.
-	triggerScan(ssids [][]byte, freqs []uint32) (busy bool, _ error)
+	triggerScan(ssids [][]byte, freqs []uint32, randomAddr bool) (busy bool, _ error)
 	scanEnded() // stop receiving them
 	abortScan() error
 	scanResults() ([]*bss, error)
@@ -208,7 +208,8 @@ func (r *roaming) cqm(a attrs) {
 
 func (r *roaming) scan() {
 	start := time.Now()
-	busy, err := r.drv.triggerScan(r.probes, nil)
+	// From our own address: the kernel refuses a random one while connected.
+	busy, err := r.drv.triggerScan(r.probes, nil, false)
 	if err != nil {
 		r.logf("roaming: starting a scan: %v", err)
 		r.afterScan()

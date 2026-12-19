@@ -20,11 +20,12 @@ const scanTimeout = 15 * time.Second
 
 // scan has the kernel scan the channels freqs (nil: all),
 // with a probe request for each of ssids (see network.probeSSID),
+// from a random address if randomAddr (see triggerScan),
 // and waits until it is done; scanResults then has the results.
 // It returns up to which age a result can be from this scan.
-func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, events <-chan event) (maxAge time.Duration, _ error) {
+func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, randomAddr bool, events <-chan event) (maxAge time.Duration, _ error) {
 	start := time.Now()
-	busy, err := nl.triggerScan(ssids, freqs)
+	busy, err := nl.triggerScan(ssids, freqs, randomAddr)
 	if err != nil {
 		return 0, fmt.Errorf("starting scan: %w", err)
 	}
@@ -64,10 +65,10 @@ func (nl *nl80211) scan(ctx context.Context, ssids [][]byte, freqs []uint32, eve
 // scanFor scans once for every batch of SSIDs to probe for (see scanBatches).
 // The kernel's results accumulate,
 // and what the first scan found is, by the end, as old as that scan.
-func (nl *nl80211) scanFor(ctx context.Context, batches [][][]byte, freqs []uint32, events <-chan event) (maxAge time.Duration, _ error) {
+func (nl *nl80211) scanFor(ctx context.Context, batches [][][]byte, freqs []uint32, randomAddr bool, events <-chan event) (maxAge time.Duration, _ error) {
 	var firstEnd time.Time
 	for i, ssids := range batches {
-		age, err := nl.scan(ctx, ssids, freqs, events)
+		age, err := nl.scan(ctx, ssids, freqs, randomAddr, events)
 		if err != nil {
 			return 0, err
 		}
@@ -94,15 +95,32 @@ func scanBatches(ssids [][]byte, max int) [][][]byte {
 // triggerScan starts a scan of the channels freqs (nil: all),
 // and joins the scan group for the events of its progress, until scanEnded.
 //
+// randomAddr: the probe requests come from a random address,
+// new for every scan (get_random_mask_addr in mac80211 and the drivers),
+// so that whoever listens cannot follow the device from scan to scan.
+// Pass it only if the driver can (wiphyInfo.canRandomizeScanAddr).
+// The kernel refuses it while the interface is connected
+// (nl80211_check_scan_flags, EOPNOTSUPP),
+// and we then scan with the interface's own address,
+// which the AP we are connected to knows anyway.
+// Whoever sends the scan cannot always know (see Scanner):
+// we can disconnect at any moment.
+//
 // busy: another program is scanning already,
 // and the kernel runs one scan at a time (EBUSY).
 // Its results will do, and its events are the ones to wait for:
 // if it did not probe for our hidden network, we find none, and try again.
-func (nl *nl80211) triggerScan(ssids [][]byte, freqs []uint32) (busy bool, _ error) {
+func (nl *nl80211) triggerScan(ssids [][]byte, freqs []uint32, randomAddr bool) (busy bool, _ error) {
 	if err := nl.joinGroup("scan"); err != nil {
 		return false, err
 	}
-	err := nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) { encodeScan(ae, ssids, freqs) })
+	trigger := func(randomAddr bool) error {
+		return nl.command(unix.NL80211_CMD_TRIGGER_SCAN, func(ae *netlink.AttributeEncoder) { encodeScan(ae, ssids, freqs, randomAddr) })
+	}
+	err := trigger(randomAddr)
+	if randomAddr && errors.Is(err, unix.EOPNOTSUPP) {
+		err = trigger(false)
+	}
 	switch {
 	case errors.Is(err, unix.EBUSY):
 		return true, nil
@@ -154,13 +172,20 @@ func (w *scanWait) over(cmd uint8) bool {
 }
 
 // In the lists, the attribute type is the position, from 1.
-func encodeScan(ae *netlink.AttributeEncoder, ssids [][]byte, freqs []uint32) {
+// Without NL80211_ATTR_MAC and NL80211_ATTR_MAC_MASK,
+// a random address is random but for the bits
+// that make it a locally administered unicast address
+// (nl80211_parse_random_mac).
+func encodeScan(ae *netlink.AttributeEncoder, ssids [][]byte, freqs []uint32, randomAddr bool) {
 	ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
 		for i, ssid := range ssids {
 			ae.Bytes(uint16(i+1), ssid)
 		}
 		return nil
 	})
+	if randomAddr {
+		ae.Uint32(unix.NL80211_ATTR_SCAN_FLAGS, unix.NL80211_SCAN_FLAG_RANDOM_ADDR)
+	}
 	if len(freqs) == 0 {
 		return
 	}

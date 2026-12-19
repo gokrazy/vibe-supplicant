@@ -106,7 +106,11 @@
 #                   and certs/ with ca.pem, alice.pem and alice.key;
 #                   the server's certificate is for radius.vibe.lab
 #   CAPTURE=1       capture all frames on the air,
-#                   check that data frames are encrypted
+#                   check that data frames are encrypted,
+#                   and with STATION=vibesup (but not ROAM=1,
+#                   whose scans are while connected),
+#                   that its probe requests come from a random address,
+#                   not from the station's own
 #   NIXPKGS=        the nixpkgs flake to take hostapd and the other tools from
 #                   (default: a pinned revision,
 #                   so that results do not change with the host's nixpkgs)
@@ -216,6 +220,7 @@ fi
 sudo ip netns add vibesup
 sudo "$IW" phy "$STA_PHY" set netns name vibesup
 STA_DEV=$(in_ns ls /sys/class/net | grep -v '^lo$')
+STA_ADDR=$(in_ns cat "/sys/class/net/$STA_DEV/address")
 
 if [ "${CAPTURE:-0}" = 1 ]; then
 	# hwsim0 sees all frames of all simulated radios.
@@ -708,6 +713,19 @@ if [ -n "${TCPDUMP_PID:-}" ]; then
 	# Only the 4-way handshake of each connection goes out in the clear.
 	clear=$(count '^unencrypted: EAPOL' "$LOGS/air.txt")
 	[ "$clear" = $((4 * CONNECTIONS)) ] || fail "$clear unencrypted EAPOL frames, want $((4 * CONNECTIONS))"
+	# The source address of each probe request (the station's alone:
+	# APs do not send any), and how many came from it.
+	echo "=== probe requests on the air, by source address (the station's own: $STA_ADDR)"
+	sudo "$TCPDUMP" -r "$LOGS/air.pcap" -nn -e 'type mgt subtype probe-req' 2>/dev/null |
+		grep -o 'SA:[0-9a-f:]*' | sed 's/^SA://' | sort | uniq -c > "$LOGS/probes-sa.txt"
+	cat "$LOGS/probes-sa.txt"
+	if [ "$STATION" = vibesup ] && [ "${ROAM:-0}" != 1 ]; then
+		[ -s "$LOGS/probes-sa.txt" ] || fail "no probe requests on the air"
+		grep -q " $STA_ADDR\$" "$LOGS/probes-sa.txt" && fail "probe requests from the station's own address"
+		# Locally administered unicast: bits 1 and 0 of the first octet are 1 and 0.
+		awk '{ print $2 }' "$LOGS/probes-sa.txt" | grep -qv '^.[26ae]:' &&
+			fail "probe requests from an address that is not locally administered unicast"
+	fi
 fi
 
 echo "=== AP's view of the station"

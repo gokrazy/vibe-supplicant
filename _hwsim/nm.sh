@@ -83,6 +83,19 @@
 #                   start vibesup -dbus, which waits for the bus name,
 #                   then stop wpa_supplicant:
 #                   NetworkManager must reconnect through vibesup by itself
+#   SCAN_RAND=      NetworkManager's wifi.scan-rand-mac-address:
+#                   yes (its default) or no.
+#                   With yes, it gives the interface a random address
+#                   for its scans while disconnected
+#                   (and takes the link down and up to set it and to restore it);
+#                   with no, only the supplicant can randomize them
+#   CAPTURE=1       capture all frames on the air (hwsim0).
+#                   With SUPPLICANT=vibesup (and not SWAP=1):
+#                   no probe request may come from the station's own address
+#                   while NetworkManager is not connected,
+#                   and once it is, a scan that it asks for must succeed
+#                   (from the station's own address:
+#                   the kernel refuses a random one while connected)
 #   SSID=, PASSPHRASE=  network name and passphrase
 #   HOSTAPD_EXTRA=  more lines for hostapd.conf (later lines win)
 #   NIXPKGS=        see run.sh
@@ -102,6 +115,14 @@ peap | sleep) ;;
 esac
 SUPPLICANT=${SUPPLICANT:-vibesup}
 SWAP=${SWAP:-0}
+CAPTURE=${CAPTURE:-0}
+case "${SCAN_RAND:-yes}" in
+yes | no) ;;
+*)
+	echo "SCAN_RAND=$SCAN_RAND: want yes or no"
+	exit 1
+	;;
+esac
 if [ "$SWAP" = 1 ] && { [ "$MODE" != wpa2 ] || [ "$SUPPLICANT" != vibesup ]; }; then
 	echo "SWAP=1 needs MODE=wpa2 and SUPPLICANT=vibesup"
 	exit 1
@@ -127,6 +148,7 @@ DNSMASQ=$(nixpkg dnsmasq)/bin/dnsmasq
 DBUS=$(nixpkg dbus)/bin
 NM=$(nixpkg networkmanager)/bin
 WPA_SUPPLICANT=$(nixpkg wpa_supplicant)/bin/wpa_supplicant
+TCPDUMP=$(nixpkg tcpdump)/bin/tcpdump
 
 mkdir "$NMSTATE" "$NMSTATE/var-lib" "$NMSTATE/system-connections" "$LOGS/nm" "$LOGS/nm/conf.d" "$LOGS/nm/system-conf.d" "$LOGS/vibesup-state"
 
@@ -149,6 +171,7 @@ cleanup() {
 		sudo ip netns pids "$ns" 2>/dev/null | xargs -r sudo kill
 	done
 	sleep 0.5
+	[ -n "${TCPDUMP_PID:-}" ] && sudo kill "$TCPDUMP_PID"
 	[ -n "${MONITOR_PID:-}" ] && sudo kill "$MONITOR_PID"
 	[ -n "${BUS_PID:-}" ] && sudo kill "$BUS_PID"
 	for ns in nm-sta nm-ap; do
@@ -217,6 +240,20 @@ sudo "$IW" phy "$AP_PHY" set netns name nm-ap
 sudo "$IW" phy "$STA_PHY" set netns name nm-sta
 AP_DEV=$(ap_ns ls /sys/class/net | grep -v '^lo$')
 STA_DEV=$(sta_ns ls /sys/class/net | grep -v '^lo$')
+# Before NetworkManager can change it.
+STA_ADDR=$(sta_ns cat "/sys/class/net/$STA_DEV/address")
+# The times (seconds since the epoch) from which and until which
+# NetworkManager was not connected, one line each: "<from> <until>".
+UNCONNECTED=$LOGS/unconnected.txt
+unconnected_from() { printf '%s' "$(date +%s.%N)" >> "$UNCONNECTED"; }
+unconnected_until() { echo " $(date +%s.%N)" >> "$UNCONNECTED"; }
+if [ "$CAPTURE" = 1 ]; then
+	# hwsim0 sees all frames of all simulated radios.
+	sudo ip link set hwsim0 up
+	sudo "$TCPDUMP" -i hwsim0 -w "$LOGS/air.pcap" 2>/dev/null &
+	TCPDUMP_PID=$!
+fi
+unconnected_from
 ap_ns ip link set lo up
 sta_ns ip link set lo up
 
@@ -349,6 +386,7 @@ unmanaged-devices=except:interface-name:$STA_DEV
 
 [device]
 wifi.backend=wpa_supplicant
+wifi.scan-rand-mac-address=${SCAN_RAND:-yes}
 
 [connectivity]
 enabled=false
@@ -491,6 +529,7 @@ nm_sleep() { # true or false
 sleep_wake() {
 	for n in 1 2 3; do
 		echo "=== sleep $n"
+		unconnected_from
 		nm_sleep true
 		wait_state 10 "10 (unmanaged)" || fail "NetworkManager did not go to sleep: $(dev_state)"
 		if [ "$n" = 3 ]; then
@@ -516,9 +555,34 @@ sleep_wake() {
 		done
 		end=$(date +%s%N)
 		[ "$connected" = 1 ] || { fail "NetworkManager did not reconnect after waking: $(dev_state)"; return; }
+		unconnected_until
 		echo "reconnected $(((end - start) / 1000000)) ms after waking"
 	done
 	ping_ap || fail "pings were lost after waking"
+}
+# A scan that NetworkManager asks for while connected,
+# as it does every few minutes, and when somebody wants the list of networks.
+scan_connected() {
+	echo "=== a scan while connected"
+	done_before=$(grep -c 'member=ScanDone' "$TRACE" || true)
+	start=$(date +%s%N)
+	# NetworkManager refuses a scan right after the last one.
+	for _ in $(seq 20); do
+		nmcli dev wifi rescan ifname "$STA_DEV" 2> /dev/null && break
+		sleep 1
+	done
+	# Up to vibesup's scanTimeout.
+	for _ in $(seq 150); do
+		[ "$(grep -c 'member=ScanDone' "$TRACE" || true)" -gt "$done_before" ] && break
+		sleep 0.1
+	done
+	end=$(date +%s%N)
+	[ "$(grep -c 'member=ScanDone' "$TRACE" || true)" -gt "$done_before" ] || { fail "no ScanDone signal after a scan while connected"; return; }
+	# The signal's argument (success) is on the line after it.
+	ok=$(grep -A1 'member=ScanDone' "$TRACE" | tail -1 | awk '{ print $2 }')
+	echo "ScanDone ($ok) $(((end - start) / 1000000)) ms after asking"
+	[ "$ok" = true ] || fail "the scan while connected failed"
+	[ "$(dev_state)" = "100 (connected)" ] || fail "NetworkManager does not report connected after the scan: $(dev_state)"
 }
 swap() {
 	echo "=== starting vibesup, then stopping wpa_supplicant"
@@ -563,6 +627,7 @@ wpa2-wrong | pmf-unprotected)
 *)
 	[ "$CONNECT" = 0 ] || fail "nmcli could not connect (exit status $CONNECT)"
 	wait_state 30 "100 (connected)" || fail "NetworkManager does not report connected"
+	unconnected_until
 	# What the connection negotiated, in wpa_supplicant's words.
 	case "$MODE" in
 	open) want=NONE ;;
@@ -578,6 +643,7 @@ wpa2-wrong | pmf-unprotected)
 		echo "=== pinging the AP"
 		ping_ap || fail "pings were lost"
 	fi
+	[ "$CAPTURE" = 1 ] && [ "$OK" = 1 ] && scan_connected
 	[ "$MODE" = pmf ] && [ "$OK" = 1 ] && unprotected_deauth
 	[ "$SWAP" = 1 ] && [ "$OK" = 1 ] && swap
 	[ "$MODE" = sleep ] && [ "$OK" = 1 ] && sleep_wake
@@ -589,6 +655,29 @@ wpa2-wrong | pmf-unprotected)
 esac
 # Let the last signals arrive.
 sleep 1
+# Still not connected at the end (or never): until now.
+[ "$(tail -c 1 "$UNCONNECTED")" = "" ] || unconnected_until
+
+if [ -n "${TCPDUMP_PID:-}" ]; then
+	sudo kill "$TCPDUMP_PID"
+	TCPDUMP_PID=
+	sleep 1
+	# The time and source address of each probe request
+	# (the station's alone: APs do not send any).
+	sudo "$TCPDUMP" -r "$LOGS/air.pcap" -tt -nn -e 'type mgt subtype probe-req' 2>/dev/null |
+		sed -n 's/^\([0-9.]*\) .* SA:\([0-9a-f:]*\) .*/\1 \2/p' > "$LOGS/probes.txt"
+	echo "=== probe requests on the air, by source address (the station's own: $STA_ADDR)"
+	awk '{ print $2 }' "$LOGS/probes.txt" | sort | uniq -c
+	# Those from the station's own address while not connected.
+	awk -v own="$STA_ADDR" 'NR == FNR { from[NR] = $1; until[NR] = $2; n = NR; next }
+		$2 == own { for (i = 1; i <= n; i++) if ($1 >= from[i] && $1 <= until[i]) print }' \
+		"$UNCONNECTED" "$LOGS/probes.txt" > "$LOGS/probes-own.txt"
+	if [ "$SUPPLICANT" = vibesup ] && [ "$SWAP" = 0 ]; then
+		[ -s "$LOGS/probes.txt" ] || fail "no probe requests on the air"
+		[ -s "$LOGS/probes-own.txt" ] &&
+			fail "$(wc -l < "$LOGS/probes-own.txt") probe requests from the station's own address while not connected (in $LOGS/probes-own.txt)"
+	fi
+fi
 
 echo "=== D-Bus method calls to the supplicant"
 grep '^method call' "$TRACE" | grep -v 'destination=org.freedesktop.DBus ' | sed -n 's/.*interface=\([^;]*\); member=\(.*\)/\1.\2/p' | uniq -c || true

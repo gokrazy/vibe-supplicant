@@ -704,7 +704,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			return c.chooseNetwork(bsses, scanTimeout, can)
 		}
 		ap, err = c.findAP(ctx, fresh, func(freqs []uint32) (*candidate, error) {
-			maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), freqs, events)
+			maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), freqs, w.canRandomizeScanAddr(), events)
 			if err != nil {
 				return nil, err
 			}

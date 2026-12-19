@@ -252,6 +252,13 @@ func (w *wiphyInfo) softMAC() bool {
 		slices.Contains(w.commands, unix.NL80211_CMD_ASSOCIATE)
 }
 
+// canRandomizeScanAddr reports whether the driver can scan
+// from a random address (see triggerScan).
+// rtw88, iwlwifi and mac80211_hwsim can; brcmfmac cannot.
+func (w *wiphyInfo) canRandomizeScanAddr() bool {
+	return w.flags&unix.NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR != 0
+}
+
 // canMFP reports whether the driver can do management frame protection.
 func (w *wiphyInfo) canMFP() bool { return slices.Contains(w.ciphers, cipherBIPCMAC) }
 

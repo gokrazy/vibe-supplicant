@@ -65,11 +65,14 @@ func scanResultsFrom(bsses []*bss) []ScanResult {
 
 // Scanner scans with an interface and reads the kernel's scan results.
 // It does not connect: a Run with the same interface can go on meanwhile.
+// It scans from a random address if the driver can,
+// but from the interface's own while a Run is connected (see triggerScan).
 // Its methods can be called from several goroutines at once.
 type Scanner struct {
 	// config
-	nl       *nl80211
-	maxSSIDs int // see scanBatches
+	nl         *nl80211
+	maxSSIDs   int  // see scanBatches
+	randomAddr bool // see triggerScan
 
 	// state
 	events     chan event
@@ -94,7 +97,13 @@ func NewScanner(ifname string) (*Scanner, error) {
 		nl.close()
 		return nil, err
 	}
-	s := &Scanner{nl: nl, maxSSIDs: w.maxScanSSIDs, events: make(chan event, 16), done: make(chan struct{})}
+	s := &Scanner{
+		nl:         nl,
+		maxSSIDs:   w.maxScanSSIDs,
+		randomAddr: w.canRandomizeScanAddr(),
+		events:     make(chan event, 16),
+		done:       make(chan struct{}),
+	}
 	s.forwarding.Go(func() { nl.forwardEvents(s.events, s.done) })
 	return s, nil
 }
@@ -129,7 +138,7 @@ func (s *Scanner) Scan(ctx context.Context, ssids [][]byte, freqs []uint32) (max
 			drained = true
 		}
 	}
-	return s.nl.scanFor(ctx, scanBatches(ssids, s.maxSSIDs), freqs, s.events)
+	return s.nl.scanFor(ctx, scanBatches(ssids, s.maxSSIDs), freqs, s.randomAddr, s.events)
 }
 
 // Results returns the kernel's scan results for the interface as they are,

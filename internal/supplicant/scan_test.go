@@ -627,6 +627,61 @@ func TestScannerScan(t *testing.T) {
 	})
 }
 
+// triggerScan asks for a random address only when told to,
+// and when the kernel refuses it because we are connected,
+// scans from our own address rather than not at all.
+func TestTriggerScanRandomAddr(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		randomAddr bool
+		connected  bool
+		want       []bool // per NL80211_CMD_TRIGGER_SCAN sent: with a random address
+	}{
+		{"own address", false, false, []bool{false}},
+		{"random address", true, false, []bool{true}},
+		{"random address, connected", true, true, []bool{true, false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []bool
+			// As nl80211_check_scan_flags: no random address while connected.
+			sock := &exchangeSocket{answer: func(req netlink.Message) []netlink.Message {
+				var greq genetlink.Message
+				if err := greq.UnmarshalBinary(req.Data); err != nil || greq.Header.Command != unix.NL80211_CMD_TRIGGER_SCAN {
+					return nil
+				}
+				a, err := parseAttrs(greq.Data)
+				if err != nil {
+					t.Error(err)
+					return nil
+				}
+				flags, _ := a.uint32(unix.NL80211_ATTR_SCAN_FLAGS)
+				random := flags&unix.NL80211_SCAN_FLAG_RANDOM_ADDR != 0
+				got = append(got, random)
+				if !random || !tt.connected {
+					return nil
+				}
+				// An error message: the negated errno, and the request's header.
+				data := make([]byte, 4+16)
+				errno := -int32(unix.EOPNOTSUPP)
+				binary.NativeEndian.PutUint32(data, uint32(errno))
+				return []netlink.Message{{Header: netlink.Header{Type: netlink.Error, Sequence: req.Header.Sequence, PID: req.Header.PID}, Data: data}}
+			}}
+			nl := &nl80211{
+				family:   genetlink.Family{Groups: []genetlink.MulticastGroup{{Name: "scan", ID: 1}}},
+				commands: genetlink.NewConn(netlink.NewConn(sock, 1)),
+				events:   genetlink.NewConn(netlink.NewConn(groupSocket{}, 2)),
+			}
+			busy, err := nl.triggerScan([][]byte{{}}, nil, tt.randomAddr)
+			if err != nil || busy {
+				t.Fatalf("triggerScan() = busy %v, %v, want a scan of ours", busy, err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("scans sent mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func encodeAttrs(t testing.TB, fn func(ae *netlink.AttributeEncoder)) []byte {
 	ae := netlink.NewAttributeEncoder()
 	fn(ae)

@@ -91,6 +91,36 @@ vibesup keeps its state in `/var/lib/vibe-supplicant`:
 the networks that disabled WPA3 transition mode,
 and the certificates that NetworkManager hands over as blobs.
 
+### Scans from random addresses
+
+While not connected, vibesup scans from a random address,
+new for every scan,
+if the driver can
+(`iw phy` says "Device supports randomizing MAC-addr in scans":
+iwlwifi and rtw88 can, brcmfmac cannot;
+vibesup's log says so when an interface's driver cannot).
+While connected, its scans
+(the ones NetworkManager asks for every few minutes, and roaming's)
+come from the interface's own address:
+the kernel refuses a random one then,
+and the AP knows the address anyway.
+
+NetworkManager randomizes the scans as well, by default:
+it gives the interface a random address,
+and the real one back before it connects.
+Each change takes the link down and up,
+0.5 s each with an Intel BE211 (iwlmld),
+about half of the time from waking up to the 4-way handshake.
+Where the driver can randomize, turn NetworkManager's off:
+
+```
+# /etc/NetworkManager/conf.d/vibesup.conf
+[device]
+wifi.scan-rand-mac-address=no
+```
+
+On NixOS: `networking.networkmanager.wifi.scanRandMacAddress = false;`.
+
 ## Standalone
 
 This is for a machine on which NetworkManager does not run,

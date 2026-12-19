@@ -20,6 +20,7 @@ The repository builds two static (`CGO_ENABLED=0`) binaries with no C dependenci
 | Ciphers | Data: `GCMP-256`, `CCMP-256`, `CCMP-128`, `GCMP-128`. Management: `BIP-CMAC-128`, `BIP-GMAC-128`, `BIP-GMAC-256`, `BIP-CMAC-256` |
 | Link protection | Management Frame Protection (MFP, IEEE 802.11w), Security Association (SA) Queries, Wi-Fi 7 Robust Security Network (RSN) Override elements, WPA3 Transition Disable persistence |
 | Roaming and multi-network | Priority-ordered network lists, hidden Service Set Identifiers (SSIDs), single-channel fast rescans, break-before-make roaming below `-70 dBm`, 802.1X Pairwise Master Key Security Association (PMKSA) and Opportunistic Key Caching (OKC) |
+| Privacy | Scans from a random address while not connected, on drivers that support it (`iwlwifi`, `rtw88`, `mac80211_hwsim`; not `brcmfmac`), so NetworkManager can keep the interface's address (`wifi.scan-rand-mac-address=no`, see [laptop/README.md](laptop/README.md)) |
 | Drivers | Host-driven SoftMAC (any `mac80211` driver; tested with `mac80211_hwsim` and `rtw88_8812au`) and firmware-driven FullMAC (`brcmfmac`; tested on the Raspberry Pi 4B's BCM43455 and the Pi Zero 2 W's 43430b0) |
 
 **Deliberately unsupported:**

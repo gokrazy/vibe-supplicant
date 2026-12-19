@@ -161,6 +161,9 @@ func (l labor) probesAP() bool { return l.firmwareJoins || !l.eapolOverNL80211 }
 type Driver struct {
 	SAE bool // WPA3-Personal
 	MFP bool // management frame protection
+	// RandomScanAddr: scans come from a random address
+	// while not connected (see Scanner).
+	RandomScanAddr bool
 }
 
 // QueryDriver asks the kernel about the driver of the interface ifname.
@@ -179,7 +182,8 @@ func QueryDriver(ifname string) (*Driver, error) {
 		return nil, err
 	}
 	return &Driver{
-		SAE: w.canSAE() || w.canSAEOffload() || w.canSAEForFirmware(),
-		MFP: w.canMFP(),
+		SAE:            w.canSAE() || w.canSAEOffload() || w.canSAEForFirmware(),
+		MFP:            w.canMFP(),
+		RandomScanAddr: w.canRandomizeScanAddr(),
 	}, nil
 }

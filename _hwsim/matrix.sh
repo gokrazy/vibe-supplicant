@@ -123,7 +123,7 @@ BGSCAN='bgscan="simple:30:-70:3600"'
 EAP_ROW="CANNOT=firmware-like"
 
 scenario wpa2 "WPA2-PSK, CCMP"
-scenario capture "WPA2-PSK; all data frames on the air must be encrypted" CAPTURE=1
+scenario capture "WPA2-PSK; all data frames on the air must be encrypted, and vibesup's probe requests come from a random address" CAPTURE=1
 scenario rekey "WPA2-PSK, 20 s of pings across 1 pairwise and 2 group rekeys" SOAK=20
 scenario krack "WPA2-PSK, the AP retransmits handshake messages (KRACK)" KRACK=1
 scenario no-ptk-rekey "WPA2-PSK, the station reconnects instead of renewing the pairwise key, as with most drivers" \

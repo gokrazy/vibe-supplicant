@@ -92,7 +92,7 @@ func TestProbeSSIDs(t *testing.T) {
 // attributes numbered from 1.
 func TestEncodeScan(t *testing.T) {
 	ae := netlink.NewAttributeEncoder()
-	encodeScan(ae, [][]byte{{}, []byte("work")}, []uint32{2437, 5180})
+	encodeScan(ae, [][]byte{{}, []byte("work")}, []uint32{2437, 5180}, true)
 	b, err := ae.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -114,10 +114,19 @@ func TestEncodeScan(t *testing.T) {
 	if diff := cmp.Diff(attrs{1: u32(2437), 2: u32(5180)}, got); diff != "" {
 		t.Errorf("channels mismatch (-want +got):\n%s", diff)
 	}
+	if flags, _ := a.uint32(unix.NL80211_ATTR_SCAN_FLAGS); flags != unix.NL80211_SCAN_FLAG_RANDOM_ADDR {
+		t.Errorf("scan flags %#x, want NL80211_SCAN_FLAG_RANDOM_ADDR", flags)
+	}
+	// The kernel picks the address: one we chose would be ours to vary.
+	for _, attr := range []uint16{unix.NL80211_ATTR_MAC, unix.NL80211_ATTR_MAC_MASK} {
+		if _, ok := a[attr]; ok {
+			t.Errorf("attribute %d set: the kernel randomizes only within its mask", attr)
+		}
+	}
 
-	// All channels: no list of them.
+	// All channels: no list of them; our own address: no flags.
 	ae = netlink.NewAttributeEncoder()
-	encodeScan(ae, [][]byte{{}}, nil)
+	encodeScan(ae, [][]byte{{}}, nil, false)
 	if b, err = ae.Encode(); err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +135,9 @@ func TestEncodeScan(t *testing.T) {
 	}
 	if _, ok := a[unix.NL80211_ATTR_SCAN_FREQUENCIES]; ok {
 		t.Error("a list of channels for a scan of all of them")
+	}
+	if _, ok := a[unix.NL80211_ATTR_SCAN_FLAGS]; ok {
+		t.Error("scan flags for a scan from our own address")
 	}
 }
 

@@ -71,6 +71,11 @@ func newIface(s *server, name string, path dbus.ObjectPath) (*iface, error) {
 		scanner.Close()
 		return nil, err
 	}
+	if !drv.RandomScanAddr {
+		// Where NetworkManager does not randomize it either
+		// (wifi.scan-rand-mac-address=no), every scan shows it.
+		i.logf("the driver cannot scan from a random address: scanning from the interface's own")
+	}
 	i.wg.Go(i.refreshLoop)
 	return i, nil
 }
