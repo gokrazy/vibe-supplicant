@@ -261,6 +261,7 @@ func TestFindAP(t *testing.T) {
 		nets      []*network
 		onLast    error      // what the scan of the last channel returns
 		onLastAP  *candidate // and what it finds (nil: found)
+		fresh     *candidate // what the fresh scan results have (nil: none)
 		wantScans [][]uint32
 		wantLog   []string
 		wantAP    *candidate // nil: found
@@ -268,7 +269,46 @@ func TestFindAP(t *testing.T) {
 		{
 			name:      "the first connection",
 			wantScans: [][]uint32{nil},
-			wantLog:   []string{`scanning for SSID "home"`},
+			wantLog: []string{
+				`looking for SSID "home" in the scan results of the last 15s`,
+				`scanning for SSID "home"`,
+			},
+		},
+		{
+			// NetworkManager has just scanned.
+			name:    "fresh scan results",
+			fresh:   found,
+			wantLog: []string{`looking for SSID "home" in the scan results of the last 15s`},
+		},
+		{
+			// They may come from a scan of a few channels.
+			name:      "fresh scan results with another network",
+			nets:      []*network{home, work},
+			fresh:     atWork,
+			wantScans: [][]uint32{nil},
+			wantLog: []string{
+				`looking for SSIDs ["home" "work"] in the scan results of the last 15s`,
+				`02:00:00:00:00:02: another network (SSID "work") than the first one`,
+				`scanning for SSIDs ["home" "work"]`,
+			},
+		},
+		{
+			name:      "fresh scan results with an AP that failed recently",
+			fresh:     &candidate{bss: testBSS(otherAP, -50), nw: home, n: withSAE, avoided: true},
+			wantScans: [][]uint32{nil},
+			wantLog: []string{
+				`looking for SSID "home" in the scan results of the last 15s`,
+				`02:00:00:00:00:02: failed recently`,
+				`scanning for SSID "home"`,
+			},
+		},
+		{
+			// They have the AP that we lost, which may be gone.
+			name:      "not the fresh scan results after a connection that lasted",
+			last:      2437,
+			fresh:     evilTwin,
+			wantScans: [][]uint32{{2437}},
+			wantLog:   []string{`scanning for SSID "home" on 2437 MHz, the channel of the last connection`},
 		},
 		{
 			name:      "the AP is still there",
@@ -353,7 +393,10 @@ func TestFindAP(t *testing.T) {
 			name:      "several networks",
 			nets:      []*network{home, work},
 			wantScans: [][]uint32{nil},
-			wantLog:   []string{`scanning for SSIDs ["home" "work"]`},
+			wantLog: []string{
+				`looking for SSIDs ["home" "work"] in the scan results of the last 15s`,
+				`scanning for SSIDs ["home" "work"]`,
+			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -372,7 +415,13 @@ func TestFindAP(t *testing.T) {
 				c.network = tt.lastNet
 			}
 			var scans [][]uint32
-			ap, err := c.findAP(t.Context(), func(freqs []uint32) (*candidate, error) {
+			fresh := func() (*candidate, error) {
+				if tt.fresh == nil {
+					return nil, errors.New("no suitable AP found")
+				}
+				return tt.fresh, nil
+			}
+			ap, err := c.findAP(t.Context(), fresh, func(freqs []uint32) (*candidate, error) {
 				scans = append(scans, freqs)
 				switch {
 				case freqs != nil && tt.onLast != nil:
@@ -383,6 +432,9 @@ func TestFindAP(t *testing.T) {
 				return found, nil
 			})
 			want := found
+			if tt.fresh != nil && tt.wantScans == nil {
+				want = tt.fresh
+			}
 			if tt.wantAP != nil {
 				want = tt.wantAP
 			}
@@ -405,7 +457,7 @@ func TestFindAPCanceled(t *testing.T) {
 	c := &conn{nets: []*network{home}, network: home, lastFreqMHz: 2437, logf: t.Logf}
 	ctx, cancel := context.WithCancel(t.Context())
 	scans := 0
-	_, err := c.findAP(ctx, func([]uint32) (*candidate, error) {
+	_, err := c.findAP(ctx, nil, func([]uint32) (*candidate, error) {
 		scans++
 		cancel()
 		return nil, ctx.Err()

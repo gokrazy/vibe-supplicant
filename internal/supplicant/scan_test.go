@@ -220,6 +220,7 @@ func TestChooseAP(t *testing.T) {
 		sae      saeWay
 		pskFirst bool
 		want     byte
+		wantFreq uint32 // 0: any
 		wantErr  string
 		wantLog  string
 	}{
@@ -234,6 +235,10 @@ func TestChooseAP(t *testing.T) {
 			with(ap(2, -4000), func(b *bss) { b.ssid = []byte("vibe2") }),
 			with(ap(3, -4000), func(b *bss) { b.ssid = nil }),
 		}, want: 1},
+		{name: "where an AP that moved is now", bsses: []*bss{
+			with(ap(1, -4000), func(b *bss) { b.freqMHz, b.seenAgo = 2437, 5*time.Second }),
+			with(ap(1, -5000), func(b *bss) { b.freqMHz, b.seenAgo = 2462, time.Second }),
+		}, want: 1, wantFreq: 2462},
 		{name: "results of earlier scans", bsses: []*bss{
 			ap(1, -7000),
 			with(ap(2, -4000), func(b *bss) { b.seenAgo = time.Minute }),
@@ -309,6 +314,9 @@ func TestChooseAP(t *testing.T) {
 			}
 			if got := got.bssid[5]; got != tt.want {
 				t.Errorf("chooseAP() chose AP %d, want %d", got, tt.want)
+			}
+			if tt.wantFreq != 0 && got.freqMHz != tt.wantFreq {
+				t.Errorf("chooseAP() chose AP %d on %d MHz, want %d MHz", tt.want, got.freqMHz, tt.wantFreq)
 			}
 		})
 	}

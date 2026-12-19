@@ -674,7 +674,15 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	ap := c.roamTarget(c.capabilities(w, labor))
 	if ap == nil {
 		c.cfg.Status(Status{State: StateScanning})
-		ap, err = c.findAP(ctx, func(freqs []uint32) (*candidate, error) {
+		can := func(nw *network) capabilities { return nw.capabilities(w, labor) }
+		fresh := func() (*candidate, error) {
+			bsses, err := nl.scanResults()
+			if err != nil {
+				return nil, err
+			}
+			return c.chooseNetwork(bsses, scanTimeout, can)
+		}
+		ap, err = c.findAP(ctx, fresh, func(freqs []uint32) (*candidate, error) {
 			maxAge, err := nl.scanFor(ctx, scanBatches(c.probeSSIDs(), w.maxScanSSIDs), freqs, events)
 			if err != nil {
 				return nil, err
@@ -683,7 +691,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			if err != nil {
 				return nil, err
 			}
-			return c.chooseNetwork(bsses, maxAge, func(nw *network) capabilities { return nw.capabilities(w, labor) })
+			return c.chooseNetwork(bsses, maxAge, can)
 		})
 		if err != nil {
 			return res, err
@@ -814,6 +822,14 @@ func (c *conn) ended(res result, err error) {
 // findAP chooses an AP with scan,
 // which scans the channels freqs (nil: all) and chooses.
 //
+// First, it chooses with fresh,
+// among the kernel's scan results no older than a scan can take
+// (scanTimeout), whoever scanned: when NetworkManager selects a network,
+// it has just scanned, and found the network.
+// A scan of our own would take seconds more.
+// Not after a connection that lasted: the AP that we lost
+// is in those results, and may be gone.
+//
 // After a connection that lasted,
 // it first scans only the channel of that connection's AP,
 // which takes a fraction of a second instead of a few seconds:
@@ -826,13 +842,15 @@ func (c *conn) ended(res result, err error) {
 // An AP of another network on the channel says nothing
 // about the networks before it in Config.Networks:
 // their APs may be on other channels.
+// Likewise, from the fresh results, only an AP of the first network:
+// they may come from a scan of a few channels.
 //
 // An AP of the same network with weaker security than that connection's
 // (see weaker) is no reason to stop looking:
 // whoever jams our AP and sends beacons on its channel
 // would otherwise get us from SAE to PSK,
 // while an AP of the network with SAE is on another channel.
-func (c *conn) findAP(ctx context.Context, scan func(freqs []uint32) (*candidate, error)) (*candidate, error) {
+func (c *conn) findAP(ctx context.Context, fresh func() (*candidate, error), scan func(freqs []uint32) (*candidate, error)) (*candidate, error) {
 	what := fmt.Sprintf("SSID %q", c.nets[0].ssid)
 	if len(c.nets) > 1 {
 		var ssids []string
@@ -840,6 +858,19 @@ func (c *conn) findAP(ctx context.Context, scan func(freqs []uint32) (*candidate
 			ssids = append(ssids, string(nw.ssid))
 		}
 		what = fmt.Sprintf("SSIDs %q", ssids)
+	}
+	if c.lastFreqMHz == 0 {
+		c.logf("looking for %s in the scan results of the last %v", what, scanTimeout)
+		ap, err := fresh()
+		switch {
+		case err != nil:
+		case ap.nw != c.nets[0]:
+			c.logf("%v: another network (SSID %q) than the first one", ap.bssid, ap.nw.ssid)
+		case c.shortOf(ap) != "":
+			c.logf("%v: %s", ap.bssid, c.shortOf(ap))
+		default:
+			return ap, nil
+		}
 	}
 	if freq := c.lastFreqMHz; freq != 0 {
 		c.logf("scanning for %s on %d MHz, the channel of the last connection", what, freq)
@@ -851,16 +882,26 @@ func (c *conn) findAP(ctx context.Context, scan func(freqs []uint32) (*candidate
 			c.logf("%v; scanning all channels", err)
 		case ap.nw != c.network:
 			c.logf("%v: another network (SSID %q) than the last connection's; scanning all channels", ap.bssid, ap.nw.ssid)
-		case c.lastN != nil && weaker(ap.n, c.lastN):
-			c.logf("%v: weaker security (%v) than the last connection's (%v); scanning all channels", ap.bssid, ap.n.akm.name, c.lastN.akm.name)
-		case ap.avoided:
-			c.logf("%v: failed recently; scanning all channels", ap.bssid)
+		case c.shortOf(ap) != "":
+			c.logf("%v: %s; scanning all channels", ap.bssid, c.shortOf(ap))
 		default:
 			return ap, nil
 		}
 	}
 	c.logf("scanning for %s", what)
 	return scan(nil)
+}
+
+// shortOf tells why ap, found in a scan of fewer than all channels,
+// is no reason to stop looking for an AP ("": it is one).
+func (c *conn) shortOf(ap *candidate) string {
+	switch {
+	case c.lastN != nil && weaker(ap.n, c.lastN):
+		return fmt.Sprintf("weaker security (%v) than the last connection's (%v)", ap.n.akm.name, c.lastN.akm.name)
+	case ap.avoided:
+		return "failed recently"
+	}
+	return ""
 }
 
 // probeSSID is the SSID to probe for when scanning for the network.

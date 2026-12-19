@@ -351,8 +351,20 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 	if len(c.nets) > 1 {
 		of = fmt.Sprintf(" (SSID %q)", nw.ssid)
 	}
-	for _, b := range bsses {
-		if b.seenAgo > maxAge || !bytes.Equal(b.ssid, nw.ssid) {
+	// cfg80211 keeps an entry per BSSID, channel and SSID:
+	// an AP that moved to another channel has one on each,
+	// and only the one seen last is where it is.
+	latest := make(map[string]int) // index in bsses, by BSSID
+	for i, b := range bsses {
+		if !bytes.Equal(b.ssid, nw.ssid) {
+			continue
+		}
+		if l, ok := latest[string(b.bssid)]; !ok || b.seenAgo < bsses[l].seenAgo {
+			latest[string(b.bssid)] = i
+		}
+	}
+	for i, b := range bsses {
+		if b.seenAgo > maxAge || !bytes.Equal(b.ssid, nw.ssid) || latest[string(b.bssid)] != i {
 			continue
 		}
 		n, err := negotiateWith(b, can)
