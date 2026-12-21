@@ -19,7 +19,7 @@ The repository builds two static (`CGO_ENABLED=0`) binaries with no C dependenci
 | Enterprise Wi-Fi (802.1X) | WPA2-Enterprise and WPA3-Enterprise via Extensible Authentication Protocol: `EAP-TLS` (TLS 1.2 and 1.3), `PEAPv0` with `MS-CHAPv2`, and `EAP-TTLS` with `MS-CHAPv2` or `PAP` |
 | Ciphers | Data: `GCMP-256`, `CCMP-256`, `CCMP-128`, `GCMP-128`. Management: `BIP-CMAC-128`, `BIP-GMAC-128`, `BIP-GMAC-256`, `BIP-CMAC-256` |
 | Link protection | Management Frame Protection (MFP, IEEE 802.11w), beacon protection on drivers that check beacons (`iwlwifi`, `ath12k`, `mac80211_hwsim`; not `rtw88` or `brcmfmac`), Security Association (SA) Queries, Wi-Fi 7 Robust Security Network (RSN) Override elements, WPA3 Transition Disable persistence |
-| Roaming and multi-network | Priority-ordered network lists, hidden Service Set Identifiers (SSIDs), single-channel fast rescans, break-before-make roaming below `-70 dBm`, 802.1X Pairwise Master Key Security Association (PMKSA) and Opportunistic Key Caching (OKC) |
+| Roaming and multi-network | Priority-ordered network lists, hidden Service Set Identifiers (SSIDs), single-channel fast rescans, break-before-make roaming below `-70 dBm`, 802.11v BSS Transition Management (moving where the access point asks), 802.1X Pairwise Master Key Security Association (PMKSA) and Opportunistic Key Caching (OKC) |
 | Privacy | Scans from a random address while not connected, on drivers that support it (`iwlwifi`, `rtw88`, `mac80211_hwsim`; not `brcmfmac`), so NetworkManager can keep the interface's address (`wifi.scan-rand-mac-address=no`, see [laptop/README.md](laptop/README.md)) |
 | Drivers | Host-driven SoftMAC (any `mac80211` driver; tested with `mac80211_hwsim` and `rtw88_8812au`) and firmware-driven FullMAC (`brcmfmac`; tested on the Raspberry Pi 4B's BCM43455 and the Pi Zero 2 W's 43430b0) |
 
@@ -27,7 +27,7 @@ The repository builds two static (`CGO_ENABLED=0`) binaries with no C dependenci
 
 - Legacy or unverified security: Wired Equivalent Privacy (WEP), WPA1, Temporal Key Integrity Protocol (TKIP), TLS 1.0/1.1, Enterprise profiles without a Certificate Authority (CA) file or server name, the system certificate store, and custom `openssl_ciphers`.
 - Non-client radio modes: access point (hotspot) mode, ad-hoc (IBSS), Wi-Fi Direct (P2P), 802.11s mesh, and Wi-Fi Protected Setup (WPS).
-- Fast roaming and Opportunistic Wireless Encryption (OWE): IEEE 802.11r Fast Transition, 802.11k neighbor reports, 802.11v BSS transition management, and OWE.
+- Fast roaming and Opportunistic Wireless Encryption (OWE): IEEE 802.11r Fast Transition, 802.11k neighbor reports, and OWE.
 - Extended authentication options: SAE elliptic curves other than NIST P-256, SAE Password Identifiers, SAE Public Key (SAE-PK), WPA3-Enterprise 192-bit (Suite-B-192), PEAPv1, `EAP` inside `TTLS`, encrypted client private keys, hardware tokens (PKCS#11/TPM), and Online Certificate Status Protocol (OCSP) or Certificate Revocation List (CRL) checks.
 
 See [`internal/supplicant/supplicant.go`](internal/supplicant/supplicant.go) for the canonical list of open gaps.

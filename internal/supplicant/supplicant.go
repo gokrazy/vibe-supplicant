@@ -373,9 +373,12 @@ type conn struct {
 	lastN       *negotiation
 	// roamTo is the AP to connect to next, without a scan:
 	// the last connection ended to roam to it (see roam.go).
-	roamTo  *bss
-	avoids  map[string]time.Time // BSSID → until when to prefer other APs
-	ifindex int                  // 0: none yet
+	roamTo *bss
+	// steeredFrom is the AP that the last connection left
+	// because it asked us to (see roaming.steeredFrom; nil: none).
+	steeredFrom net.HardwareAddr
+	avoids      map[string]time.Time // BSSID → until when to prefer other APs
+	ifindex     int                  // 0: none yet
 	// rekeys is how the AP of the last connection renewed the group key
 	// (see rekeyWatch).
 	rekeys       rekeyMemory
@@ -541,6 +544,7 @@ type result struct {
 	pmksa      *pmksa
 	offeredPMK bool
 	roamTo     *bss   // the connection ended to roam to this AP (see roam.go)
+	steered    bool   // the AP we left asked us to move there
 	freqMHz    uint32 // the AP's channel (0: it is not where the connection ended)
 	// others: the scan that found ap found other APs of the network
 	// that did not fail recently.
@@ -610,6 +614,10 @@ func (c *conn) finished(res result) {
 	// what we learned about the AP before.
 	if !res.rekeys.gtkAt.IsZero() {
 		c.rekeys = res.rekeys
+	}
+	c.steeredFrom = nil
+	if res.roamTo != nil && res.steered {
+		c.steeredFrom = res.ap
 	}
 	c.lastFreqMHz, c.lastN = 0, nil
 	if res.lasted {
@@ -808,6 +816,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if labor.roams() {
 		s.roam = c.newRoaming(nl, ap, func() capabilities { return ap.nw.capabilities(w, labor) })
 		s.roam.probes = scanBatches(s.roam.probes, w.maxScanSSIDs)[0]
+		s.roam.own = ifi.HardwareAddr
 	}
 	if cached != nil {
 		// Unless the AP starts EAP: it then no longer has the PMK.
@@ -829,7 +838,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		res.freqMHz = 0
 	}
 	if rt, ok := errors.AsType[*roamTo](err); ok {
-		res.roamTo = rt.cand.bss
+		res.roamTo, res.steered = rt.cand.bss, rt.steered
 	}
 	c.rememberTime(time.Now())
 	res.rekeys = s.rekeys.memory(ap.bssid)

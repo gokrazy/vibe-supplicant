@@ -39,9 +39,11 @@ type nl80211 struct {
 	mu sync.Mutex
 
 	// Why the kernel does not pass us SA Query responses (nil: it does),
-	// and the AP's SAE frames where we do SAE for the firmware.
+	// the AP's SAE frames where we do SAE for the firmware,
+	// and the AP's BTM requests (see btm.go).
 	saQueryErr   error
 	saeFramesErr error
+	btmErr       error
 }
 
 func dialNL80211(ifindex int) (*nl80211, error) {
@@ -76,6 +78,8 @@ func dialNL80211(ifindex int) (*nl80211, error) {
 // which registering for frames relies on.
 func (nl *nl80211) listen(w *wiphyInfo) error {
 	nl.saQueryErr = nl.registerFrames(frameControlAction, []byte{categorySAQuery, saQueryActionResponse})
+	// Without it, mac80211 returns the AP's BTM requests as unknown.
+	nl.btmErr = nl.registerFrames(frameControlAction, []byte{categoryWNM, wnmActionBTMRequest})
 	// Only where needed: a mac80211 driver lets us register
 	// for authentication frames too, and then passes them to us,
 	// not to its own authentication (ieee80211_rx_h_userspace_mgmt).

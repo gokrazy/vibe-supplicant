@@ -32,6 +32,12 @@ import (
 //     With an Enterprise network, we offer it the PMK
 //     of our EAP authentication (see pmksa.go).
 //
+// The AP may also ask us to move, with a BTM request (see btm.go):
+// we scan, and go where it asks if we find an AP there that we can use
+// (see roaming.steered).
+// Roaming then does not take us back to the AP we left:
+// it would only ask us to move again (see roaming.steeredFrom).
+//
 // Reassociation (instead of a new association)
 // and fast transition (IEEE 802.11r) would save little next to the scan,
 // and are not implemented.
@@ -84,6 +90,7 @@ type roamDriver interface {
 	scanEnded() // stop receiving them
 	abortScan() error
 	scanResults() ([]*bss, error)
+	sendFrame(frame []byte) error // a management frame
 }
 
 // roaming looks for a better AP during a session.
@@ -92,11 +99,16 @@ type roaming struct {
 	drv       roamDriver
 	logf      func(string, ...any)
 	ap        net.HardwareAddr
+	own       net.HardwareAddr
 	probes    [][]byte // the SSIDs to probe for (an empty one: the wildcard)
 	threshold int      // dBm (0: roamThreshold)
 	// choose returns the best AP of the network among scan results
 	// no older than maxAge, like conn.chooseAP, if any.
 	choose func(bsses []*bss, maxAge time.Duration) *candidate
+	// steeredFrom is the AP that asked us to move here (nil: none).
+	// We do not roam back to it while connected here:
+	// it would ask us to move again, and we would go back and forth.
+	steeredFrom net.HardwareAddr
 
 	// state
 	weak       bool          // the AP's signal is below the threshold
@@ -105,13 +117,21 @@ type roaming struct {
 	next       time.Time     // the next scan, or the end of the running one (zero: none)
 	nextIsScan bool          // next starts a scan, rather than giving up on one
 	interval   time.Duration // between scans while weak (0: roamScanInterval)
+	steering   *btmRequest   // the AP's request that the scan is for (nil: none)
 }
 
 // roamTo is the error with which a session ends to roam to an AP.
-type roamTo struct{ cand *candidate }
+type roamTo struct {
+	cand    *candidate
+	steered bool // the AP asked us to move there
+}
 
 func (r *roamTo) Error() string {
-	return fmt.Sprintf("roaming to %v (%d MHz, signal %s)", r.cand.bssid, r.cand.freqMHz, r.cand.signalString())
+	as := ""
+	if r.steered {
+		as = ", as the AP asks"
+	}
+	return fmt.Sprintf("roaming to %v (%d MHz, signal %s)%s", r.cand.bssid, r.cand.freqMHz, r.cand.signalString(), as)
 }
 
 func (r *roaming) start() error {
@@ -220,15 +240,20 @@ func (r *roaming) scan() {
 }
 
 // afterScan schedules the next scan, while the signal is weak.
+// A scan that failed finds nothing for the AP's request either.
 func (r *roaming) afterScan() {
+	if r.steering != nil {
+		r.logf("roaming: declining the AP's request to move: the scan failed")
+		r.answer(btmRejectNoCandidates, nil)
+	}
 	if r.weak {
 		r.setTimer(cmp.Or(r.interval, roamScanInterval), true)
 	}
 }
 
 // scanEvent reacts to the end of a scan,
-// and returns the AP to roam to if ours found one.
-func (r *roaming) scanEvent(cmd uint8) *candidate {
+// and returns where to roam to if ours found an AP.
+func (r *roaming) scanEvent(cmd uint8) *roamTo {
 	if r.scanning == nil || !r.scanning.over(cmd) {
 		return nil
 	}
@@ -247,11 +272,90 @@ func (r *roaming) scanEvent(cmd uint8) *candidate {
 		r.afterScan()
 		return nil
 	}
+	if r.steering != nil {
+		if cand := r.steered(bsses, maxAge); cand != nil {
+			return &roamTo{cand: cand, steered: true}
+		}
+		if !r.weak {
+			return nil // the scan was for the AP's request only
+		}
+	}
 	cand := r.better(bsses, maxAge)
 	if cand == nil {
 		r.afterScan()
+		return nil
 	}
-	return cand
+	return &roamTo{cand: cand}
+}
+
+// steer reacts to the AP's BTM request (see btm.go):
+// it scans, and then answers (see steered).
+// A request that arrives while we scan anyway waits for that scan.
+//
+// Without management frame protection,
+// whoever sends a request in the AP's name can make us move.
+// That gets them no more than a forged deauthentication does:
+// we move to another AP of the network,
+// with the same checks as when we roam.
+// With it, the kernel passes on only requests that the AP protected.
+func (r *roaming) steer(req *btmRequest) {
+	r.logf("roaming: the AP asks us %v: scanning", req)
+	r.steering = req
+	if r.scanning == nil {
+		r.scan()
+	}
+}
+
+// steered answers the AP's request (roaming.steering) with the scan results,
+// and returns the AP to move to, if we go.
+// We go where the AP asks, within reason:
+// of the candidates with the AP's highest preference that we can use
+// (the network's, fresh, no weaker security; see conn.newRoaming),
+// to the best one by conn.chooseAP, else the same at the next preference.
+// Not to one that failed recently (see conn.avoids).
+// The AP measures our signal too, and knows its load:
+// we apply no minimum signal of our own.
+// Without a list, the AP asks us to move to any other AP of the network.
+func (r *roaming) steered(bsses []*bss, maxAge time.Duration) *candidate {
+	req := r.steering // answer forgets it
+	var others []*bss
+	for _, b := range bsses {
+		if !bytes.Equal(b.bssid, r.ap) && b.signal != math.MinInt32 {
+			others = append(others, b)
+		}
+	}
+	levels := [][]*bss{others}
+	if req.listed {
+		levels = nil
+		for i, c := range req.candidates {
+			if i == 0 || c.preference != req.candidates[i-1].preference {
+				levels = append(levels, nil)
+			}
+			for _, b := range others {
+				if bytes.Equal(b.bssid, c.bssid) {
+					levels[len(levels)-1] = append(levels[len(levels)-1], b)
+				}
+			}
+		}
+	}
+	for _, level := range levels {
+		if cand := r.choose(level, maxAge); cand != nil && !cand.avoided {
+			r.answer(btmAccept, cand.bssid)
+			return cand
+		}
+	}
+	r.logf("roaming: declining the AP's request to move: no AP it asks us to move to is one we can use")
+	r.answer(btmRejectNoCandidates, nil)
+	return nil
+}
+
+// answer answers the AP's request (roaming.steering), and forgets it.
+// If sending fails, the AP asks again, or disconnects us.
+func (r *roaming) answer(status byte, target net.HardwareAddr) {
+	if err := r.drv.sendFrame(btmResponse(r.ap, r.own, r.steering.token, status, target)); err != nil {
+		r.logf("roaming: answering the AP's request to move: %v", err)
+	}
+	r.steering = nil
 }
 
 // better returns the best other AP of the network
@@ -268,6 +372,8 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 			if b.signal != math.MinInt32 && b.seenAgo <= maxAge {
 				current, cur = int(b.signal/100), b
 			}
+		case r.steeredFrom != nil && bytes.Equal(b.bssid, r.steeredFrom):
+			r.logf("  %v: %d MHz, signal %s: it asked us to move here, skipping", b.bssid, b.freqMHz, b.signalString())
 		case b.signal != math.MinInt32:
 			others = append(others, b)
 		}
@@ -307,11 +413,12 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 // (see conn.disableTransition).
 func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilities) *roaming {
 	return &roaming{
-		drv:       nl,
-		logf:      c.logf,
-		ap:        cur.bssid,
-		probes:    [][]byte{cur.nw.probeSSID()},
-		threshold: c.cfg.RoamThreshold,
+		drv:         nl,
+		logf:        c.logf,
+		ap:          cur.bssid,
+		probes:      [][]byte{cur.nw.probeSSID()},
+		threshold:   c.cfg.RoamThreshold,
+		steeredFrom: c.steeredFrom,
 		choose: func(bsses []*bss, maxAge time.Duration) *candidate {
 			can := canNow()
 			var usable []*bss

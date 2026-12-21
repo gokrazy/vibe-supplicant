@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"net"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 )
 
 // xyguestBTMRequest is the body of a BTM request
@@ -111,5 +114,176 @@ func TestBTMResponse(t *testing.T) {
 	}
 	if got, want := btmResponse(ap, own, 5, btmRejectNoCandidates, nil), append(bytes.Clone(header), mustHex("0a0805"+"07"+"00")...); !bytes.Equal(got, want) {
 		t.Errorf("btmResponse(reject) = %x, want %x", got, want)
+	}
+}
+
+// btmRequest delivers the AP's BTM request, with token 1,
+// from src, that lists candidates with the preferences given.
+func (st *sessionTest) btmRequest(src net.HardwareAddr, candidates ...btmCandidate) {
+	body := []byte{categoryWNM, wnmActionBTMRequest, 1, 0, 0, 0, 0xff}
+	if len(candidates) > 0 {
+		body[3] = btmModeCandidates
+	}
+	for _, c := range candidates {
+		body = append(body, neighborReport(c.bssid, subelemCandidatePreference, 1, byte(c.preference))...)
+	}
+	st.events <- event{cmd: unix.NL80211_CMD_FRAME, attrs: attrs{
+		unix.NL80211_ATTR_FRAME: st.mgmtFrame(frameControlAction, src, body...),
+	}}
+}
+
+// wantBTMResponse checks the last frame we sent: our answer, with status,
+// and with btmAccept, target.
+func (st *sessionTest) wantBTMResponse(status byte, target net.HardwareAddr) {
+	st.t.Helper()
+	synctest.Wait()
+	st.drv.mu.Lock()
+	defer st.drv.mu.Unlock()
+	if len(st.drv.frames) == 0 {
+		st.t.Fatal("no BTM response sent")
+	}
+	got := st.drv.frames[len(st.drv.frames)-1]
+	if want := btmResponse(st.ap.addr, st.ap.sta, 1, status, target); !bytes.Equal(got, want) {
+		st.t.Fatalf("BTM response = %x, want %x", got, want)
+	}
+}
+
+var thirdAP = net.HardwareAddr{2, 0, 0, 0, 0, 3}
+
+// The AP asks us to move to the AP it prefers most, though its signal
+// is weaker than another candidate's: we go where it asks.
+func TestSteer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		// Nothing to look for in a request from anyone else.
+		st.btmRequest(thirdAP, btmCandidate{otherAP, 255})
+		st.wantCalls()
+
+		rd.results = []*bss{testBSS(st.ap.addr, -50), testBSS(otherAP, -68), testBSS(thirdAP, -40)}
+		st.btmRequest(st.ap.addr, btmCandidate{thirdAP, 10}, btmCandidate{otherAP, 255})
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:02 (5180 MHz, signal -68 dBm), as the AP asks", causeAP)
+		st.wantCalls("scan ended", "frame", "disconnect 3")
+		st.wantBTMResponse(btmAccept, otherAP)
+	})
+}
+
+// Among candidates of the same preference, we choose by our own rules
+// (see conn.chooseAP), and a candidate that failed recently is none:
+// the next preference's is.
+func TestSteerPreferences(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		fourthAP := net.HardwareAddr{2, 0, 0, 0, 0, 4}
+		failed := net.HardwareAddr{2, 0, 0, 0, 0, 5}
+		st.s.roam.choose = func(bsses []*bss, maxAge time.Duration) *candidate {
+			cand := strongest(bsses, maxAge)
+			if cand != nil {
+				cand.avoided = bytes.Equal(cand.bssid, failed)
+			}
+			return cand
+		}
+		rd.results = []*bss{testBSS(st.ap.addr, -50), testBSS(otherAP, -60), testBSS(thirdAP, -55), testBSS(fourthAP, -40), testBSS(failed, -30)}
+		st.btmRequest(st.ap.addr,
+			btmCandidate{failed, 255},
+			btmCandidate{otherAP, 100}, btmCandidate{thirdAP, 100},
+			btmCandidate{fourthAP, 1})
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:03", causeAP)
+		st.wantCalls("scan ended", "frame", "disconnect 3")
+		st.wantBTMResponse(btmAccept, thirdAP)
+	})
+}
+
+// Without a list, the AP asks us to move to any other AP of the network.
+func TestSteerAnywhere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		rd.results = []*bss{testBSS(st.ap.addr, -40), testBSS(otherAP, -75)}
+		st.btmRequest(st.ap.addr)
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
+		st.wantCalls("scan ended", "frame", "disconnect 3")
+		st.wantBTMResponse(btmAccept, otherAP)
+	})
+}
+
+// When we find none of the APs the AP asks us to move to,
+// or the scan fails, we decline and stay.
+func TestSteerDecline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		rd.results = []*bss{testBSS(st.ap.addr, -50), testBSS(thirdAP, -40)}
+		st.btmRequest(st.ap.addr, btmCandidate{otherAP, 255})
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantCalls("scan ended", "frame")
+		st.wantBTMResponse(btmRejectNoCandidates, nil)
+
+		st.btmRequest(st.ap.addr, btmCandidate{otherAP, 255})
+		st.wantCalls(`scan [""]`)
+		st.events <- event{cmd: unix.NL80211_CMD_SCAN_ABORTED}
+		st.wantCalls("scan ended", "frame")
+		st.wantBTMResponse(btmRejectNoCandidates, nil)
+
+		// The AP listed only APs it excludes.
+		st.btmRequest(st.ap.addr, btmCandidate{otherAP, 0})
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantCalls("scan ended", "frame")
+		st.wantBTMResponse(btmRejectNoCandidates, nil)
+		st.leave()
+	})
+}
+
+// A request that arrives while we scan for a weak signal
+// waits for that scan; the AP's choice comes before ours.
+func TestSteerWhileRoaming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		rd.results = []*bss{testBSS(st.ap.addr, -75), testBSS(otherAP, -72), testBSS(thirdAP, -40)}
+		st.events <- signalLow(-75)
+		st.wantCalls(`scan [""]`)
+		st.btmRequest(st.ap.addr, btmCandidate{otherAP, 255})
+		st.wantCalls()
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
+		st.wantCalls("scan ended", "frame", "disconnect 3")
+		st.wantBTMResponse(btmAccept, otherAP)
+	})
+}
+
+// After the AP asked us to move, roaming does not take us back to it.
+func TestRoamNotBackToSteeredFrom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		st.s.roam.steeredFrom = otherAP
+		rd.results = []*bss{testBSS(st.ap.addr, -75), testBSS(otherAP, -40), testBSS(thirdAP, -60)}
+		st.events <- signalLow(-75)
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:03", causeAP)
+	})
+}
+
+// The next connection, to the AP we were asked to move to,
+// remembers which AP asked; any other ending forgets it.
+func TestFinishedSteered(t *testing.T) {
+	c := &conn{network: &network{}, avoids: make(map[string]time.Time), logf: t.Logf}
+	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	c.finished(result{ap: ap, authorized: true, roamTo: testBSS(otherAP, -40), steered: true})
+	if !bytes.Equal(c.steeredFrom, ap) {
+		t.Errorf("steeredFrom = %v, want %v", c.steeredFrom, ap)
+	}
+	c.finished(result{ap: otherAP, authorized: true, lasted: true})
+	if c.steeredFrom != nil {
+		t.Errorf("steeredFrom = %v after a connection ended, want none", c.steeredFrom)
+	}
+	c.finished(result{ap: ap, authorized: true, roamTo: testBSS(otherAP, -40)})
+	if c.steeredFrom != nil {
+		t.Errorf("steeredFrom = %v after roaming on our own, want none", c.steeredFrom)
 	}
 }

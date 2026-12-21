@@ -41,6 +41,7 @@ func (d *fakeRoamDriver) triggerScan(ssids [][]byte, _ []uint32, _ bool) (bool, 
 func (d *fakeRoamDriver) scanEnded()                   { d.drv.call("scan ended") }
 func (d *fakeRoamDriver) abortScan() error             { return d.drv.call("abort scan") }
 func (d *fakeRoamDriver) scanResults() ([]*bss, error) { return d.results, nil }
+func (d *fakeRoamDriver) sendFrame(frame []byte) error { return d.drv.sendFrame(frame) }
 
 func cqmEvent(encode func(ae *netlink.AttributeEncoder)) event {
 	ae := netlink.NewAttributeEncoder()
@@ -92,7 +93,7 @@ func strongest(bsses []*bss, maxAge time.Duration) *candidate {
 func startRoaming(t *testing.T) (*sessionTest, *fakeRoamDriver) {
 	st := newSessionTest(t)
 	rd := &fakeRoamDriver{drv: st.drv, events: st.events}
-	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, probes: [][]byte{{}}, choose: strongest}
+	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, own: st.ap.sta, probes: [][]byte{{}}, choose: strongest}
 	st.start(t.Context())
 	st.connected()
 	st.frame(st.ap.message1())
