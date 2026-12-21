@@ -69,8 +69,14 @@ func (i *iface) eapFromOptions(o options) (*eap.Config, error) {
 		if c.CAFile, err = i.file(o.get("ca_cert")); err != nil {
 			return nil, err
 		}
-	case o.get("ca_path") != "", o.get("system_ca_certs") != "":
-		return nil, errors.New("a CA directory or the system's CAs are not supported: set the network's CA certificate")
+	case eap.IsSystemCAs(o.get("ca_path")):
+		// 802-1x.system-ca-certs, where NetworkManager's system_ca_path is a directory.
+		c.CAFile = o.get("ca_path")
+	case o.get("ca_path") != "":
+		return nil, fmt.Errorf("a CA directory (ca_path %q) is not supported: set the network's CA certificate, or use the system's CAs (802-1x.system-ca-certs)", o.get("ca_path"))
+	default:
+		// wpa_supplicant would accept any server.
+		return nil, errors.New("the network names no CA certificate, without which any AP with its name gets the credentials: set the network's CA certificate, or use the system's CAs (802-1x.system-ca-certs)")
 	}
 	if err := serverNames(c, o); err != nil {
 		return nil, err

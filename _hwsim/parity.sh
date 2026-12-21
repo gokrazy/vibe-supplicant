@@ -33,8 +33,9 @@ git -C "$here" diff HEAD > "$out/diff"
 	echo "parity: $(git -C "$here" rev-parse --abbrev-ref HEAD) $rev, $(date -Is)"
 	STATIONS=vibesup "$here/matrix.sh" "$@" || failed=1
 	if [ $# = 0 ]; then
-		for mode in offer list wpa2 wpa2-wrong sae open peap pmf pmf-unprotected swap sleep sleep-capture; do
+		for mode in offer list wpa2 wpa2-wrong sae open peap peap-system-ca pmf pmf-unprotected swap sleep sleep-capture; do
 			case "$mode" in
+			peap-system-ca) MODE=peap EAP_CA=system "$here/nm.sh" > "$out/nm-$mode.log" 2>&1 ;;
 			swap) MODE=wpa2 SWAP=1 "$here/nm.sh" > "$out/nm-$mode.log" 2>&1 ;;
 			# What a laptop's resume does, with only vibesup randomizing scans.
 			sleep-capture) MODE=sleep SCAN_RAND=no CAPTURE=1 "$here/nm.sh" > "$out/nm-$mode.log" 2>&1 ;;

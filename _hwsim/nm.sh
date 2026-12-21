@@ -78,6 +78,10 @@
 #                                from channel 6 to 11: the channel that
 #                                the supplicant remembers is wrong.
 #   SUPPLICANT=     vibesup (default), or wpa_supplicant as the reference
+#   EAP_CA=system   with MODE=peap and SUPPLICANT=vibesup:
+#                   the profile takes the system's CAs (802-1x.system-ca-certs)
+#                   and names the server exactly (802-1x.domain-match).
+#                   vibesup's system CAs are only the run's CA (SSL_CERT_FILE)
 #   SWAP=1          with MODE=wpa2: what a laptop's owner does to try vibesup.
 #                   Connect with wpa_supplicant behind NetworkManager,
 #                   start vibesup -dbus, which waits for the bus name,
@@ -125,6 +129,11 @@ yes | no) ;;
 esac
 if [ "$SWAP" = 1 ] && { [ "$MODE" != wpa2 ] || [ "$SUPPLICANT" != vibesup ]; }; then
 	echo "SWAP=1 needs MODE=wpa2 and SUPPLICANT=vibesup"
+	exit 1
+fi
+EAP_CA=${EAP_CA:-}
+if [ -n "$EAP_CA" ] && { [ "$EAP_CA" != system ] || [ "$MODE" != peap ] || [ "$SUPPLICANT" != vibesup ]; }; then
+	echo "EAP_CA=system needs MODE=peap and SUPPLICANT=vibesup"
 	exit 1
 fi
 # Test the code in this checkout, not whatever binary is installed.
@@ -331,7 +340,15 @@ ap_ns "$DNSMASQ" --keep-in-foreground --conf-file=/dev/null --user=root --port=0
 # --- The supplicant
 
 start_vibesup() { # <log file>
-	sta_ns env DBUS_SYSTEM_BUS_ADDRESS="$BUS_ADDRESS" "$GOBIN/vibesup" -dbus -dbus-state-dir="$LOGS/vibesup-state" > "$1" 2>&1 &
+	# Empty: crypto/x509's own places for the system's CAs.
+	cert_file=
+	cert_dir=
+	if [ "$EAP_CA" = system ]; then
+		cert_file=$EAP_CERTS/ca.pem
+		cert_dir=$LOGS/no-cas
+		mkdir -p "$cert_dir"
+	fi
+	sta_ns env DBUS_SYSTEM_BUS_ADDRESS="$BUS_ADDRESS" SSL_CERT_FILE="$cert_file" SSL_CERT_DIR="$cert_dir" "$GOBIN/vibesup" -dbus -dbus-state-dir="$LOGS/vibesup-state" > "$1" 2>&1 &
 }
 start_wpa_supplicant() {
 	# -u: the D-Bus API, and no interfaces of its own.
@@ -475,13 +492,17 @@ pmf | pmf-unprotected)
 	;;
 peap)
 	echo "=== connecting"
+	if [ "$EAP_CA" = system ]; then
+		set -- 802-1x.system-ca-certs yes 802-1x.domain-match "$EAP_SERVER_NAME"
+	else
+		set -- 802-1x.ca-cert "$EAP_CERTS/ca.pem" 802-1x.domain-suffix-match "$EAP_SERVER_NAME"
+	fi
 	nmcli con add type wifi con-name "$SSID" ifname "$STA_DEV" ssid "$SSID" \
 		connection.autoconnect no \
 		wifi-sec.key-mgmt wpa-eap \
 		802-1x.eap peap 802-1x.phase2-auth mschapv2 \
 		802-1x.identity "$EAP_IDENTITY" 802-1x.anonymous-identity "anonymous@${EAP_IDENTITY#*@}" \
-		802-1x.password "$TRY_PASSPHRASE" \
-		802-1x.ca-cert "$EAP_CERTS/ca.pem" 802-1x.domain-suffix-match "$EAP_SERVER_NAME"
+		802-1x.password "$TRY_PASSPHRASE" "$@"
 	nmcli -w 60 con up "$SSID" ifname "$STA_DEV" || CONNECT=$?
 	;;
 esac

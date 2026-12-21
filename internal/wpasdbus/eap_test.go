@@ -183,9 +183,21 @@ func TestEAPFromOptions(t *testing.T) {
 			wantErr: `phase2 "auth=GTC" is not supported`,
 		},
 		{
-			name:    "the system's CAs",
-			opts:    with(peap(suffix), options{"ca_cert": v([]byte("")), "system_ca_certs": v(int32(1))}),
-			wantErr: "the system's CAs are not supported",
+			// 802-1x.system-ca-certs yes, 802-1x.domain-match radius.b.
+			name: "the system's CAs",
+			opts: with(peap(options{"domain_match": v([]byte("radius.b"))}), options{"ca_cert": v([]byte("")), "ca_path": v([]byte("/etc/ssl/certs"))}),
+			want: supplicant.Network{SSID: "e", EAP: &eap.Config{Method: "peap", Identity: "a@b", Password: "p", CAFile: "/etc/ssl/certs", ServerNamesExact: []string{"radius.b"}}},
+		},
+		{
+			name:    "a CA directory",
+			opts:    with(peap(suffix), options{"ca_cert": v([]byte("")), "ca_path": v([]byte("/etc/uni-cas"))}),
+			wantErr: "a CA directory",
+		},
+		{
+			// 802-1x.ca-cert unset, "No CA certificate is required".
+			name:    "no CA",
+			opts:    with(peap(suffix), options{"ca_cert": v([]byte(""))}),
+			wantErr: "the network names no CA certificate",
 		},
 		{
 			name:    "two methods",

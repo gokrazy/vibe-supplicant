@@ -67,13 +67,18 @@ What NetworkManager's profiles can ask for:
   vibesup refuses Enterprise networks without them,
   unlike wpa_supplicant, which accepts any server if told to.
   eduroam's CAT installer for NetworkManager sets both.
+  For a server with a certificate from a public CA,
+  the system's CAs (`802-1x.system-ca-certs yes`) do instead of the CA certificate,
+  but then the profile must name the server exactly
+  (`802-1x.domain-match`, or `altsubject-matches` with `DNS:`):
+  public CAs issue certificates for every web server below a domain.
 - Hidden networks, roaming between the APs of a network,
   PMKSA caching and OKC.
 
 Not: WEP, OWE, WPS, hotspot (AP mode), Wi-Fi Direct, mesh,
 a profile bound to one AP (`802-11-wireless.bssid`),
 fast transition (802.11r),
-a CA directory or the system's CAs instead of the CA certificate,
+a CA directory instead of the CA certificate,
 `subject_match`, `altsubject_match` without a DNS name,
 an EAP method inside TTLS (`802-1x.phase2-autheap`),
 PEAP version 1 and the other `802-1x.phase1-*` settings
