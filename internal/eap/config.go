@@ -36,6 +36,11 @@ type Config struct {
 
 	// CAFile is a PEM file with the CAs
 	// that may have issued the server's certificate.
+	// Empty, or one of the places of the system's CAs (see IsSystemCAs),
+	// means the system's CAs (x509.SystemCertPool),
+	// for a server whose certificate is from a public CA.
+	// Those issue certificates for every web server,
+	// so then ServerNamesExact must name the server.
 	CAFile string `json:"ca_file"`
 
 	// ServerNames are the names the server's certificate may be for:
@@ -76,6 +81,28 @@ var methods = []*methodInfo{
 	{config: "tls", typ: typeTLS, name: "EAP-TLS", label: "client EAP encryption", tls13: true, inner: newEAPTLS},
 }
 
+// systemCAs are where crypto/x509 looks for the system's CAs
+// (root_linux.go, which it does not export): files, then directories.
+var systemCAs = []string{
+	"/etc/ssl/certs/ca-certificates.crt",
+	"/etc/pki/tls/certs/ca-bundle.crt",
+	"/etc/ssl/ca-bundle.pem",
+	"/etc/pki/tls/cacert.pem",
+	"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+	"/etc/ssl/cert.pem",
+	"/etc/ssl/certs",
+	"/etc/pki/tls/certs",
+}
+
+// IsSystemCAs reports whether path is a place of the system's CAs.
+// NetworkManager names one for 802-1x.system-ca-certs
+// (its build option system_ca_path: /etc/ssl/certs,
+// on NixOS /etc/ssl/certs/ca-certificates.crt),
+// and some networks' instructions name the file as the CA certificate.
+func IsSystemCAs(path string) bool { return slices.Contains(systemCAs, path) }
+
+func (c *Config) systemCAs() bool { return c.CAFile == "" || IsSystemCAs(c.CAFile) }
+
 func methodOf(config string) *methodInfo {
 	i := slices.IndexFunc(methods, func(m *methodInfo) bool { return m.config == config })
 	if i < 0 {
@@ -105,10 +132,12 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("phase 2 %q: want \"mschapv2\" or \"pap\"", c.Phase2)
 	}
-	if c.CAFile == "" {
-		return errors.New("EAP needs the CA certificate of the server (ca_file): without it, any AP with the network's name gets the credentials")
-	}
-	if len(c.ServerNames) == 0 && len(c.ServerNamesExact) == 0 {
+	switch {
+	case c.systemCAs() && len(c.ServerNamesExact) == 0:
+		// A name below one of ServerNames would do:
+		// any web server's certificate from a public CA, say www.uni.example's.
+		return errors.New("EAP with the system's CAs (no ca_file, or theirs) checks the server's certificate against CAs that issue certificates for every web server: name the server exactly (server_names_exact)")
+	case len(c.ServerNames) == 0 && len(c.ServerNamesExact) == 0:
 		return errors.New("EAP needs the names the server certificate may be for (server_names): without them, any certificate from the CA will do")
 	}
 	for _, n := range slices.Concat(c.ServerNames, c.ServerNamesExact) {
@@ -165,13 +194,21 @@ func (c *Config) Load() (*Settings, error) {
 			}
 		}
 	}
-	pem, err := os.ReadFile(c.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	s.roots = x509.NewCertPool()
-	if !s.roots.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("%s: no PEM certificates", c.CAFile)
+	if c.systemCAs() {
+		roots, err := x509.SystemCertPool()
+		if err != nil {
+			return nil, err
+		}
+		s.roots = roots
+	} else {
+		pem, err := os.ReadFile(c.CAFile)
+		if err != nil {
+			return nil, err
+		}
+		s.roots = x509.NewCertPool()
+		if !s.roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%s: no PEM certificates", c.CAFile)
+		}
 	}
 	if !s.method.tunnel {
 		cert, err := tls.LoadX509KeyPair(c.ClientCertFile, c.ClientKeyFile)

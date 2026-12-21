@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -225,6 +227,55 @@ func TestRogueServer(t *testing.T) {
 			}
 			if srv.gotInner != "" {
 				t.Errorf("the rogue server got the inner identity %q", srv.gotInner)
+			}
+		})
+	}
+}
+
+// Without a CA file, the server's certificate must be from one of the system's CAs.
+// crypto/x509 reads them (and SSL_CERT_FILE and SSL_CERT_DIR) once per process:
+// the test runs again in a process of its own,
+// in which the CA of the test's PKI is the system's only one.
+func TestSystemCAs(t *testing.T) {
+	if os.Getenv("EAP_TEST_SYSTEM_CAS") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSystemCAs$", "-test.v")
+		cmd.Env = append(os.Environ(), "EAP_TEST_SYSTEM_CAS=1")
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	pki := newTestPKI(t, "radius.uni.example")
+	rogue := newTestPKI(t, "radius.uni.example")
+	t.Setenv("SSL_CERT_FILE", pki.caFile)
+	t.Setenv("SSL_CERT_DIR", t.TempDir()) // not the machine's CAs
+	for _, tt := range []struct {
+		name    string
+		caFile  string
+		srvPKI  *testPKI
+		wantErr string
+	}{
+		{"SystemCA", "", pki, ""},
+		// What NetworkManager on NixOS names for 802-1x.system-ca-certs:
+		// the system's CAs, and so SSL_CERT_FILE, not the file itself.
+		{"SystemCAFile", "/etc/ssl/certs/ca-certificates.crt", pki, ""},
+		{"OtherCA", "", rogue, "certificate signed by unknown authority"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := pki.config("peap")
+			cfg.CAFile, cfg.ServerNames, cfg.ServerNamesExact = tt.caFile, nil, []string{"radius.uni.example"}
+			srv := newTestServer(t, tt.srvPKI, typePEAP)
+			res, err := srv.converse(newTestPeer(t, cfg))
+			if tt.wantErr == "" {
+				if err != nil || res != Succeeded {
+					t.Fatalf("conversation: %v, %v; want success", res, err)
+				}
+				return
+			}
+			if fe := (*FatalError)(nil); !errors.As(err, &fe) || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("conversation: %v; want a fatal error containing %q", err, tt.wantErr)
 			}
 		})
 	}

@@ -25,7 +25,7 @@ The repository builds two static (`CGO_ENABLED=0`) binaries with no C dependenci
 
 **Deliberately unsupported:**
 
-- Legacy or unverified security: Wired Equivalent Privacy (WEP), WPA1, Temporal Key Integrity Protocol (TKIP), TLS 1.0/1.1, Enterprise profiles without a Certificate Authority (CA) file or server name, the system certificate store, and custom `openssl_ciphers`.
+- Legacy or unverified security: Wired Equivalent Privacy (WEP), WPA1, Temporal Key Integrity Protocol (TKIP), TLS 1.0/1.1, Enterprise profiles without a server name, the system's Certificate Authorities (CAs) with only a name suffix (`server_names`) rather than the server's exact name, and custom `openssl_ciphers`.
 - Non-client radio modes: access point (hotspot) mode, ad-hoc (IBSS), Wi-Fi Direct (P2P), 802.11s mesh, and Wi-Fi Protected Setup (WPS).
 - Fast roaming and Opportunistic Wireless Encryption (OWE): IEEE 802.11r Fast Transition, 802.11k neighbor reports, and OWE.
 - Extended authentication options: SAE elliptic curves other than NIST P-256, SAE Password Identifiers, SAE Public Key (SAE-PK), WPA3-Enterprise 192-bit (Suite-B-192), PEAPv1, `EAP` inside `TTLS`, encrypted client private keys, hardware tokens (PKCS#11/TPM), and Online Certificate Status Protocol (OCSP) or Certificate Revocation List (CRL) checks.
@@ -75,7 +75,7 @@ At boot, `vibe-supplicant` loads the `brcmfmac` kernel modules, configures the r
 | `hidden` | Per network (optional) | `true` to send directed probe requests for an unbroadcast SSID |
 | `require_wpa3` | Per network (optional) | `true` to connect only with WPA3 (`SAE`), never WPA2 |
 | `require_mfp` | Per network (optional) | `true` to refuse access points without Management Frame Protection |
-| `eap` | Per network (optional) | Enterprise config: `method` (`peap`, `ttls`, `tls`), `phase2` (`mschapv2` or `pap`), `identity`, `anonymous_identity`, `password`, `ca_file`, `server_names` or `server_names_exact`, `client_cert_file`, `client_key_file` |
+| `eap` | Per network (optional) | Enterprise config: `method` (`peap`, `ttls`, `tls`), `phase2` (`mschapv2` or `pap`), `identity`, `anonymous_identity`, `password`, `ca_file` (default: the system's CAs, which need `server_names_exact`), `server_names` or `server_names_exact`, `client_cert_file`, `client_key_file` |
 | `region` | Top level (optional) | Two-letter ISO regulatory country code (gokrazy only; `vibesup` logs a notice and ignores it) |
 
 To join an open network, omit `psk` rather than setting it to an empty string (`wifijson` rejects `"psk": ""` and `"psk": null` so a missing secret cannot silently downgrade a network):

@@ -26,7 +26,16 @@ func TestConfigValidate(t *testing.T) {
 		{name: "PAPWithPEAP", mod: func(c *Config) { c.Phase2 = "pap" }, wantErr: true},
 		{name: "UnknownPhase2", mod: func(c *Config) { c.Method, c.Phase2 = "ttls", "chap" }, wantErr: true},
 		{name: "TLSNoCert", mod: func(c *Config) { c.Method = "tls" }, wantErr: true},
-		{name: "NoCA", mod: func(c *Config) { c.CAFile = "" }, wantErr: true},
+		{name: "SystemCAs", mod: func(c *Config) {
+			c.CAFile, c.ServerNames, c.ServerNamesExact = "", nil, []string{"radius.b"}
+		}},
+		{name: "SystemCAsAndSuffix", mod: func(c *Config) { c.CAFile, c.ServerNamesExact = "", []string{"radius.b"} }},
+		{name: "SystemCAsOnlySuffix", mod: func(c *Config) { c.CAFile = "" }, wantErr: true},
+		{name: "SystemCAFile", mod: func(c *Config) {
+			c.CAFile, c.ServerNames, c.ServerNamesExact = "/etc/ssl/certs/ca-certificates.crt", nil, []string{"radius.b"}
+		}},
+		{name: "SystemCAFileOnlySuffix", mod: func(c *Config) { c.CAFile = "/etc/ssl/certs/ca-certificates.crt" }, wantErr: true},
+		{name: "SystemCADirOnlySuffix", mod: func(c *Config) { c.CAFile = "/etc/ssl/certs" }, wantErr: true},
 		{name: "NoNames", mod: func(c *Config) { c.ServerNames = nil }, wantErr: true},
 		{name: "EmptyName", mod: func(c *Config) { c.ServerNames = []string{""} }, wantErr: true},
 		{name: "LeadingDot", mod: func(c *Config) { c.ServerNames = []string{".uni.example"} }, wantErr: true},

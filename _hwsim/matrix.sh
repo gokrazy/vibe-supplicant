@@ -204,6 +204,8 @@ scenario eap-ttls "WPA2-Enterprise, TTLS with MS-CHAPv2 (after a Nak of PEAP)" E
 scenario eap-ttls-pap "WPA2-Enterprise, TTLS with PAP" EAP=ttls-pap $EAP_ROW
 scenario eap-tls "WPA2-Enterprise, EAP-TLS over TLS 1.3" EAP=tls $EAP_ROW
 scenario eap-tls12 "WPA2-Enterprise, EAP-TLS over TLS 1.2" EAP=tls12 $EAP_ROW
+scenario eap-system-ca "WPA2-Enterprise, TTLS with PAP, no CA file: the server's CA is one of the system's, its name exact" \
+	EAP=ttls-pap EAP_CA=system ONLY=vibesup
 scenario eap3 "WPA3-Enterprise only mode (802.1X-SHA256, MFP required), TTLS; a spoofed deauthentication, then the AP forgets the station" \
 	EAP=ttls EAP_KEY_MGMT=WPA-EAP-SHA256 HOSTAPD_EXTRA=ieee80211w=2 WPAS_REFERENCE=ieee80211w=2 SAQUERY=1 $EAP_ROW
 scenario eap-reauth "WPA2-Enterprise, PEAP, 45 s of pings across 2 reauthentications and the rekeys" \

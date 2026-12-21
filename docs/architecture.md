@@ -193,7 +193,7 @@ sequenceDiagram
         STA->>AP: EAP-Response / Identity (anonymous@realm)
         AP-->>STA: EAP-Request / TLS or PEAP or TTLS Start
         Note over STA,AP: Fragmented TLS 1.2/1.3 (1300B frags, 64KiB cap)
-        Note over STA: Verify CA, server_names, CN Name Constraints
+        Note over STA: Verify CA (own or system's), server_names, CN Name Constraints
         opt PEAPv0 or EAP-TTLS
             Note over STA,AP: Inner MS-CHAPv2 (or PAP) + PEAP Crypto-Binding
         end

@@ -64,8 +64,8 @@ func (v *verifier) verifiedMessage(cs tls.ConnectionState) string {
 }
 
 // verifyServer checks the server's certificate chain (its own first).
-// roots is the CA the network's operator names, never the system's:
-// any web server's certificate would do.
+// roots is the CA the network's operator names,
+// or the system's CAs, and then exactNames is set (see Config.Validate).
 // serverNames is wpa_supplicant's domain_suffix_match,
 // exactNames its domain_match.
 func verifyServer(certs []*x509.Certificate, roots *x509.CertPool, serverNames, exactNames []string, at time.Time) error {

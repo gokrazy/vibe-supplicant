@@ -186,6 +186,10 @@ The networks go into `/etc/vibe-supplicant/<interface>.json`
 without them, anyone with an AP called eduroam gets the password
 (PEAP and TTLS with MS-CHAPv2 give away a hash that can be guessed offline).
 Your institution's eduroam page names its CA and its RADIUS server's name.
+Without `ca_file`, vibesup checks the server's certificate
+against the system's CAs, for a server with a certificate from a public CA:
+then `server_names_exact` must name the server,
+since public CAs issue certificates for every web server below a domain.
 The methods are `peap`, `ttls` (`"phase2": "mschapv2"` or `"pap"`)
 and `tls` (`client_cert_file`, `client_key_file`).
 `"hidden": true` asks for a network that does not announce its SSID,

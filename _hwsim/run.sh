@@ -114,6 +114,10 @@
 #                   with the PMK of the first connection, without EAP;
 #                   with ROAM=1, the second AP must take that PMK as well (OKC)
 #   EAP_KEY_MGMT=   hostapd's wpa_key_mgmt with EAP (default: WPA-EAP)
+#   EAP_CA=system   with EAP and STATION=vibesup: no CA file,
+#                   but the server's name exactly (server_names_exact):
+#                   vibesup checks the certificate against the system's CAs,
+#                   which for this run are only the run's CA (SSL_CERT_FILE)
 #   REAUTH=<n>      with EAP and SOAK: expect n reauthentications in that time
 #                   (eap_reauth_period in HOSTAPD_EXTRA says how often)
 #   RADIUS_DIR=     with EAP: a RADIUS server on 127.0.0.1:1812
@@ -363,7 +367,11 @@ vibesup_eap() {
 	tls*) method=tls phase2= ;;
 	esac
 	printf '{"method": "%s", "phase2": "%s", "identity": "%s", "password": "%s",\n' "$method" "$phase2" "$EAP_IDENTITY" "$TRY_PASSPHRASE"
-	printf ' "ca_file": "%s", "server_names": ["%s"],\n' "$EAP_CERTS/ca.pem" "$EAP_SERVER_NAME"
+	if [ "${EAP_CA:-}" = system ]; then
+		printf ' "server_names_exact": ["%s"],\n' "$EAP_SERVER_NAME"
+	else
+		printf ' "ca_file": "%s", "server_names": ["%s"],\n' "$EAP_CERTS/ca.pem" "$EAP_SERVER_NAME"
+	fi
 	printf ' "client_cert_file": "%s", "client_key_file": "%s"}\n' "$EAP_CERTS/alice.pem" "$EAP_CERTS/alice.key"
 }
 start_station() {
@@ -375,10 +383,18 @@ start_station() {
 		[ "${NO_BEACON_PROT:-0}" = 1 ] && flags="$flags -no-beacon-protection"
 		[ -n "${EAPOL:-}" ] && flags="$flags -eapol=$EAPOL"
 		passphrase=$TRY_PASSPHRASE
+		# Empty: crypto/x509's own places for the system's CAs.
+		cert_file=
+		cert_dir=
 		if [ -n "$EAP" ]; then
 			vibesup_eap > "$LOGS/eap.json"
 			flags="$flags -eap=$LOGS/eap.json"
 			passphrase=
+			if [ "${EAP_CA:-}" = system ]; then
+				cert_file=$EAP_CERTS/ca.pem
+				cert_dir=$LOGS/no-cas
+				mkdir "$cert_dir"
+			fi
 		fi
 		network=-ssid=$SSID
 		if [ "${NETWORKS:-0}" != 0 ]; then
@@ -402,7 +418,7 @@ start_station() {
 			network=-config=$LOGS/open.json
 			passphrase=
 		fi
-		in_ns env PASSPHRASE="$passphrase" "$GOBIN/vibesup" -interface="$STA_DEV" "$network" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
+		in_ns env PASSPHRASE="$passphrase" SSL_CERT_FILE="$cert_file" SSL_CERT_DIR="$cert_dir" "$GOBIN/vibesup" -interface="$STA_DEV" "$network" -state-file="$LOGS/state.json" $flags >> "$LOGS/station.log" 2>&1 &
 		;;
 	wpa_supplicant)
 		wpa_supplicant_conf > "$LOGS/wpa_supplicant.conf"
