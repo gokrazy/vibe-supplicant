@@ -199,6 +199,26 @@ func FuzzAnsweredBy(f *testing.F) {
 	})
 }
 
+// Without management frame protection, anyone can send a BTM request
+// in the AP's name. Whatever it has, parsing it must not panic,
+// and what we take from it must be in the frame.
+func FuzzParseBTMRequest(f *testing.F) {
+	f.Add(xyguestBTMRequest)
+	f.Add(xyguestBTMRequest[:len(xyguestBTMRequest)-3])
+	f.Add([]byte{categoryWNM, wnmActionBTMRequest, 1, btmModeTermination | btmModeESSDisassoc, 0, 0, 0, 4, 10})
+	f.Fuzz(func(t *testing.T, body []byte) {
+		req, err := parseBTMRequest(body)
+		if err != nil {
+			return
+		}
+		for _, c := range req.candidates {
+			if c.preference < 1 || c.preference > 255 || len(c.bssid) != 6 || !bytes.Contains(body, c.bssid) {
+				t.Errorf("parseBTMRequest(%x): candidate %+v", body, c)
+			}
+		}
+	})
+}
+
 // A scan result is a beacon or probe response of anyone.
 // Whatever it has, looking at it as an AP of our network must not panic.
 func FuzzParseBSS(f *testing.F) {
