@@ -28,6 +28,7 @@ type labor struct {
 	noPTKRekey       bool // see handshake.noPTKRekey
 	beaconProt       bool // see handshake.beaconProt
 	saQueryErr       error
+	btmErr           error
 	// sae is how SAE runs with this driver. noSAE says why it does not.
 	sae   saeWay
 	noSAE string
@@ -69,6 +70,7 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 		noPTKRekey:       cfg.NoPTKRekey || !w.features.has(unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0),
 		beaconProt:       w.checksBeacons() && !cfg.NoBeaconProtection,
 		saQueryErr:       nl.saQueryErr,
+		btmErr:           nl.btmErr,
 	}
 	switch {
 	case w.canSAE():
@@ -122,6 +124,11 @@ func (l labor) asksSAQuery() bool { return l.saQueryErr == nil && !l.firmwareJoi
 // roams reports whether we roam (see roam.go).
 // A firmware that joins roams on its own.
 func (l labor) roams() bool { return !l.firmwareJoins }
+
+// answersBTM reports whether we answer the AP's BTM requests (see btm.go),
+// and tell the AP so in the association request:
+// where we roam, and the kernel passes the requests to us.
+func (l labor) answersBTM() bool { return l.roams() && l.btmErr == nil }
 
 // cachesPMKs reports whether we offer the AP a cached PMK (see pmksa.go).
 // A firmware that joins builds its own association request,

@@ -117,6 +117,21 @@ func TestBTMResponse(t *testing.T) {
 	}
 }
 
+func TestExtCapaElement(t *testing.T) {
+	for _, tt := range []struct {
+		driver, want []byte
+	}{
+		// mac80211 with iwlwifi: extended channel switching, operating mode notification.
+		{mustHex("0400000000000040"), mustHex("7f08" + "0400080000000040")},
+		{nil, mustHex("7f03" + "000008")},
+		{mustHex("ff"), mustHex("7f03" + "ff0008")},
+	} {
+		if got := extCapaElement(tt.driver); !bytes.Equal(got, tt.want) {
+			t.Errorf("extCapaElement(%x) = %x, want %x", tt.driver, got, tt.want)
+		}
+	}
+}
+
 // btmRequest delivers the AP's BTM request, with token 1,
 // from src, that lists candidates with the preferences given.
 func (st *sessionTest) btmRequest(src net.HardwareAddr, candidates ...btmCandidate) {

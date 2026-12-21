@@ -218,6 +218,9 @@ type wiphyInfo struct {
 	commands []uint32    // NL80211_CMD_* the driver implements
 	// maxScanSSIDs is the most SSIDs one scan can probe for (see scanBatches).
 	maxScanSSIDs int
+	// extCapa is the body of the Extended Capabilities element
+	// that the kernel would send for the driver (see extCapaElement).
+	extCapa []byte
 }
 
 // canSAE reports whether we can authenticate with SAE:
@@ -313,6 +316,9 @@ func (w *wiphyInfo) add(a attrs) error {
 	}
 	if flags, ok := a.uint32(unix.NL80211_ATTR_FEATURE_FLAGS); ok {
 		w.flags = flags
+	}
+	if b, ok := a[unix.NL80211_ATTR_EXT_CAPA]; ok {
+		w.extCapa = b
 	}
 	if b := a[unix.NL80211_ATTR_MAX_NUM_SCAN_SSIDS]; len(b) == 1 {
 		w.maxScanSSIDs = int(b[0])
@@ -444,6 +450,7 @@ type joining struct {
 	*candidate
 	own         net.HardwareAddr
 	overNL80211 bool   // exchange EAPOL frames via nl80211
+	extCapa     []byte // our Extended Capabilities element (nil: the kernel's)
 	saePassword []byte // for the firmware, with SAE in firmware (negotiation.offload)
 }
 
@@ -471,6 +478,9 @@ func (nl *nl80211) connect(j *joining) error {
 			ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
 			ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
 			ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+			if j.extCapa != nil {
+				ae.Bytes(unix.NL80211_ATTR_IE, j.extCapa)
+			}
 			return
 		case j.n.offload:
 			ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
@@ -508,7 +518,7 @@ func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
 	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITES_PAIRWISE, j.n.ciphers.pairwise)
 	ae.Uint32(unix.NL80211_ATTR_CIPHER_SUITE_GROUP, j.n.ciphers.group)
 	ae.Uint32(unix.NL80211_ATTR_AKM_SUITES, j.n.akm.suite)
-	ae.Bytes(unix.NL80211_ATTR_IE, j.n.own)
+	ae.Bytes(unix.NL80211_ATTR_IE, slices.Concat(j.n.own, j.extCapa))
 	if j.n.mfp {
 		ae.Uint32(unix.NL80211_ATTR_USE_MFP, unix.NL80211_MFP_REQUIRED)
 	}

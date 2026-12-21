@@ -141,3 +141,21 @@ func btmResponse(ap, own net.HardwareAddr, token, status byte, target net.Hardwa
 	}
 	return b
 }
+
+// extCapaBSSTransition is the bit of the Extended Capabilities element
+// that says a station takes part in BSS Transition Management.
+const (
+	elemExtCapa          = 127
+	extCapaBSSTransition = 19
+)
+
+// extCapaElement returns an Extended Capabilities element
+// with the driver's bits (NL80211_ATTR_EXT_CAPA) and BSS Transition.
+// cfg80211 sends ours instead of the driver's, not merged with it
+// (cfg80211_sme_get_conn_ies), like wpa_supplicant's.
+func extCapaElement(driver []byte) []byte {
+	capa := make([]byte, max(len(driver), extCapaBSSTransition/8+1))
+	copy(capa, driver)
+	capa[extCapaBSSTransition/8] |= 1 << (extCapaBSSTransition % 8)
+	return append([]byte{elemExtCapa, byte(len(capa))}, capa...)
+}

@@ -129,6 +129,30 @@ func TestConnect(t *testing.T) {
 	}
 }
 
+// Our Extended Capabilities element goes after our RSN element,
+// also to an open network, which has none.
+func TestConnectExtCapa(t *testing.T) {
+	ap := &bss{ssid: []byte("test"), bssid: net.HardwareAddr{2, 0, 0, 0, 0, 1}, freqMHz: 2437}
+	extCapa := extCapaElement(nil)
+	for _, tt := range []struct {
+		name string
+		n    *negotiation
+		want []byte
+	}{
+		{"PSK", &negotiation{akm: akmPSK, own: ownRSNE}, append(bytes.Clone(ownRSNE), extCapa...)},
+		{"open", &negotiation{akm: akmOpen}, extCapa},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := commandOf(t, unix.NL80211_CMD_CONNECT, func(nl *nl80211) error {
+				return nl.connect(&joining{candidate: &candidate{bss: ap, n: tt.n}, extCapa: extCapa})
+			})
+			if got := a[unix.NL80211_ATTR_IE]; !bytes.Equal(got, tt.want) {
+				t.Errorf("NL80211_ATTR_IE = %x, want %x", got, tt.want)
+			}
+		})
+	}
+}
+
 // Messages 2/4 and 4/4 of the first handshake, and EAP before it,
 // go out unencrypted; once the AP uses the pairwise key, nothing does
 // (see handshake.inClear).

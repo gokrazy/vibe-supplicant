@@ -773,6 +773,10 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		apRSNE = ap.rsnes[0]
 	}
 	cached := c.offerPMK(ap, ifi.HardwareAddr, labor)
+	var extCapa []byte
+	if labor.answersBTM() {
+		extCapa = extCapaElement(w.extCapa)
+	}
 	s := &session{
 		drv:  nl,
 		ap:   ap.bssid,
@@ -792,7 +796,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		saQuery:           ap.n.mfp && labor.asksSAQuery(),
 		stationCheck:      labor.stationCheck(),
 		probeAP:           probeAP,
-		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211},
+		join:              &joining{candidate: ap, own: ifi.HardwareAddr, overNL80211: labor.eapolOverNL80211, extCapa: extCapa},
 		hs: &handshake{
 			akm:        ap.n.akm,
 			ciphers:    ap.n.ciphers,

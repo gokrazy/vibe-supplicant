@@ -1,6 +1,7 @@
 package supplicant
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -22,6 +23,7 @@ func wiphyWith(t *testing.T, commands []uint32, features ...int) *wiphyInfo {
 		return nil
 	})
 	ae.Uint8(unix.NL80211_ATTR_MAX_NUM_SCAN_SSIDS, 4)
+	ae.Bytes(unix.NL80211_ATTR_EXT_CAPA, []byte{4, 0, 0, 0, 0, 0, 0, 0x40}) // like mac80211's
 	ext := make([]byte, 8)
 	for _, f := range features {
 		ext[f/8] |= 1 << (f % 8)
@@ -59,6 +61,7 @@ func TestLabor(t *testing.T) {
 		w           *wiphyInfo
 		saQueryErr  error
 		saeFrames   error
+		btm         error
 		cfg         Config
 		want        labor
 		mfpOptional bool
@@ -77,6 +80,14 @@ func TestLabor(t *testing.T) {
 			saQueryErr:  refused,
 			want:        labor{eapolOverNL80211: true, noPTKRekey: true, saQueryErr: refused, noSAE: "the driver does not support it"},
 			mfpOptional: true,
+		},
+		{
+			name:        "mac80211, no BTM requests",
+			w:           withSAE(wiphyWith(t, mac80211, unix.NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211, unix.NL80211_EXT_FEATURE_CAN_REPLACE_PTK0)),
+			btm:         refused,
+			want:        labor{eapolOverNL80211: true, btmErr: refused, sae: saeByUs},
+			mfpOptional: true,
+			asksSAQuery: true,
 		},
 		{
 			name: "brcmfmac",
@@ -152,7 +163,7 @@ func TestLabor(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := newLabor(tt.w, &nl80211{saQueryErr: tt.saQueryErr, saeFramesErr: tt.saeFrames}, tt.cfg)
+			got := newLabor(tt.w, &nl80211{saQueryErr: tt.saQueryErr, saeFramesErr: tt.saeFrames, btmErr: tt.btm}, tt.cfg)
 			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(labor{}), cmp.Comparer(func(a, b error) bool { return a == b })); diff != "" {
 				t.Errorf("newLabor() mismatch (-want +got):\n%s", diff)
 			}
@@ -162,6 +173,9 @@ func TestLabor(t *testing.T) {
 			// All are what we do unless the firmware joins.
 			if got.rsnOverriding() != tt.mfpOptional || got.cachesPMKs() != tt.mfpOptional || got.roams() != tt.mfpOptional {
 				t.Errorf("rsnOverriding() = %v, cachesPMKs() = %v, roams() = %v, want %v", got.rsnOverriding(), got.cachesPMKs(), got.roams(), tt.mfpOptional)
+			}
+			if want := tt.mfpOptional && tt.btm == nil; got.answersBTM() != want {
+				t.Errorf("answersBTM() = %v, want %v", got.answersBTM(), want)
 			}
 		})
 	}
@@ -238,5 +252,11 @@ func TestStationAssociated(t *testing.T) {
 func TestWiphyMaxScanSSIDs(t *testing.T) {
 	if got := wiphyWith(t, nil).maxScanSSIDs; got != 4 {
 		t.Errorf("maxScanSSIDs = %d, want 4", got)
+	}
+}
+
+func TestWiphyExtCapa(t *testing.T) {
+	if got, want := wiphyWith(t, nil).extCapa, []byte{4, 0, 0, 0, 0, 0, 0, 0x40}; !bytes.Equal(got, want) {
+		t.Errorf("extCapa = %x, want %x", got, want)
 	}
 }
