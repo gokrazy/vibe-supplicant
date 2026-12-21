@@ -96,6 +96,15 @@
 #                   in the same hostapd, bridged with the first one:
 #                   the first one's signal fades, the second one's rises,
 #                   and the station must roam
+#   STEER=1         like ROAM=1, but the second AP is the weaker one,
+#                   and the first one asks the station to move there
+#                   (BTM request): the station must,
+#                   and must answer that it does.
+#                   Then the second AP fades: the station must not
+#                   roam back to the AP that asked it to leave
+#   STEER=nowhere   the same, but the first AP asks the station to move
+#                   to an AP that is not there:
+#                   the station must decline, and stay
 #   EAP=peap|ttls|ttls-pap|tls|tls12
 #                   WPA2-Enterprise with hostapd's own EAP server
 #                   and certificates made for the run.
@@ -140,6 +149,8 @@ if [ "$STATION" = vibesup ]; then
 	GOBIN=${GOBIN:-$(go env GOPATH)/bin}
 fi
 ROAM=${ROAM:-0}
+STEER=${STEER:-}
+[ -n "$STEER" ] && ROAM=1
 EAP=${EAP:-}
 # The name is how lock.sh tells the hostapd of a run from any other.
 LOGS=$(mktemp -d --tmpdir vibe-hwsim.XXXXXXXXXX)
@@ -305,6 +316,7 @@ fi
 printf '%s\n' "${HOSTAPD_EXTRA:-}" >> "$LOGS/hostapd.conf"
 if [ "$ROAM" = 1 ]; then
 	printf 'bridge=brhwsim\nokc=1\n' >> "$LOGS/hostapd.conf"
+	[ -n "$STEER" ] && echo bss_transition=1 >> "$LOGS/hostapd.conf"
 	sed -e "s/^interface=.*/interface=$AP2_DEV/" -e 's/^channel=.*/channel=11/' "$LOGS/hostapd.conf" > "$LOGS/hostapd2.conf"
 fi
 start_ap
@@ -461,7 +473,7 @@ linkmode=$(in_ns ip -o link show dev "$STA_DEV" | sed -n 's/.* mode \([A-Z]*\) .
 echo "link mode of the station's interface: $linkmode"
 [ "$OK" = 0 ] || [ "$linkmode" = DORMANT ] || fail "the station's interface is not in link mode dormant"
 
-if [ "$OK" = 1 ] && [ "$ROAM" = 1 ]; then
+if [ "$OK" = 1 ] && [ "$ROAM" = 1 ] && [ -z "$STEER" ]; then
 	echo "=== the first AP fades (-80 dBm), the second one comes near (-30 dBm): the station must roam"
 	rx_rssi "$AP_PHY" -100
 	rx_rssi "$AP2_PHY" -50
@@ -726,6 +738,45 @@ for _ in range(3):
 	if [ "$STATION" = vibesup ]; then
 		grep -q "$unprotected" "$LOGS/station.log" || fail "the station did not report the forged beacon"
 	fi
+fi
+
+if [ "$OK" = 1 ] && [ -n "$STEER" ]; then
+	# The second AP at -50 dBm, the first one at -30 dBm (see rx_rssi):
+	# the station would not roam on its own.
+	rx_rssi "$AP2_PHY" -70
+	target=$(cat "/sys/class/net/$AP2_DEV/address")
+	want_status=0
+	if [ "$STEER" = nowhere ]; then
+		target=02:00:00:00:99:99
+		want_status=7
+	fi
+	echo "=== the first AP asks the station to move to $target"
+	sleep 2 # for a scan that sees the second AP at its new signal
+	# The candidate: BSSID, BSSID Information, operating class 81 (2.4 GHz),
+	# channel 11, PHY type 7 (HT), preference 255.
+	hostapd_cli BSS_TM_REQ "$(sta_addr)" pref=1 "neighbor=$target,0x0000,81,11,7,0301ff"
+	for _ in $(seq 40); do
+		grep -q 'BSS-TM-RESP' "$LOGS/hostapd.log" && break
+		sleep 0.5
+	done
+	grep 'BSS-TM-RESP' "$LOGS/hostapd.log" || true
+	grep -q "BSS-TM-RESP .*status_code=$want_status " "$LOGS/hostapd.log" || fail "the station did not answer with status $want_status"
+	if [ "$STEER" = 1 ]; then
+		roamed=0
+		for _ in $(seq 40); do
+			sudo "$IW" dev "$AP2_DEV" station dump | grep -q 'authorized:.*yes' && roamed=1 && break
+			sleep 0.5
+		done
+		[ "$roamed" = 1 ] || fail "the station did not move to the second AP"
+		CONNECTIONS=2
+		echo "=== the second AP fades (-75 dBm): the station must stay, not roam back"
+		rx_rssi "$AP2_PHY" -95
+		# Long enough for the signal to fall below the threshold,
+		# and for a roaming scan (every 30 s) to find the first AP.
+		sleep 40
+		sudo "$IW" dev "$AP2_DEV" station dump | grep -q 'authorized:.*yes' || fail "the station left the second AP"
+	fi
+	ping_both 3
 fi
 
 n=$(count AP-STA-CONNECTED "$LOGS/hostapd.log")

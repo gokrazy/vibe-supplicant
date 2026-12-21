@@ -222,6 +222,6 @@ Testing runs in three layers:
 
 | Script | Scope | Key assertions |
 |---|---|---|
-| [`_hwsim/matrix.sh`](../_hwsim/matrix.sh) | Radio scenario matrix (WPA2, WPA3, KRACK, SA Query, Wi-Fi 7 RSN Override and beacon protection, roaming, EAP, optional FreeRADIUS) comparing `vibesup`, `firmware-like`, and `wpa_supplicant` | 100% unicast `ping` and broadcast `arping`, exact connection counts, `operstate`, and kernel debugfs keys matching `hostapd` |
+| [`_hwsim/matrix.sh`](../_hwsim/matrix.sh) | Radio scenario matrix (WPA2, WPA3, KRACK, SA Query, Wi-Fi 7 RSN Override and beacon protection, roaming, BTM steering, EAP, optional FreeRADIUS) comparing `vibesup`, `firmware-like`, and `wpa_supplicant` | 100% unicast `ping` and broadcast `arping`, exact connection counts, `operstate`, and kernel debugfs keys matching `hostapd` |
 | [`_hwsim/nm.sh`](../_hwsim/nm.sh) | NetworkManager end-to-end modes (`offer`, `list`, `wpa2`, `wpa2-wrong`, `sae`, `open`, `peap`, `pmf`, `pmf-unprotected`, `swap`) | `nmcli` connect and DHCP, `CurrentAuthMode`, `PskMismatch`, spoofed-deauth SA Queries, and live D-Bus swap |
 | [`_hwsim/parity.sh`](../_hwsim/parity.sh) | Regression gate running all `matrix.sh` scenarios and all `nm.sh` modes against `vibesup` | Fails on any scenario mismatch or dropped packet |

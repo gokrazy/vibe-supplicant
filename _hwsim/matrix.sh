@@ -193,6 +193,10 @@ scenario rsn-override "Wi-Fi 7 AP: PSK in the RSN element, SAE in RSN Override, 
 	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK\nsae_pwe=2\nrsn_override_key_mgmt=SAE\nrsn_override_pairwise=CCMP\nrsn_override_mfp=2\nrsn_override_key_mgmt_2=SAE-EXT-KEY\nrsn_override_pairwise_2=GCMP-256\nrsn_override_mfp_2=2')" SOAK=20
 scenario roam "WPA2-PSK, two APs: the first one fades, the second one comes near" \
 	ROAM=1 WPAS_REFERENCE="$BGSCAN" CANNOT=firmware-like
+scenario steer "WPA2-PSK, two APs: the first one asks the station to move to the second, weaker one (BTM), which then fades" \
+	STEER=1 ONLY=vibesup
+scenario steer-nowhere "WPA2-PSK, two APs: the first one asks the station to move to an AP that is not there (BTM)" \
+	STEER=nowhere ONLY=vibesup
 # WPA2/WPA3-Enterprise, with hostapd's EAP server.
 # The TTLS station has to Nak hostapd's first proposal, PEAP.
 scenario eap-peap "WPA2-Enterprise, PEAP with EAP-MSCHAPv2" EAP=peap $EAP_ROW
