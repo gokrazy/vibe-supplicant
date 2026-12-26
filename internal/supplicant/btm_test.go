@@ -289,7 +289,7 @@ func TestRoamNotBackToSteeredFrom(t *testing.T) {
 func TestFinishedSteered(t *testing.T) {
 	c := &conn{network: &network{}, avoids: make(map[string]time.Time), logf: t.Logf}
 	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
-	c.finished(result{ap: ap, authorized: true, roamTo: testBSS(otherAP, -40), steered: true})
+	c.finished(result{ap: ap, authorized: true, roamTo: &candidate{bss: testBSS(otherAP, -40)}, steered: true})
 	if !bytes.Equal(c.steeredFrom, ap) {
 		t.Errorf("steeredFrom = %v, want %v", c.steeredFrom, ap)
 	}
@@ -297,7 +297,7 @@ func TestFinishedSteered(t *testing.T) {
 	if c.steeredFrom != nil {
 		t.Errorf("steeredFrom = %v after a connection ended, want none", c.steeredFrom)
 	}
-	c.finished(result{ap: ap, authorized: true, roamTo: testBSS(otherAP, -40)})
+	c.finished(result{ap: ap, authorized: true, roamTo: &candidate{bss: testBSS(otherAP, -40)}})
 	if c.steeredFrom != nil {
 		t.Errorf("steeredFrom = %v after roaming on our own, want none", c.steeredFrom)
 	}

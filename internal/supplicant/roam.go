@@ -274,7 +274,7 @@ func (r *roaming) scanEvent(cmd uint8) *roamTo {
 	}
 	if r.steering != nil {
 		if cand := r.steered(bsses, maxAge); cand != nil {
-			return &roamTo{cand: cand, steered: true}
+			return r.roamTo(cand, true, bsses, maxAge)
 		}
 		if !r.weak {
 			return nil // the scan was for the AP's request only
@@ -285,7 +285,18 @@ func (r *roaming) scanEvent(cmd uint8) *roamTo {
 		r.afterScan()
 		return nil
 	}
-	return &roamTo{cand: cand}
+	return r.roamTo(cand, false, bsses, maxAge)
+}
+
+// roamTo ends the session to roam to cand.
+// The next connection remembers the channels of all the network's APs
+// in the scan results (see conn.rememberChannels), not only
+// of those that cand was chosen among: the AP we leave is one of them.
+func (r *roaming) roamTo(cand *candidate, steered bool, bsses []*bss, maxAge time.Duration) *roamTo {
+	if all := r.choose(bsses, maxAge); all != nil {
+		cand.freqs = all.freqs
+	}
+	return &roamTo{cand: cand, steered: steered}
 }
 
 // steer reacts to the AP's BTM request (see btm.go):
@@ -463,16 +474,16 @@ func weaker(n, cur *negotiation) bool { return cur.akm.sae && !n.akm.sae }
 // if we can still connect to it:
 // the driver may be another one by now.
 func (c *conn) roamTarget(can capabilities) *candidate {
-	b := c.roamTo
-	if c.roamTo = nil; b == nil {
+	to := c.roamTo
+	if c.roamTo = nil; to == nil {
 		return nil
 	}
-	n, err := negotiateWith(b, can)
+	n, err := negotiateWith(to.bss, can)
 	if err != nil {
-		c.logf("roaming to %v: %v; scanning instead", b.bssid, err)
+		c.logf("roaming to %v: %v; scanning instead", to.bssid, err)
 		return nil
 	}
-	return &candidate{bss: b, nw: c.network, n: n}
+	return &candidate{bss: to.bss, nw: c.network, n: n, freqs: to.freqs}
 }
 
 // setCQM asks the kernel to report the AP's signal crossing thresholdDBm

@@ -373,7 +373,7 @@ type conn struct {
 	lastN       *negotiation
 	// roamTo is the AP to connect to next, without a scan:
 	// the last connection ended to roam to it (see roam.go).
-	roamTo *bss
+	roamTo *candidate
 	// steeredFrom is the AP that the last connection left
 	// because it asked us to (see roaming.steeredFrom; nil: none).
 	steeredFrom net.HardwareAddr
@@ -543,9 +543,9 @@ type result struct {
 	// and whether we offered one this time.
 	pmksa      *pmksa
 	offeredPMK bool
-	roamTo     *bss   // the connection ended to roam to this AP (see roam.go)
-	steered    bool   // the AP we left asked us to move there
-	freqMHz    uint32 // the AP's channel (0: it is not where the connection ended)
+	roamTo     *candidate // the connection ended to roam to this AP (see roam.go)
+	steered    bool       // the AP we left asked us to move there
+	freqMHz    uint32     // the AP's channel (0: it is not where the connection ended)
 	// others: the scan that found ap found other APs of the network
 	// that did not fail recently.
 	others bool
@@ -842,7 +842,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		res.freqMHz = 0
 	}
 	if rt, ok := errors.AsType[*roamTo](err); ok {
-		res.roamTo, res.steered = rt.cand.bss, rt.steered
+		res.roamTo, res.steered = rt.cand, rt.steered
 	}
 	c.rememberTime(time.Now())
 	res.rekeys = s.rekeys.memory(ap.bssid)

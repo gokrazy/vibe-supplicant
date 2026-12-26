@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -407,7 +409,7 @@ func TestRoamTarget(t *testing.T) {
 		t.Errorf("roamTarget() = %+v without a roam", got)
 	}
 	target := testBSS(otherAP, -40)
-	c.roamTo = target
+	c.roamTo = &candidate{bss: target}
 	got := c.roamTarget(can)
 	if got == nil || got.bss != target || got.n == nil || got.n.akm.name != "PSK" {
 		t.Errorf("roamTarget() = %+v, want the AP, with PSK", got)
@@ -416,9 +418,59 @@ func TestRoamTarget(t *testing.T) {
 		t.Error("the AP to roam to is still set: the next attempt would not scan")
 	}
 	// E.g. a USB stick that came back as one that cannot do as much.
-	c.roamTo = target
+	c.roamTo = &candidate{bss: target}
 	if got := c.roamTarget(capabilities{ciphers: []uint32{cipherCCMP}, noPSK: "for the test"}); got != nil {
 		t.Errorf("roamTarget() = %+v, want none: we cannot connect to it", got)
+	}
+}
+
+// After roaming, the state file has the channels
+// on which the roaming scan saw the network's APs, the new AP's first.
+func TestRoamRemembersChannels(t *testing.T) {
+	at := func(b *bss, freqMHz uint32) *bss {
+		b.freqMHz = freqMHz
+		return b
+	}
+	cur := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	elsewhere := at(testBSS(net.HardwareAddr{2, 0, 0, 0, 0, 9}, -30), 5500)
+	elsewhere.ssid = []byte("other")
+	bsses := []*bss{
+		at(testBSS(cur, -75), 2437),
+		at(testBSS(thirdAP, -80), 5180),
+		at(testBSS(otherAP, -60), 2462),
+		elsewhere,
+	}
+	for _, tt := range []struct {
+		name     string
+		steering *btmRequest
+	}{
+		{name: "on our own"},
+		{name: "as the AP asks", steering: &btmRequest{listed: true, candidates: []btmCandidate{{otherAP, 255}}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nw := &network{ssid: []byte("vibe")}
+			c := &conn{cfg: Config{StateFile: filepath.Join(t.TempDir(), "state.json")}, network: nw, logf: t.Logf}
+			can := capabilities{ciphers: []uint32{cipherCCMP}, psk: true}
+			curAP := &candidate{bss: bsses[0], nw: nw, n: &negotiation{akm: akmPSK}}
+			r := c.newRoaming(nil, curAP, func() capabilities { return can })
+			r.drv = &fakeRoamDriver{drv: &fakeDriver{}, results: bsses}
+			r.weak, r.steering, r.scanning = true, tt.steering, new(newScanWait(time.Now(), true))
+			to := r.scanEvent(unix.NL80211_CMD_NEW_SCAN_RESULTS)
+			if to == nil {
+				t.Fatal("scanEvent() = nil, want to roam")
+			}
+
+			c.finished(result{ap: cur, authorized: true, roamTo: to.cand})
+			c.roamTo = to.cand
+			c.rememberChannels(c.roamTarget(can))
+			_, freqs, err := KnownChannels(c.cfg.StateFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff([]uint32{2462, 2437, 5180}, freqs); diff != "" {
+				t.Errorf("channels mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -426,7 +478,7 @@ func TestRoamTarget(t *testing.T) {
 func TestFinishedRoam(t *testing.T) {
 	c := &conn{network: &network{}, avoids: make(map[string]time.Time), logf: t.Logf}
 	ap := net.HardwareAddr{2, 0, 0, 0, 0, 1}
-	c.finished(result{ap: ap, authorized: true, roamTo: testBSS(otherAP, -40)})
+	c.finished(result{ap: ap, authorized: true, roamTo: &candidate{bss: testBSS(otherAP, -40)}})
 	if len(c.avoids) != 0 {
 		t.Errorf("avoids = %v after roaming, want none", c.avoids)
 	}
