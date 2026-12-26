@@ -244,8 +244,8 @@ and refuses a configuration with a key that it does not know.
   even if a network earlier in the list comes in range.
 - Roaming:
   when the signal falls below -70 dBm, vibesup scans in the background,
-  every 30 s while it stays weak,
-  backing off to every 5 minutes while it finds no better AP,
+  again after 30 s to 5 minutes while it stays weak and there is no better AP,
+  and at once when it falls by another 4 dB,
   and moves to an AP of the same network that is clearly better.
   It leaves the old AP before it joins the new one;
   `IgnoreCarrierLoss=3s` in the `.network` keeps the address over that.

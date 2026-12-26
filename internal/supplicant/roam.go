@@ -24,8 +24,10 @@ import (
 //  1. Once connected, we ask the kernel to tell us
 //     when the AP's signal falls below roamThreshold
 //     (NL80211_CMD_SET_CQM; mac80211 measures the AP's beacons).
-//  2. While it is below, we scan all channels every roamScanInterval,
-//     in the background: mac80211 tells the AP that we are dozing,
+//  2. While it is below, we scan all channels, less and less often
+//     (from roamScanInterval to roamMaxScanInterval),
+//     and at once whenever it falls by another roamHysteresis.
+//     We scan in the background: mac80211 tells the AP that we are dozing,
 //     and comes back to its channel between channels.
 //  3. If another AP of the network has a signal better by roamMinGain,
 //     we end the connection and connect to that AP (break before make).
@@ -51,9 +53,11 @@ const (
 	// from roamThreshold+roamHysteresis.
 	roamHysteresis   = 4 // dB
 	roamScanInterval = 30 * time.Second
-	// Each scan that finds no other AP of the network doubles the interval,
-	// up to roamMaxScanInterval: a device that does not move,
-	// on a network of one AP, need not interrupt its connection every 30 s.
+	// Each scan after which we stay with the AP doubles the interval,
+	// up to roamMaxScanInterval: a device that does not move
+	// need not interrupt its connection every 30 s.
+	// One that moves away from the AP does not wait for the interval:
+	// the kernel reports each further fall of the signal (see roaming.cqm).
 	roamMaxScanInterval = 5 * time.Minute
 	// beaconLossSignal is what we assume for the AP's signal
 	// once its beacons stopped arriving: about the noise floor.
@@ -196,11 +200,15 @@ func (r *roaming) cqm(a attrs) {
 	_, beaconLoss := nested[unix.NL80211_ATTR_CQM_BEACON_LOSS_EVENT]
 	switch {
 	case crossed && event == unix.NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW:
-		if !r.weak {
+		// The kernel reports this again
+		// each time the signal falls by another roamHysteresis.
+		if r.weak {
+			r.logf("roaming: the AP's signal fell further%s: looking for a better AP", level)
+		} else {
 			r.logf("roaming: the AP's signal fell below %d dBm%s: looking for a better AP", r.threshold, level)
 		}
 		r.weak = true
-		if r.scanning == nil && (r.next.IsZero() || !r.nextIsScan) {
+		if r.scanning == nil {
 			r.scan()
 		}
 	case crossed && event == unix.NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH:
@@ -369,8 +377,15 @@ func (r *roaming) answer(status byte, target net.HardwareAddr) {
 	r.steering = nil
 }
 
+// backOff makes the wait for the next scan longer, and returns it.
+func (r *roaming) backOff() time.Duration {
+	r.interval = min(2*cmp.Or(r.interval, roamScanInterval), roamMaxScanInterval)
+	return r.interval
+}
+
 // better returns the best other AP of the network
 // if its signal is better than the current AP's by roamMinGain.
+// Otherwise, we stay, and the next scan can wait longer.
 func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 	current := r.signal
 	var cur *bss // the current AP's scan result, if fresh
@@ -390,28 +405,25 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 		}
 	}
 	if current == 0 {
-		r.interval = min(2*cmp.Or(r.interval, roamScanInterval), roamMaxScanInterval)
-		r.logf("roaming: the signal of the current AP is unknown; next scan in %v", r.interval)
+		r.logf("roaming: the signal of the current AP is unknown; next scan in %v", r.backOff())
 		return nil
 	}
 	cand := r.choose(others, maxAge)
 	if cand == nil {
-		r.interval = min(2*cmp.Or(r.interval, roamScanInterval), roamMaxScanInterval)
-		r.logf("roaming: no other AP of the network (current AP: %d dBm); next scan in %v", current, r.interval)
+		r.logf("roaming: no other AP of the network (current AP: %d dBm); next scan in %v", current, r.backOff())
 		return nil
 	}
-	r.interval = 0
 	// The current AP may be the better choice whatever the signals,
 	// e.g. with SAE against PSK.
 	if cur != nil {
 		if best := r.choose([]*bss{cur, cand.bss}, maxAge); best != nil && bytes.Equal(best.bssid, r.ap) {
-			r.logf("roaming: the current AP is a better choice than the best other one, %v: staying", cand.bssid)
+			r.logf("roaming: the current AP is a better choice than the best other one, %v: staying; next scan in %v", cand.bssid, r.backOff())
 			return nil
 		}
 	}
 	// An AP that failed recently is none to leave a working one for.
 	if got, want := int(cand.signal/100), current+roamMinGain(current); got < want || cand.avoided {
-		r.logf("roaming: the best other AP, %v, has %d dBm, the current one %d dBm: staying", cand.bssid, got, current)
+		r.logf("roaming: the best other AP, %v, has %d dBm, the current one %d dBm: staying; next scan in %v", cand.bssid, got, current, r.backOff())
 		return nil
 	}
 	return cand

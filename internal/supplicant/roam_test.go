@@ -124,7 +124,7 @@ func TestRoam(t *testing.T) {
 		st.wantCalls("scan ended")
 
 		// The signal is still weak: we look again.
-		time.Sleep(roamScanInterval)
+		time.Sleep(2 * roamScanInterval)
 		st.wantCalls(`scan [""]`)
 		rd.results[1] = testBSS(otherAP, -66)
 		st.events <- scanDone
@@ -168,15 +168,43 @@ func TestRoamSignalRecovers(t *testing.T) {
 		time.Sleep(time.Hour)
 		st.wantCalls()
 
-		// The next time, we start over at 30 s… once another AP was there.
+		// The next time, we start over,
+		// and back off just as much with another AP that is no better.
 		rd.results = []*bss{testBSS(st.ap.addr, -75), testBSS(otherAP, -75)}
 		st.events <- signalLow(-75)
-		st.wantCalls(`scan [""]`)
-		st.events <- scanDone
-		st.wantCalls("scan ended")
-		time.Sleep(roamScanInterval)
+		for _, wait := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+			st.wantCalls(`scan [""]`)
+			st.events <- scanDone
+			st.wantCalls("scan ended")
+			time.Sleep(wait - time.Second)
+			st.wantCalls()
+			time.Sleep(time.Second)
+		}
 		st.wantCalls(`scan [""]`)
 		st.leave()
+	})
+}
+
+// Who walks away from the AP does not wait for the next scan:
+// the kernel reports each further fall of the signal.
+func TestRoamSignalFallsFurther(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		rd.results = []*bss{testBSS(st.ap.addr, -72), testBSS(otherAP, -72)}
+		st.events <- signalLow(-72)
+		st.wantCalls(`scan [""]`)
+		// One scan at a time.
+		st.events <- signalLow(-77)
+		st.wantCalls()
+		st.events <- scanDone
+		st.wantCalls("scan ended")
+
+		time.Sleep(time.Second)
+		rd.results = []*bss{testBSS(st.ap.addr, -82), testBSS(otherAP, -65)}
+		st.events <- signalLow(-82)
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
 	})
 }
 
