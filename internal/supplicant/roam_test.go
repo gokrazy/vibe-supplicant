@@ -91,11 +91,15 @@ func strongest(bsses []*bss, maxAge time.Duration) *candidate {
 	return best
 }
 
-// startRoaming runs a session with roaming up to its authorization.
-func startRoaming(t *testing.T) (*sessionTest, *fakeRoamDriver) {
+// startRoaming runs a session with roaming (after changes to it)
+// up to its authorization.
+func startRoaming(t *testing.T, changes ...func(*roaming)) (*sessionTest, *fakeRoamDriver) {
 	st := newSessionTest(t)
 	rd := &fakeRoamDriver{drv: st.drv, events: st.events}
 	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, own: st.ap.sta, probes: [][]byte{{}}, threshold: roamThreshold, choose: strongest}
+	for _, change := range changes {
+		change(st.s.roam)
+	}
 	st.start(t.Context())
 	st.connected()
 	st.frame(st.ap.message1())
@@ -206,6 +210,138 @@ func TestRoamSignalFallsFurther(t *testing.T) {
 		st.events <- scanDone
 		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
 	})
+}
+
+// On 2.4 GHz with a good signal, we look for an AP on 5 or 6 GHz,
+// less and less often, and move to one with a good signal,
+// although it is the weaker one.
+func TestRoamUpward(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		interval time.Duration // what is left of earlier connections
+		waits    []time.Duration
+	}{
+		{name: "after connecting", waits: []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute}},
+		{name: "after a roam to 2.4 GHz", interval: 2 * time.Minute, waits: []time.Duration{2 * time.Minute, 4 * time.Minute, 5 * time.Minute}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st, rd := startRoaming(t, func(r *roaming) {
+					r.upward, r.interval = true, tt.interval
+					r.choose = func(bsses []*bss, maxAge time.Duration) *candidate {
+						for _, b := range bsses {
+							if b.freqMHz >= 5000 && b.signal >= -7200 {
+								return &candidate{bss: b, fast: true}
+							}
+						}
+						return strongest(bsses, maxAge)
+					}
+				})
+				cur := testBSS(st.ap.addr, -40)
+				cur.freqMHz = 2437
+				rd.results = []*bss{cur, testBSS(otherAP, -73)}
+				// The kernel reports a good signal too: we keep looking.
+				st.events <- signalHigh(-40)
+				for _, wait := range tt.waits {
+					time.Sleep(wait - time.Second)
+					st.wantCalls()
+					time.Sleep(time.Second)
+					st.wantCalls(`scan [""]`)
+					st.events <- scanDone
+					st.wantCalls("scan ended")
+				}
+				rd.results[1] = testBSS(otherAP, -72)
+				time.Sleep(roamMaxScanInterval)
+				st.wantCalls(`scan [""]`)
+				st.events <- scanDone
+				st.wantExit("roaming to 02:00:00:00:00:02 (5180 MHz, signal -72 dBm)", causeAP)
+			})
+		})
+	}
+}
+
+// The AP's request to move takes the place of our scan:
+// after declining, we still look for an AP on 5 or 6 GHz.
+func TestRoamUpwardAfterDecline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t, func(r *roaming) { r.upward = true })
+		rd.results = []*bss{testBSS(st.ap.addr, -40)}
+		st.btmRequest(st.ap.addr, btmCandidate{otherAP, 255})
+		st.wantCalls(`scan [""]`)
+		st.events <- scanDone
+		st.wantCalls("scan ended", "frame")
+		time.Sleep(roamScanInterval)
+		st.wantCalls(`scan [""]`)
+		st.leave()
+	})
+}
+
+// Which AP is worth leaving a good one on 2.4 GHz for, with conn.chooseAP.
+func TestRoamUpwardBetter(t *testing.T) {
+	cur := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	on24 := func(b *bss) *bss {
+		b.freqMHz = 2437
+		return b
+	}
+	for _, tt := range []struct {
+		name    string
+		other   *bss
+		curSAE  bool
+		avoid   bool
+		steered bool // the other AP asked us to move here
+		want    bool
+	}{
+		{name: "5 GHz with a good signal", other: testBSS(otherAP, -72), want: true},
+		{name: "5 GHz with a weak signal", other: testBSS(otherAP, -73)},
+		{name: "a stronger one on 2.4 GHz", other: on24(testBSS(otherAP, -30))},
+		{name: "one that failed recently", other: testBSS(otherAP, -50), avoid: true},
+		{name: "one that asked us to move", other: testBSS(otherAP, -50), steered: true},
+		{name: "PSK, and ours has SAE", other: testBSS(otherAP, -50), curSAE: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nw := &network{ssid: []byte("vibe")}
+			c := &conn{network: nw, avoids: make(map[string]time.Time), logf: t.Logf}
+			if tt.avoid {
+				c.avoids[string(otherAP)] = time.Now().Add(time.Minute)
+			}
+			if tt.steered {
+				c.steeredFrom = otherAP
+			}
+			curAP := &candidate{bss: on24(testBSS(cur, -40)), nw: nw, n: &negotiation{akm: akmPSK}}
+			if tt.curSAE {
+				curAP.n = &negotiation{akm: akmSAE}
+			}
+			can := capabilities{ciphers: []uint32{cipherCCMP}, psk: true}
+			r := c.newRoaming(nil, curAP, func() capabilities { return can })
+			if got := r.better([]*bss{curAP.bss, tt.other}, time.Second); (got != nil) != tt.want {
+				t.Errorf("better() = %+v, want an AP: %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Going back and forth between the bands gets slower each time,
+// until a connection does not come from a roam.
+func TestFinishedUpInterval(t *testing.T) {
+	nw := &network{}
+	c := &conn{network: nw, avoids: make(map[string]time.Time), logf: t.Logf}
+	on5 := &candidate{bss: testBSS(otherAP, -70), nw: nw}
+	on24 := &candidate{bss: testBSS(thirdAP, -50), nw: nw}
+	on24.freqMHz = 2437
+	for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		c.finished(result{ap: otherAP, authorized: true, roamTo: on24})
+		if r := c.newRoaming(nil, on24, nil); r.interval != want {
+			t.Errorf("on 2.4 GHz: interval = %v, want %v", r.interval, want)
+		}
+		c.finished(result{ap: thirdAP, authorized: true, roamTo: on5})
+		if r := c.newRoaming(nil, on5, nil); r.interval != 0 {
+			t.Errorf("on 5 GHz: interval = %v, want 0", r.interval)
+		}
+	}
+	c.finished(result{ap: otherAP, authorized: true, lasted: true})
+	if r := c.newRoaming(nil, on24, nil); r.interval != 0 {
+		t.Errorf("after a new connection: interval = %v, want 0", r.interval)
+	}
 }
 
 func TestRoamScanTimeout(t *testing.T) {

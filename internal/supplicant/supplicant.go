@@ -378,8 +378,18 @@ type conn struct {
 	// steeredFrom is the AP that the last connection left
 	// because it asked us to (see roaming.steeredFrom; nil: none).
 	steeredFrom net.HardwareAddr
-	avoids      map[string]time.Time // BSSID → until when to prefer other APs
-	ifindex     int                  // 0: none yet
+	// upInterval is how long the next connection on 2.4 GHz waits
+	// before it looks for an AP on 5 or 6 GHz (0: roamScanInterval).
+	// It grows with each roam to 2.4 GHz, also with connections
+	// on 5 or 6 GHz in between: where the signal there is at the edge,
+	// we must not go back and forth between the bands every 30 s.
+	// A roam comes from a scan of all channels,
+	// so there is no hurry to look again.
+	// Any other connection may come from a scan of a few channels,
+	// and starts over.
+	upInterval time.Duration
+	avoids     map[string]time.Time // BSSID → until when to prefer other APs
+	ifindex    int                  // 0: none yet
 	// rekeys is how the AP of the last connection renewed the group key
 	// (see rekeyWatch).
 	rekeys       rekeyMemory
@@ -620,6 +630,12 @@ func (c *conn) finished(res result) {
 	if res.roamTo != nil && res.steered {
 		c.steeredFrom = res.ap
 	}
+	switch {
+	case res.roamTo == nil:
+		c.upInterval = 0
+	case res.roamTo.freqMHz < 5000:
+		c.upInterval = longer(c.upInterval)
+	}
 	c.lastFreqMHz, c.lastN = 0, nil
 	if res.lasted {
 		c.lastFreqMHz, c.lastN = res.freqMHz, res.n
@@ -839,6 +855,9 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	}
 	res.ap, res.sae, res.freqMHz, res.n, res.others = ap.bssid, ap.n.akm.sae, ap.freqMHz, ap.n, ap.others
 	err = s.run(ctx, events)
+	if s.roam != nil && s.roam.upward {
+		c.upInterval = s.roam.interval
+	}
 	if s.roamed {
 		res.freqMHz = 0
 	}

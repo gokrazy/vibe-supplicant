@@ -35,6 +35,12 @@ import (
 //     With an Enterprise network, we offer it the PMK
 //     of our EAP authentication (see pmksa.go).
 //
+// On 2.4 GHz, we also scan while the signal is good, just as rarely,
+// for an AP on 5 or 6 GHz with a good signal (candidate.fast):
+// we may be on 2.4 GHz only because the scan before the connection
+// was one of a few channels (see KnownChannels),
+// or because the signal on 5 GHz was weak then.
+//
 // The AP may also ask us to move, with a BTM request (see btm.go):
 // we scan, and go where it asks if we find an AP there that we can use
 // (see roaming.steered).
@@ -130,6 +136,9 @@ type roaming struct {
 	// We do not roam back to it while connected here:
 	// it would ask us to move again, and we would go back and forth.
 	steeredFrom net.HardwareAddr
+	// upward: the AP is on 2.4 GHz,
+	// so we also look for one on 5 or 6 GHz while the signal is good.
+	upward bool
 
 	// state
 	weak       bool          // the AP's signal is below the threshold
@@ -137,7 +146,7 @@ type roaming struct {
 	scanning   *scanWait     // the scan that we wait for (nil: none)
 	next       time.Time     // the next scan, or the end of the running one (zero: none)
 	nextIsScan bool          // next starts a scan, rather than giving up on one
-	interval   time.Duration // between scans while weak (0: roamScanInterval)
+	interval   time.Duration // between scans while weak or upward (0: roamScanInterval)
 	steering   *btmRequest   // the AP's request that the scan is for (nil: none)
 }
 
@@ -159,6 +168,7 @@ func (r *roaming) start() error {
 	if err := r.drv.setCQM(int32(r.threshold), roamHysteresis); err != nil {
 		return fmt.Errorf("asking the driver to watch the signal: %w", err)
 	}
+	r.scheduleScan()
 	return nil
 }
 
@@ -231,7 +241,11 @@ func (r *roaming) cqm(a attrs) {
 		if r.weak {
 			r.logf("roaming: the AP's signal is above %d dBm again%s", r.threshold+roamHysteresis, level)
 		}
-		r.weak, r.interval = false, 0
+		r.weak = false
+		if r.upward {
+			return // we keep looking for an AP on 5 or 6 GHz
+		}
+		r.interval = 0
 		if r.nextIsScan {
 			r.next = time.Time{}
 		}
@@ -263,16 +277,22 @@ func (r *roaming) scan() {
 	r.setTimer(scanTimeout, false)
 }
 
-// afterScan schedules the next scan, while the signal is weak.
+// scheduleScan schedules the next scan,
+// while the signal is weak or we are on 2.4 GHz.
+func (r *roaming) scheduleScan() {
+	if r.weak || r.upward {
+		r.setTimer(cmp.Or(r.interval, roamScanInterval), true)
+	}
+}
+
+// afterScan schedules the next scan, if any.
 // A scan that failed finds nothing for the AP's request either.
 func (r *roaming) afterScan() {
 	if r.steering != nil {
 		r.logf("roaming: declining the AP's request to move: the scan failed")
 		r.answer(btmRejectNoCandidates, nil)
 	}
-	if r.weak {
-		r.setTimer(cmp.Or(r.interval, roamScanInterval), true)
-	}
+	r.scheduleScan()
 }
 
 // scanEvent reacts to the end of a scan,
@@ -301,6 +321,7 @@ func (r *roaming) scanEvent(cmd uint8) *roamTo {
 			return r.roamTo(cand, true, bsses, maxAge)
 		}
 		if !r.weak {
+			r.scheduleScan()
 			return nil // the scan was for the AP's request only
 		}
 	}
@@ -393,14 +414,21 @@ func (r *roaming) answer(status byte, target net.HardwareAddr) {
 	r.steering = nil
 }
 
+// longer returns the interval between scans that follows interval.
+func longer(interval time.Duration) time.Duration {
+	return min(2*cmp.Or(interval, roamScanInterval), roamMaxScanInterval)
+}
+
 // backOff makes the wait for the next scan longer, and returns it.
 func (r *roaming) backOff() time.Duration {
-	r.interval = min(2*cmp.Or(r.interval, roamScanInterval), roamMaxScanInterval)
+	r.interval = longer(r.interval)
 	return r.interval
 }
 
 // better returns the best other AP of the network
-// if its signal is better than the current AP's by roamMinGain.
+// if its signal is better than the current AP's by roamMinGain,
+// or if it is on 5 or 6 GHz with a good signal and the current one is not:
+// then the band is the gain.
 // Otherwise, we stay, and the next scan can wait longer.
 func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 	current := r.signal
@@ -437,6 +465,14 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 			return nil
 		}
 	}
+	if r.upward && cand.fast && !cand.avoided {
+		return cand
+	}
+	if r.upward && !r.weak {
+		// Another AP on 2.4 GHz is not worth the interruption.
+		r.logf("roaming: no AP of the network on 5 or 6 GHz with a good signal: staying; next scan in %v", r.backOff())
+		return nil
+	}
 	// An AP that failed recently is none to leave a working one for.
 	if got, want := int(cand.signal/100), current+roamMinGain(current); got < want || cand.avoided {
 		r.logf("roaming: the best other AP, %v, has %d dBm, the current one %d dBm: staying; next scan in %v", cand.bssid, got, current, r.backOff())
@@ -451,13 +487,14 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 // the AP may have disabled transition mode since
 // (see conn.disableTransition).
 func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilities) *roaming {
-	return &roaming{
+	r := &roaming{
 		drv:         nl,
 		logf:        c.logf,
 		ap:          cur.bssid,
 		probes:      [][]byte{cur.nw.probeSSID()},
 		threshold:   c.cfg.roamThresholdOn(cur.freqMHz),
 		steeredFrom: c.steeredFrom,
+		upward:      cur.freqMHz < 5000,
 		choose: func(bsses []*bss, maxAge time.Duration) *candidate {
 			can := canNow()
 			var usable []*bss
@@ -475,6 +512,10 @@ func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilitie
 			return cand
 		},
 	}
+	if r.upward {
+		r.interval = c.upInterval
+	}
+	return r
 }
 
 // weaker reports whether n is weaker security than cur,

@@ -193,6 +193,8 @@ scenario rsn-override "Wi-Fi 7 AP: PSK in the RSN element, SAE in RSN Override, 
 	HOSTAPD_EXTRA="$(printf 'wpa_key_mgmt=WPA-PSK\nsae_pwe=2\nrsn_override_key_mgmt=SAE\nrsn_override_pairwise=CCMP\nrsn_override_mfp=2\nrsn_override_key_mgmt_2=SAE-EXT-KEY\nrsn_override_pairwise_2=GCMP-256\nrsn_override_mfp_2=2')" SOAK=20
 scenario roam "WPA2-PSK, two APs: the first one fades, the second one comes near" \
 	ROAM=1 WPAS_REFERENCE="$BGSCAN" CANNOT=firmware-like
+scenario up "WPA2-PSK, an AP on 2.4 GHz with a strong signal, and one on 5 GHz that comes near: the station moves up" \
+	UP=1 ONLY=vibesup
 scenario steer "WPA2-PSK, two APs: the first one asks the station to move to the second, weaker one (BTM), which then fades" \
 	STEER=1 ONLY=vibesup
 scenario steer-nowhere "WPA2-PSK, two APs: the first one asks the station to move to an AP that is not there (BTM)" \

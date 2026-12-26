@@ -247,6 +247,9 @@ and refuses a configuration with a key that it does not know.
   again after 30 s to 5 minutes while it stays weak and there is no better AP,
   and at once when it falls by another 4 dB,
   and moves to an AP of the same network that is clearly better.
+  On 2.4 GHz, it also scans while the signal is good,
+  30 s after connecting and then less and less often, down to every 5 minutes,
+  and moves to an AP on 5 or 6 GHz from -72 dBm.
   It leaves the old AP before it joins the new one;
   `IgnoreCarrierLoss=3s` in the `.network` keeps the address over that.
 - Airplane mode (rfkill):

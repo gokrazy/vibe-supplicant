@@ -96,6 +96,11 @@
 #                   in the same hostapd, bridged with the first one:
 #                   the first one's signal fades, the second one's rises,
 #                   and the station must roam
+#   UP=1            like ROAM=1, but the second AP is on 5 GHz (channel 36),
+#                   and the first one's signal stays good (-30 dBm):
+#                   once the second one is at -65 dBm,
+#                   the station must move there with its first scan
+#                   for an AP on 5 GHz, 30 s after connecting
 #   STEER=1         like ROAM=1, but the second AP is the weaker one,
 #                   and the first one asks the station to move there
 #                   (BTM request): the station must,
@@ -154,7 +159,8 @@ if [ "$STATION" = vibesup ]; then
 fi
 ROAM=${ROAM:-0}
 STEER=${STEER:-}
-[ -n "$STEER" ] && ROAM=1
+UP=${UP:-0}
+if [ -n "$STEER" ] || [ "$UP" = 1 ]; then ROAM=1; fi
 EAP=${EAP:-}
 # The name is how lock.sh tells the hostapd of a run from any other.
 LOGS=$(mktemp -d --tmpdir vibe-hwsim.XXXXXXXXXX)
@@ -216,19 +222,33 @@ trap cleanup EXIT
 
 STA_RADIO=hwsim1
 [ "$ROAM" = 1 ] && STA_RADIO=hwsim2
-sudo modprobe mac80211_hwsim radios=$((2 + ROAM))
+AP_RADIO=hwsim0
+AP2_RADIO=hwsim1
+REGTEST=0
+if [ "$UP" = 1 ]; then
+	# The rules of the machine's country may let no AP start on 5 GHz.
+	# HWSIM_REGTEST_CUSTOM_WORLD_2 gives the first radio rules that do,
+	# and leaves those of the station's radio alone:
+	# with 6 GHz, its scans would take more than the 15 s that vibesup waits.
+	# Do not set the country instead: it is for the whole machine,
+	# and the next run's scans took more than 15 s after setting it back.
+	REGTEST=6
+	AP_RADIO=hwsim1
+	AP2_RADIO=hwsim0
+fi
+sudo modprobe mac80211_hwsim radios=$((2 + ROAM)) regtest=$REGTEST
 for _ in $(seq 50); do
 	[ -d "/sys/devices/virtual/mac80211_hwsim/$STA_RADIO/ieee80211" ] && break
 	sleep 0.1
 done
 # The radios of mac80211_hwsim, not those of real WiFi cards:
-AP_PHY=$(basename /sys/devices/virtual/mac80211_hwsim/hwsim0/ieee80211/phy*)
+AP_PHY=$(basename "/sys/devices/virtual/mac80211_hwsim/$AP_RADIO/ieee80211/phy"*)
 STA_PHY=$(basename "/sys/devices/virtual/mac80211_hwsim/$STA_RADIO/ieee80211/phy"*)
 AP_DEV=$(ls "/sys/class/ieee80211/$AP_PHY/device/net/")
 AP_DEVS=$AP_DEV
 AP_NET=$AP_DEV # where the AP's address goes
 if [ "$ROAM" = 1 ]; then
-	AP2_PHY=$(basename /sys/devices/virtual/mac80211_hwsim/hwsim1/ieee80211/phy*)
+	AP2_PHY=$(basename "/sys/devices/virtual/mac80211_hwsim/$AP2_RADIO/ieee80211/phy"*)
 	AP2_DEV=$(ls "/sys/class/ieee80211/$AP2_PHY/device/net/")
 	AP_DEVS="$AP_DEV $AP2_DEV"
 	AP_NET=brhwsim
@@ -322,8 +342,13 @@ if [ "$ROAM" = 1 ]; then
 	printf 'bridge=brhwsim\nokc=1\n' >> "$LOGS/hostapd.conf"
 	[ -n "$STEER" ] && echo bss_transition=1 >> "$LOGS/hostapd.conf"
 	sed -e "s/^interface=.*/interface=$AP2_DEV/" -e 's/^channel=.*/channel=11/' "$LOGS/hostapd.conf" > "$LOGS/hostapd2.conf"
+	if [ "$UP" = 1 ]; then
+		printf 'hw_mode=a\nchannel=36\n' >> "$LOGS/hostapd2.conf"
+	fi
 fi
 start_ap
+# On 5 GHz, it would transmit with 30 dBm.
+[ "$UP" = 1 ] && sudo "$IW" dev "$AP2_DEV" set txpower fixed 2000
 sudo ip addr add 10.77.0.1/24 dev "$AP_NET"
 
 # --- The station
@@ -489,7 +514,21 @@ linkmode=$(in_ns ip -o link show dev "$STA_DEV" | sed -n 's/.* mode \([A-Z]*\) .
 echo "link mode of the station's interface: $linkmode"
 [ "$OK" = 0 ] || [ "$linkmode" = DORMANT ] || fail "the station's interface is not in link mode dormant"
 
-if [ "$OK" = 1 ] && [ "$ROAM" = 1 ] && [ -z "$STEER" ]; then
+if [ "$OK" = 1 ] && [ "$UP" = 1 ]; then
+	sudo "$IW" dev "$AP_DEV" station dump | grep -q 'authorized:.*yes' || fail "the station did not connect on 2.4 GHz first"
+	echo "=== the AP on 5 GHz comes near (-65 dBm), the one on 2.4 GHz stays at -30 dBm: the station must move up"
+	rx_rssi "$AP2_PHY" -85
+	roamed=0
+	# The rest of the 30 s, and the scan.
+	for _ in $(seq 90); do
+		sudo "$IW" dev "$AP2_DEV" station dump | grep -q 'authorized:.*yes' && roamed=1 && break
+		sleep 0.5
+	done
+	[ "$roamed" = 1 ] || fail "the station did not move to the AP on 5 GHz"
+	ping_both 3
+	CONNECTIONS=2
+fi
+if [ "$OK" = 1 ] && [ "$ROAM" = 1 ] && [ "$UP" = 0 ] && [ -z "$STEER" ]; then
 	echo "=== the first AP fades (-80 dBm), the second one comes near (-30 dBm): the station must roam"
 	rx_rssi "$AP_PHY" -100
 	rx_rssi "$AP2_PHY" -50
