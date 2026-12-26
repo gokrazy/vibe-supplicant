@@ -95,7 +95,7 @@ func strongest(bsses []*bss, maxAge time.Duration) *candidate {
 func startRoaming(t *testing.T) (*sessionTest, *fakeRoamDriver) {
 	st := newSessionTest(t)
 	rd := &fakeRoamDriver{drv: st.drv, events: st.events}
-	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, own: st.ap.sta, probes: [][]byte{{}}, choose: strongest}
+	st.s.roam = &roaming{drv: rd, logf: t.Logf, ap: st.ap.addr, own: st.ap.sta, probes: [][]byte{{}}, threshold: roamThreshold, choose: strongest}
 	st.start(t.Context())
 	st.connected()
 	st.frame(st.ap.message1())
@@ -331,6 +331,25 @@ func TestRoamBeaconLoss(t *testing.T) {
 		st.events <- scanDone
 		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
 	})
+}
+
+func TestRoamThresholdOn(t *testing.T) {
+	for _, tt := range []struct {
+		configured int
+		freqMHz    uint32
+		want       int
+	}{
+		{0, 2437, -70},
+		{0, 5180, -76},
+		{0, 5955, -76},
+		{-60, 2437, -60},
+		{-60, 5180, -66}, // one setting moves both
+	} {
+		cfg := Config{RoamThreshold: tt.configured}
+		if got := cfg.roamThresholdOn(tt.freqMHz); got != tt.want {
+			t.Errorf("RoamThreshold %d: roamThresholdOn(%d) = %d, want %d", tt.configured, tt.freqMHz, got, tt.want)
+		}
+	}
 }
 
 func TestRoamMinGain(t *testing.T) {

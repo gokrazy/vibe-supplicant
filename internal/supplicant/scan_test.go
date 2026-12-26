@@ -274,7 +274,7 @@ func TestChooseAP(t *testing.T) {
 		}, want: 1, wantLog: "none we can use"},
 		{name: "5 GHz with a good signal, not a stronger AP on 2.4 GHz", bsses: []*bss{
 			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),
-			with(ap(2, -6600), func(b *bss) { b.freqMHz = 5220 }),
+			with(ap(2, -7200), func(b *bss) { b.freqMHz = 5220 }),
 		}, want: 2},
 		{name: "6 GHz with a good signal, not a stronger AP on 2.4 GHz", bsses: []*bss{
 			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),
@@ -282,7 +282,7 @@ func TestChooseAP(t *testing.T) {
 		}, want: 2},
 		{name: "2.4 GHz, not 5 GHz with a weak signal", bsses: []*bss{
 			with(ap(1, -5000), func(b *bss) { b.freqMHz = 2412 }),
-			with(ap(2, -6700), func(b *bss) { b.freqMHz = 5220 }),
+			with(ap(2, -7300), func(b *bss) { b.freqMHz = 5220 }),
 		}, want: 1},
 		{name: "the stronger of two on 5 GHz", bsses: []*bss{
 			with(ap(1, -3100), func(b *bss) { b.freqMHz = 2412 }),

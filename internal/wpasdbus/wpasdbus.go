@@ -57,7 +57,8 @@ type Config struct {
 	// (<interface>-state.json),
 	// and the certificates that NetworkManager hands over.
 	StateDir string
-	// RoamThreshold, if not zero, replaces the supplicant's.
+	// RoamThreshold, if not zero, replaces the supplicant's
+	// (see supplicant.Config.RoamThreshold).
 	RoamThreshold int
 	// NoBeaconProtection is passed on to the supplicant.
 	NoBeaconProtection bool

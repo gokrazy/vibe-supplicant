@@ -22,8 +22,9 @@ import (
 // With the others, it is up to us:
 //
 //  1. Once connected, we ask the kernel to tell us
-//     when the AP's signal falls below roamThreshold
-//     (NL80211_CMD_SET_CQM; mac80211 measures the AP's beacons).
+//     when the AP's signal falls below a threshold
+//     (roamThreshold, on 5 and 6 GHz roamOffset5GHz lower;
+//     NL80211_CMD_SET_CQM; mac80211 measures the AP's beacons).
 //  2. While it is below, we scan all channels, less and less often
 //     (from roamScanInterval to roamMaxScanInterval),
 //     and at once whenever it falls by another roamHysteresis.
@@ -46,11 +47,17 @@ import (
 
 // The threshold and the scan interval are those of NetworkManager's
 // background scan for wpa_supplicant (bgscan "simple:30:-70:86400").
-// The others are arbitrary.
+// The others are arbitrary, except where they say otherwise.
 const (
-	roamThreshold = -70 // dBm
+	roamThreshold = -70 // dBm, on 2.4 GHz
+	// roamOffset5GHz is how much lower the threshold is on 5 and 6 GHz:
+	// with their wider channels, a weaker signal still carries more.
+	// The value is iwd's (RoamThreshold -70, RoamThreshold5G -76).
+	// On a laptop, 5 GHz (40 MHz wide) at -69 dBm downloaded 99 to 101 Mbit/s,
+	// 2.4 GHz (20 MHz wide) at -64 dBm 7 to 10 Mbit/s.
+	roamOffset5GHz = 6 // dB
 	// The kernel reports the signal as above the threshold again
-	// from roamThreshold+roamHysteresis.
+	// from the threshold plus roamHysteresis.
 	roamHysteresis   = 4 // dB
 	roamScanInterval = 30 * time.Second
 	// Each scan after which we stay with the AP doubles the interval,
@@ -63,6 +70,16 @@ const (
 	// once its beacons stopped arriving: about the noise floor.
 	beaconLossSignal = -100 // dBm
 )
+
+// roamThresholdOn returns the signal (dBm) below which
+// we look for a better AP than one on the channel freqMHz.
+func (cfg *Config) roamThresholdOn(freqMHz uint32) int {
+	threshold := cmp.Or(cfg.RoamThreshold, roamThreshold)
+	if freqMHz >= 5000 {
+		threshold -= roamOffset5GHz
+	}
+	return threshold
+}
 
 // roamMinGain is how much better than the current AP's signal (dBm)
 // another AP's needs to be for us to roam to it:
@@ -105,7 +122,7 @@ type roaming struct {
 	ap        net.HardwareAddr
 	own       net.HardwareAddr
 	probes    [][]byte // the SSIDs to probe for (an empty one: the wildcard)
-	threshold int      // dBm (0: roamThreshold)
+	threshold int      // dBm (see Config.roamThresholdOn)
 	// choose returns the best AP of the network among scan results
 	// no older than maxAge, like conn.chooseAP, if any.
 	choose func(bsses []*bss, maxAge time.Duration) *candidate
@@ -139,7 +156,6 @@ func (r *roamTo) Error() string {
 }
 
 func (r *roaming) start() error {
-	r.threshold = cmp.Or(r.threshold, roamThreshold)
 	if err := r.drv.setCQM(int32(r.threshold), roamHysteresis); err != nil {
 		return fmt.Errorf("asking the driver to watch the signal: %w", err)
 	}
@@ -440,7 +456,7 @@ func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilitie
 		logf:        c.logf,
 		ap:          cur.bssid,
 		probes:      [][]byte{cur.nw.probeSSID()},
-		threshold:   c.cfg.RoamThreshold,
+		threshold:   c.cfg.roamThresholdOn(cur.freqMHz),
 		steeredFrom: c.steeredFrom,
 		choose: func(bsses []*bss, maxAge time.Duration) *candidate {
 			can := canNow()

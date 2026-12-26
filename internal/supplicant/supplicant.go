@@ -108,7 +108,8 @@ type Config struct {
 	EAPOLTransport string
 
 	// RoamThreshold is the AP's signal (dBm) below which we look
-	// for a better AP of the network (see roam.go; 0: -70 dBm).
+	// for a better AP of the network (see roam.go; 0: -70 dBm),
+	// for an AP on 2.4 GHz. On 5 and 6 GHz, it is 6 dB lower.
 	// Setting it is only useful for testing.
 	RoamThreshold int
 

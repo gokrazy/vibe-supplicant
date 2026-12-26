@@ -43,7 +43,7 @@ func main() {
 	eapFile := flag.String("eap", "", "JSON file with the EAP settings of a WPA2/WPA3-Enterprise network (see eap.Config), instead of PASSPHRASE")
 	stateFile := flag.String("state-file", "", "remember here which networks disabled WPA3 transition mode")
 	eapol := flag.String("eapol", "", "how to exchange EAPOL frames: nl80211 or packet (default: what the driver supports; for testing)")
-	roamThreshold := flag.Int("roam-threshold", 0, "look for a better AP when the signal is below this many dBm (default: -70; for testing)")
+	roamThreshold := flag.Int("roam-threshold", 0, "look for a better AP when the signal is below this many dBm on 2.4 GHz, and 6 dB lower on 5 and 6 GHz (default: -70, so -76 on 5 and 6 GHz; for testing)")
 	noPTKRekey := flag.Bool("no-ptk-rekey", false, "reconnect when the AP renews the pairwise key, as with drivers that cannot replace it safely (for testing)")
 	noBeaconProt := flag.Bool("no-beacon-protection", false, "do not install the AP's beacon protection key: take any beacon in its name, for an AP whose beacon protection is broken")
 	onDBus := flag.Bool("dbus", false, "serve wpa_supplicant's D-Bus API (fi.w1.wpa_supplicant1) on the system bus, for NetworkManager, instead of joining a network")

@@ -243,7 +243,7 @@ and refuses a configuration with a key that it does not know.
   It stays on that network until the connection is lost,
   even if a network earlier in the list comes in range.
 - Roaming:
-  when the signal falls below -70 dBm, vibesup scans in the background,
+  when the signal falls below -70 dBm (-76 dBm on 5 and 6 GHz), vibesup scans in the background,
   again after 30 s to 5 minutes while it stays weak and there is no better AP,
   and at once when it falls by another 4 dB,
   and moves to an AP of the same network that is clearly better.

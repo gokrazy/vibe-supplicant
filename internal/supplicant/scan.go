@@ -2,7 +2,6 @@ package supplicant
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -385,6 +384,9 @@ type candidate struct {
 //     (see roam.go) over 2.4 GHz:
 //     at a few meters from an AP, 2.4 GHz has the stronger signal,
 //     but less bandwidth, and more neighbours on its channels.
+//     Not 5 or 6 GHz with any signal:
+//     we would join an AP there only to look for a better one right away,
+//     and go back and forth between the bands.
 //     APs that steer clients to the other band refuse us on 2.4 GHz
 //     (status 37, request declined).
 //  4. The strongest signal.
@@ -393,10 +395,7 @@ type candidate struct {
 //     which is why this does not outrank 2 to 4.
 func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
-	usable := 0 // that did not fail recently
-	// The signal (mBm) above which the kernel no longer reports it as weak,
-	// once roaming has seen it fall below the threshold (see roam.go).
-	notWeak := int32(cmp.Or(c.cfg.RoamThreshold, roamThreshold)+roamHysteresis) * 100
+	usable := 0        // that did not fail recently
 	var freqs []uint32 // of the network's APs
 	now := time.Now()
 	of := ""
@@ -424,6 +423,9 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 			c.logf("  %v: %v, skipping", b.bssid, err)
 			continue
 		}
+		// The signal (mBm) above which the kernel no longer reports it as weak,
+		// once roaming has seen it fall below the threshold (see roam.go).
+		notWeak := int32(c.cfg.roamThresholdOn(b.freqMHz)+roamHysteresis) * 100
 		cand := &candidate{
 			bss: b, nw: nw, n: n,
 			avoided: now.Before(c.avoids[string(b.bssid)]),
