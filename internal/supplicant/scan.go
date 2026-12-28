@@ -14,6 +14,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// min6GHz is where the 6 GHz band starts, in MHz: 5 GHz ends below.
+const min6GHz = 5925
+
 // scanTimeout is arbitrary: a scan of all channels takes a few seconds.
 const scanTimeout = 15 * time.Second
 
@@ -175,6 +178,16 @@ func (w *scanWait) over(cmd uint8) bool {
 // a random address is random but for the bits
 // that make it a locally administered unicast address
 // (nl80211_parse_random_mac).
+//
+// APs on 2.4 and 5 GHz name the APs next to them on 6 GHz
+// (Reduced Neighbor Report element).
+// With NL80211_SCAN_FLAG_COLOCATED_6GHZ,
+// the kernel scans 6 GHz last, and has the driver probe for those,
+// besides scanning the preferred scanning channels, every fourth one
+// (cfg80211_scan_6ghz).
+// Without it, iwlwifi misses most APs on 6 GHz.
+// A scan of 6 GHz alone hears no such report,
+// and finds more without the flag.
 func encodeScan(ae *netlink.AttributeEncoder, ssids [][]byte, freqs []uint32, randomAddr bool) {
 	ae.Nested(unix.NL80211_ATTR_SCAN_SSIDS, func(ae *netlink.AttributeEncoder) error {
 		for i, ssid := range ssids {
@@ -182,8 +195,15 @@ func encodeScan(ae *netlink.AttributeEncoder, ssids [][]byte, freqs []uint32, ra
 		}
 		return nil
 	})
+	var flags uint32
 	if randomAddr {
-		ae.Uint32(unix.NL80211_ATTR_SCAN_FLAGS, unix.NL80211_SCAN_FLAG_RANDOM_ADDR)
+		flags |= unix.NL80211_SCAN_FLAG_RANDOM_ADDR
+	}
+	if len(freqs) == 0 || slices.ContainsFunc(freqs, func(f uint32) bool { return f < min6GHz }) {
+		flags |= unix.NL80211_SCAN_FLAG_COLOCATED_6GHZ
+	}
+	if flags != 0 {
+		ae.Uint32(unix.NL80211_ATTR_SCAN_FLAGS, flags)
 	}
 	if len(freqs) == 0 {
 		return

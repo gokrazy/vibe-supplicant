@@ -114,9 +114,6 @@ func TestEncodeScan(t *testing.T) {
 	if diff := cmp.Diff(attrs{1: u32(2437), 2: u32(5180)}, got); diff != "" {
 		t.Errorf("channels mismatch (-want +got):\n%s", diff)
 	}
-	if flags, _ := a.uint32(unix.NL80211_ATTR_SCAN_FLAGS); flags != unix.NL80211_SCAN_FLAG_RANDOM_ADDR {
-		t.Errorf("scan flags %#x, want NL80211_SCAN_FLAG_RANDOM_ADDR", flags)
-	}
 	// The kernel picks the address: one we chose would be ours to vary.
 	for _, attr := range []uint16{unix.NL80211_ATTR_MAC, unix.NL80211_ATTR_MAC_MASK} {
 		if _, ok := a[attr]; ok {
@@ -124,7 +121,7 @@ func TestEncodeScan(t *testing.T) {
 		}
 	}
 
-	// All channels: no list of them; our own address: no flags.
+	// All channels: no list of them.
 	ae = netlink.NewAttributeEncoder()
 	encodeScan(ae, [][]byte{{}}, nil, false)
 	if b, err = ae.Encode(); err != nil {
@@ -136,8 +133,34 @@ func TestEncodeScan(t *testing.T) {
 	if _, ok := a[unix.NL80211_ATTR_SCAN_FREQUENCIES]; ok {
 		t.Error("a list of channels for a scan of all of them")
 	}
-	if _, ok := a[unix.NL80211_ATTR_SCAN_FLAGS]; ok {
-		t.Error("scan flags for a scan from our own address")
+}
+
+// Only APs on 2.4 and 5 GHz tell the kernel where to look on 6 GHz.
+func TestEncodeScanFlags(t *testing.T) {
+	const random, colocated = unix.NL80211_SCAN_FLAG_RANDOM_ADDR, unix.NL80211_SCAN_FLAG_COLOCATED_6GHZ
+	for _, tt := range []struct {
+		name       string
+		freqs      []uint32
+		randomAddr bool
+		want       uint32
+	}{
+		{name: "all channels", want: colocated},
+		{name: "all channels, random address", randomAddr: true, want: random | colocated},
+		{name: "6 GHz and the end of 5 GHz", freqs: []uint32{6135, 5885}, want: colocated},
+		{name: "6 GHz alone", freqs: []uint32{5955, 6135}},
+		{name: "6 GHz alone, random address", freqs: []uint32{6135}, randomAddr: true, want: random},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := parseAttrs(encodeAttrs(t, func(ae *netlink.AttributeEncoder) {
+				encodeScan(ae, [][]byte{{}}, tt.freqs, tt.randomAddr)
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if flags, _ := a.uint32(unix.NL80211_ATTR_SCAN_FLAGS); flags != tt.want {
+				t.Errorf("scan flags %#x, want %#x", flags, tt.want)
+			}
+		})
 	}
 }
 
