@@ -28,10 +28,10 @@ func u32(v uint32) []byte { return binary.NativeEndian.AppendUint32(nil, v) }
 
 func TestParseBSS(t *testing.T) {
 	bssid := net.HardwareAddr{2, 0, 0, 0, 0, 1}
-	marshal := func(ies []byte) []byte {
+	marshalOn := func(freqMHz uint32, ies []byte) []byte {
 		b, err := netlink.MarshalAttributes([]netlink.Attribute{
 			{Type: unix.NL80211_BSS_BSSID, Data: bssid},
-			{Type: unix.NL80211_BSS_FREQUENCY, Data: u32(2437)},
+			{Type: unix.NL80211_BSS_FREQUENCY, Data: u32(freqMHz)},
 			{Type: unix.NL80211_BSS_SIGNAL_MBM, Data: u32(uint32(0x100000000 - 4200))},
 			{Type: unix.NL80211_BSS_SEEN_MS_AGO, Data: u32(1500)},
 			{Type: unix.NL80211_BSS_INFORMATION_ELEMENTS, Data: ies},
@@ -41,6 +41,7 @@ func TestParseBSS(t *testing.T) {
 		}
 		return b
 	}
+	marshal := func(ies []byte) []byte { return marshalOn(2437, ies) }
 	rates := []byte{1, 2, 0x82, 0x84}
 
 	ies := slices.Concat(ssidElement("vibe"), rates, apRSNE)
@@ -90,6 +91,23 @@ func TestParseBSS(t *testing.T) {
 	if got, err := parseBSS(marshal(append(ssidElement("vibe"), ssidElement("other")...))); err == nil {
 		t.Errorf("parseBSS(two SSIDs) = %+v, want an error", got)
 	}
+
+	// The AP's own channel, and that of the scan.
+	for _, tt := range []struct {
+		freqMHz uint32
+		channel byte
+		wantErr bool
+	}{
+		{freqMHz: 2437, channel: 6},
+		{freqMHz: 5180, channel: 36},
+		{freqMHz: 5805, channel: 6, wantErr: true},
+	} {
+		ies := append(ssidElement("vibe"), elemDSSS, 1, tt.channel)
+		if got, err := parseBSS(marshalOn(tt.freqMHz, ies)); (err != nil) != tt.wantErr {
+			t.Errorf("parseBSS(%d MHz, channel %d) = %+v, %v, want error: %v", tt.freqMHz, tt.channel, got, err, tt.wantErr)
+		}
+	}
+
 	if got, err := parseBSS([]byte{4, 0, 1, 0}); err == nil {
 		t.Errorf("parseBSS(no BSSID) = %+v, want an error", got)
 	}

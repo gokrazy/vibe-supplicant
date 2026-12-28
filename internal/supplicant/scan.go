@@ -269,6 +269,13 @@ func parseBSS(nested []byte) (*bss, error) {
 			return nil, fmt.Errorf("scan result for %v with more than one SSID", b.bssid)
 		case e.id == elemSSID:
 			b.ssid = e.body
+		case e.id == elemDSSS && len(e.body) == 1 && e.body[0] <= 14 && b.freqMHz >= 5000:
+			// The driver received the frame on 2.4 GHz
+			// while the scan was moving to or from this channel:
+			// rtw88 does, when it scans while connected on 2.4 GHz.
+			// There is no AP here. APs on 5 GHz leave out the element,
+			// or give their own channel, from 32.
+			return nil, fmt.Errorf("scan result for %v on %d MHz from an AP on channel %d", b.bssid, b.freqMHz, e.body[0])
 		case e.id == elemRSN:
 			b.rsnes = append(b.rsnes, e.raw)
 		case e.id == elemRSNX && b.rsnxe != nil:

@@ -12,6 +12,7 @@ type element struct {
 
 const (
 	elemSSID   = 0
+	elemDSSS   = 3 // DSSS Parameter Set: the channel of an AP on 2.4 GHz
 	elemRSN    = 48
 	elemVendor = 0xdd
 )
