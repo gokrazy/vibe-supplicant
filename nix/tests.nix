@@ -139,6 +139,9 @@ in
           addr = machine.succeed("ip -4 -o addr show wlan1 | awk '{print $4}' | cut -d/ -f1").strip()
           machine.succeed(f"ip netns exec ap ping -c 3 -W 2 {addr}")
 
+      with subtest("vibesup logs the revision it was built from"):
+          machine.succeed("journalctl -u vibesup-nm --no-pager | grep -qE 'vibesup version [0-9a-f]{12}'")
+
       print(machine.succeed("journalctl -u vibesup-nm --no-pager"))
     '';
   };
@@ -195,6 +198,9 @@ in
           )
           addr = machine.succeed("ip -4 -o addr show wlan1 | awk '{print $4}' | cut -d/ -f1").strip()
           machine.succeed(f"ip netns exec ap ping -c 3 -W 2 {addr}")
+
+      with subtest("vibesup logs the revision it was built from"):
+          machine.succeed("journalctl -u vibesup-wlan1 --no-pager | grep -qE 'vibesup version [0-9a-f]{12}'")
 
       print(machine.succeed("journalctl -u vibesup-wlan1 --no-pager"))
     '';

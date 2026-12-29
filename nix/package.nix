@@ -2,11 +2,14 @@
   lib,
   buildGoModule,
   version,
+  vcsMetadata,
 }:
 
 buildGoModule {
   pname = "vibesup";
   inherit version;
+  # For go-vcs-stamping.nix (see flake.nix): src has no revision of its own.
+  inherit vcsMetadata;
 
   src = lib.fileset.toSource {
     root = ../.;

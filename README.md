@@ -136,7 +136,7 @@ services.vibesup = {
 
 ## Verifying and troubleshooting
 
-- `vibesup -version` (or `vibe-supplicant -version`): the git revision the binary was built from; both also log it when they start. Builds with Nix say `<no VCS info>`: there, the store path has the revision.
+- `vibesup -version` (or `vibe-supplicant -version`): the git revision the binary was built from; both also log it when they start.
 - `journalctl -u vibe-supplicant@wlan0 -f` (or `journalctl -u vibesup-nm -f` under NetworkManager): scan results, access point selection, handshakes, and roam events.
 - `iw dev wlan0 link`: active access point Basic Service Set Identifier (BSSID), SSID, signal in `dBm`, and bit rate.
 - `networkctl status wlan0`: operational state (`dormant` until the handshake authorizes the link, `routable` once DHCP finishes).

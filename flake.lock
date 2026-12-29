@@ -18,7 +18,24 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "stapelbergnix": "stapelbergnix"
+      }
+    },
+    "stapelbergnix": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796553327,
+        "narHash": "sha256-mDvWIpUmI1pGY0D+pRTspIpbrP2iB+5UguuGC/0Mx/0=",
+        "owner": "stapelberg",
+        "repo": "nix",
+        "rev": "8a098d20323e56b2cfe22dcc72acca6696cf43bc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "stapelberg",
+        "repo": "nix",
+        "type": "github"
       }
     }
   },
