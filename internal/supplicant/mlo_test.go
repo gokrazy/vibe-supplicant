@@ -46,6 +46,42 @@ func TestParseMLD(t *testing.T) {
 	}
 }
 
+func TestSiblingLinks(t *testing.T) {
+	// entry is an AP's, of the given length.
+	entry := func(size int, params ...byte) []byte {
+		b := make([]byte, size)
+		copy(b[min(size, rnrFullLen)-3:], params)
+		return b
+	}
+	report := func(typ byte, entries ...[]byte) []byte {
+		return slices.Concat([]byte{typ | byte(len(entries)-1)<<4, byte(len(entries[0])), 131, 37}, slices.Concat(entries...))
+	}
+	link1, link2 := entry(16, 0, 1, 0), entry(16, 0, 0xf2, 0)
+	for _, tt := range []struct {
+		name string
+		body []byte
+		want uint16
+	}{
+		{"one per channel", slices.Concat(report(0, link1), report(0, link2)), 1<<1 | 1<<2},
+		{"two on one channel", report(0, link1, link2), 1<<1 | 1<<2},
+		{"another MLD on the same channel", report(0, entry(16, 1, 1, 0), link2), 1 << 2},
+		{"only the MLD parameters", report(0, entry(10, 0, 1, 0)), 1 << 1},
+		{"longer than we know", report(0, entry(18, 0, 1, 0)), 1 << 1},
+		{"without MLD parameters, then with", slices.Concat(report(0, make([]byte, 13)), report(0, link1)), 1 << 1},
+		{"another type", report(1, link1), 0},
+		{"reserved link ID", report(0, entry(16, 0, 15, 0)), 0},
+		{"truncated", report(0, link1, link2)[:4+31], 0},
+		{"empty entries", []byte{0xf0, 0, 131, 37}, 0},
+		{"empty", nil, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := siblingLinks(element{id: elemReducedNeighborReport, body: tt.body}); got != tt.want {
+				t.Errorf("siblingLinks() = %#b, want %#b", got, tt.want)
+			}
+		})
+	}
+}
+
 // The key data of a message 3/4 of hostapd 2.12
 // to a station that associated on link 0 of two.
 func TestParseKeyDataHostapdMLO(t *testing.T) {

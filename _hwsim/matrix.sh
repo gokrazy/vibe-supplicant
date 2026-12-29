@@ -191,6 +191,8 @@ scenario beacon-prot-off "the same AP, 20 s of rekeys, the station told not to u
 	HOSTAPD_EXTRA="$(printf '%s\nbeacon_prot=1' "$EXTKEY")" SOAK=20 NO_BEACON_PROT=1 ONLY=vibesup
 scenario mlo "Wi-Fi 7 AP MLD with links on 2.4 and 5 GHz, SAE-EXT-KEY, GCMP-256 and beacon protection, 20 s of rekeys" \
 	MLO=1 HOSTAPD_EXTRA="$(printf '%s\nbeacon_prot=1' "$EXTKEY")" SOAK=20 ONLY=vibesup
+scenario mlo-partial-scan "the same AP; when the station starts, the scan results have only the link on 2.4 GHz" \
+	MLO=1 HOSTAPD_EXTRA="$EXTKEY" PARTIAL_SCAN=1 ONLY=vibesup
 scenario mlo-saquery "the same AP; a spoofed deauthentication on one link, then the AP forgets the station" \
 	MLO=1 HOSTAPD_EXTRA="$EXTKEY" SAQUERY=1 ONLY=vibesup
 scenario rsn-override "Wi-Fi 7 AP: PSK in the RSN element, SAE in RSN Override, SAE-EXT-KEY with GCMP-256 in RSN Override 2; 20 s of rekeys" \

@@ -913,8 +913,10 @@ func (c *conn) ended(res result, err error) {
 // An AP of another network on the channel says nothing
 // about the networks before it in Config.Networks:
 // their APs may be on other channels.
-// Likewise, from the fresh results, only an AP of the first network:
-// they may come from a scan of a few channels.
+// Likewise, from the fresh results, only an AP of the first network,
+// and an AP MLD only with all of its links:
+// they may come from a scan of a few channels,
+// or from one that is still running (NetworkManager does not wait for it).
 //
 // An AP of the same network with weaker security than that connection's
 // (see weaker) is no reason to stop looking:
@@ -939,6 +941,8 @@ func (c *conn) findAP(ctx context.Context, fresh func() (*candidate, error), sca
 			c.logf("%v: another network (SSID %q) than the first one", ap.bssid, ap.nw.ssid)
 		case c.shortOf(ap) != "":
 			c.logf("%v: %s", ap.bssid, c.shortOf(ap))
+		case ap.missingLinks() > 0:
+			c.logf("%v: its AP MLD has %d more links", ap.bssid, ap.missingLinks())
 		default:
 			return ap, nil
 		}

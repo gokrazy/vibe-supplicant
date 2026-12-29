@@ -235,6 +235,11 @@ func FuzzParseBSS(f *testing.F) {
 		ae.Bytes(unix.NL80211_BSS_BSSID, []byte{2, 0, 0, 0, 0, 0})
 		ae.Bytes(unix.NL80211_BSS_BEACON_IES, slices.Concat(ssidElement("test"), wifi7.rsne, wifi7.rsne2, wifi7.rsnxe))
 	}))
+	f.Add(encodeAttrs(f, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.NL80211_BSS_BSSID, []byte{2, 0, 0, 0, 0, 0})
+		rnr := append([]byte{elemReducedNeighborReport, 4 + rnrFullLen, 0, rnrFullLen, 131, 37}, make([]byte, rnrFullLen)...)
+		ae.Bytes(unix.NL80211_BSS_INFORMATION_ELEMENTS, slices.Concat(ssidElement("test"), apRSNE, rnr))
+	}))
 	f.Fuzz(func(t *testing.T, nested []byte) {
 		b, err := parseBSS(nested)
 		if err != nil {

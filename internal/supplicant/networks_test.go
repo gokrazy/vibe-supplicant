@@ -289,6 +289,9 @@ func TestFindAP(t *testing.T) {
 	found := &candidate{bss: testBSS(otherAP, -40), nw: home, n: withSAE}
 	evilTwin := &candidate{bss: testBSS(otherAP, -20), nw: home, n: withPSK}
 	atWork := &candidate{bss: testBSS(otherAP, -30), nw: work, n: withSAE}
+	linkBSS := testBSS(otherAP, -30)
+	linkBSS.mld, linkBSS.siblings = &mld{otherAP, 0}, 1<<1|1<<2
+	oneLink := &candidate{bss: linkBSS, nw: home, n: withSAE, links: []*bss{linkBSS}}
 	for _, tt := range []struct {
 		name      string
 		last      []uint32
@@ -335,6 +338,17 @@ func TestFindAP(t *testing.T) {
 			wantLog: []string{
 				`looking for SSID "home" in the scan results of the last 15s`,
 				`02:00:00:00:00:02: failed recently`,
+				`scanning for SSID "home"`,
+			},
+		},
+		{
+			// NetworkManager's scan is still running.
+			name:      "fresh scan results without all links of an AP MLD",
+			fresh:     oneLink,
+			wantScans: [][]uint32{nil},
+			wantLog: []string{
+				`looking for SSID "home" in the scan results of the last 15s`,
+				`02:00:00:00:00:02: its AP MLD has 2 more links`,
 				`scanning for SSID "home"`,
 			},
 		},

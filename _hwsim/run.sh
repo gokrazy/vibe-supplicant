@@ -471,7 +471,7 @@ start_station() {
 	esac
 }
 if [ "$PARTIAL_SCAN" = 1 ]; then
-	echo "=== a scan of 2437 MHz only: the station finds one link of the AP in the fresh results"
+	echo "=== a scan of 2437 MHz only: the scan results have one link of the AP: the station must look for the other one"
 	in_ns ip link set "$STA_DEV" up
 	in_ns "$IW" dev "$STA_DEV" scan freq 2437 | grep -E '^BSS|freq:'
 fi
@@ -537,17 +537,7 @@ echo "link mode of the station's interface: $linkmode"
 if [ "$MLO" = 1 ]; then
 	echo "=== the links of the connection"
 	in_ns "$IW" dev "$STA_DEV" link | grep -E 'Link [0-9]+ BSSID|freq:' || true
-	links() { in_ns "$IW" dev "$STA_DEV" link | grep -cE 'Link [0-9]+ BSSID' || true; }
-	if [ "$PARTIAL_SCAN" = 1 ]; then
-		# The scan 30 s after connecting must find the other link.
-		for _ in $(seq 90); do
-			[ "$(links)" = 2 ] && break
-			sleep 0.5
-		done
-		wait_authorized 10
-		ping_both 3
-	fi
-	links=$(links)
+	links=$(in_ns "$IW" dev "$STA_DEV" link | grep -cE 'Link [0-9]+ BSSID' || true)
 	[ "$STATION" != vibesup ] || [ "$links" = 2 ] || fail "$links links, want 2"
 fi
 if [ "$OK" = 1 ] && [ "$UP" = 1 ]; then

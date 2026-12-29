@@ -241,7 +241,8 @@ type bss struct {
 	rsnxe      []byte   // RSN extension element (nil: none)
 	// The RSN override elements (see override.go).
 	overrides overrides
-	mld       *mld // the AP MLD that the AP is part of (nil: none, see mlo.go)
+	mld       *mld   // the AP MLD that the AP is part of (nil: none, see mlo.go)
+	siblings  uint16 // the link IDs of its other links, as the AP says (see siblingLinks)
 }
 
 // scanResults returns the kernel's scan results for our interface,
@@ -304,6 +305,8 @@ func parseBSS(nested []byte) (*bss, error) {
 			b.rsnxe = e.raw
 		case e.id == elemExtension && b.mld == nil:
 			b.mld = parseMLD(e)
+		case e.id == elemReducedNeighborReport:
+			b.siblings |= siblingLinks(e)
 		case e.id == elemVendor:
 			if err := b.overrides.add(e); err != nil {
 				return nil, fmt.Errorf("scan result for %v with %w", b.bssid, err)

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"slices"
 	"strings"
@@ -59,6 +60,65 @@ func parseMLD(e element) *mld {
 		return nil
 	}
 	return m
+}
+
+// Neighbor AP Information in a Reduced Neighbor Report element
+// (IEEE 802.11be, 9.4.2.168).
+const (
+	elemReducedNeighborReport = 201
+	// Each AP's entry ends with the MLD Parameters
+	// if it has one of these lengths, or is longer than the second:
+	// offset (1), BSSID (6), MLD Parameters (3); or with
+	// short SSID (4), BSS Parameters (1) and 20 MHz PSD (1) before those.
+	rnrMLDLen, rnrFullLen = 10, 16
+)
+
+// siblingLinks returns the link IDs (as a bit mask)
+// of the other links of the AP MLD
+// that an AP's Reduced Neighbor Report element lists:
+// those with the MLD ID 0, which is the AP's own MLD.
+func siblingLinks(e element) uint16 {
+	var links uint16
+	for b := e.body; len(b) >= 4; {
+		// TBTT Information Header: type (bits 0 and 1), count - 1 (4 to 7), length (8 to 15).
+		// Then the operating class, the channel, and the entries.
+		count, size, typ := int(b[0]>>4)+1, int(b[1]), b[0]&3
+		b = b[4:]
+		if len(b) < count*size {
+			break
+		}
+		entries := b[:count*size]
+		b = b[count*size:]
+		params := size - 3
+		switch {
+		case typ != 0:
+			continue
+		case size > rnrFullLen:
+			params = rnrFullLen - 3
+		case size != rnrMLDLen && size != rnrFullLen:
+			continue
+		}
+		for ; len(entries) > 0; entries = entries[size:] {
+			id, link := entries[params], entries[params+1]&0xf
+			if id == 0 && link <= maxLinkID {
+				links |= 1 << link
+			}
+		}
+	}
+	return links
+}
+
+// missingLinks returns how many links of the AP MLD that we would join
+// (0: without MLO) the scan did not find, or we cannot use.
+func (c *candidate) missingLinks() int {
+	if c.links == nil {
+		return 0
+	}
+	missing := c.siblings
+	for _, b := range c.links {
+		missing &^= 1 << b.mld.link
+	}
+	return bits.OnesCount16(missing)
 }
 
 // addr is the address by which we know the AP:
