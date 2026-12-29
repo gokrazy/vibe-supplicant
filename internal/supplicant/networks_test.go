@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -290,7 +291,7 @@ func TestFindAP(t *testing.T) {
 	atWork := &candidate{bss: testBSS(otherAP, -30), nw: work, n: withSAE}
 	for _, tt := range []struct {
 		name      string
-		last      uint32
+		last      []uint32
 		lastN     *negotiation
 		lastNet   *network // of the last connection (nil: home)
 		nets      []*network
@@ -340,20 +341,20 @@ func TestFindAP(t *testing.T) {
 		{
 			// They have the AP that we lost, which may be gone.
 			name:      "not the fresh scan results after a connection that lasted",
-			last:      2437,
+			last:      []uint32{2437},
 			fresh:     evilTwin,
 			wantScans: [][]uint32{{2437}},
 			wantLog:   []string{`scanning for SSID "home" on 2437 MHz, the channel of the last connection`},
 		},
 		{
 			name:      "the AP is still there",
-			last:      2437,
+			last:      []uint32{2437},
 			wantScans: [][]uint32{{2437}},
 			wantLog:   []string{`scanning for SSID "home" on 2437 MHz, the channel of the last connection`},
 		},
 		{
 			name:      "the AP moved",
-			last:      2437,
+			last:      []uint32{2437},
 			onLast:    errors.New("no AP with the SSID found"),
 			wantScans: [][]uint32{{2437}, nil},
 			wantLog: []string{
@@ -366,7 +367,7 @@ func TestFindAP(t *testing.T) {
 			// Jam the AP, send beacons with PSK alone on its channel:
 			// the network's AP with SAE is on another one.
 			name:      "only an AP with weaker security",
-			last:      2437,
+			last:      []uint32{2437},
 			lastN:     withSAE,
 			onLastAP:  evilTwin,
 			wantScans: [][]uint32{{2437}, nil},
@@ -378,7 +379,7 @@ func TestFindAP(t *testing.T) {
 		},
 		{
 			name:      "the same security as before",
-			last:      2437,
+			last:      []uint32{2437},
 			lastN:     withPSK,
 			onLastAP:  evilTwin,
 			wantScans: [][]uint32{{2437}},
@@ -388,7 +389,7 @@ func TestFindAP(t *testing.T) {
 		{
 			// The network that comes first may have an AP on another channel.
 			name:      "only an AP of another network",
-			last:      2437,
+			last:      []uint32{2437},
 			nets:      []*network{home, work},
 			onLastAP:  atWork,
 			wantScans: [][]uint32{{2437}, nil},
@@ -401,7 +402,7 @@ func TestFindAP(t *testing.T) {
 		{
 			// Also when it comes first: one rule, and the scan costs little.
 			name:      "only an AP of a network that comes first",
-			last:      2437,
+			last:      []uint32{2437},
 			lastNet:   work,
 			nets:      []*network{home, work},
 			wantScans: [][]uint32{{2437}, nil},
@@ -415,7 +416,7 @@ func TestFindAP(t *testing.T) {
 			// The AP of the last connection is gone; another one of the
 			// network on its channel failed a minute ago.
 			name:      "only an AP that failed recently",
-			last:      2437,
+			last:      []uint32{2437},
 			onLastAP:  &candidate{bss: testBSS(otherAP, -50), nw: home, n: withSAE, avoided: true},
 			wantScans: [][]uint32{{2437}, nil},
 			wantLog: []string{
@@ -437,11 +438,11 @@ func TestFindAP(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var log []string
 			c := &conn{
-				nets:        tt.nets,
-				network:     home,
-				lastFreqMHz: tt.last,
-				lastN:       tt.lastN,
-				logf:        func(format string, v ...any) { log = append(log, fmt.Sprintf(format, v...)) },
+				nets:      tt.nets,
+				network:   home,
+				lastFreqs: tt.last,
+				lastN:     tt.lastN,
+				logf:      func(format string, v ...any) { log = append(log, fmt.Sprintf(format, v...)) },
 			}
 			if c.nets == nil {
 				c.nets = []*network{home}
@@ -489,7 +490,7 @@ func TestFindAP(t *testing.T) {
 // A scan that Run's end cut short is not followed by another.
 func TestFindAPCanceled(t *testing.T) {
 	home := &network{ssid: []byte("home")}
-	c := &conn{nets: []*network{home}, network: home, lastFreqMHz: 2437, logf: t.Logf}
+	c := &conn{nets: []*network{home}, network: home, lastFreqs: []uint32{2437}, logf: t.Logf}
 	ctx, cancel := context.WithCancel(t.Context())
 	scans := 0
 	_, err := c.findAP(ctx, nil, func([]uint32) (*candidate, error) {
@@ -508,17 +509,17 @@ func TestFinishedLastChannel(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		res  result
-		want uint32
+		want []uint32
 	}{
-		{"a connection that lasted", result{ap: ap, authorized: true, lasted: true, freqMHz: 2437}, 2437},
-		{"a failed attempt", result{ap: ap, freqMHz: 2437}, 0},
-		{"a connection that the driver moved to another AP", result{ap: ap, authorized: true, lasted: true}, 0},
+		{"a connection that lasted", result{ap: ap, authorized: true, lasted: true, freqs: []uint32{2437}}, []uint32{2437}},
+		{"a failed attempt", result{ap: ap, freqs: []uint32{2437}}, nil},
+		{"a connection that the driver moved to another AP", result{ap: ap, authorized: true, lasted: true}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &conn{network: &network{}, avoids: make(map[string]time.Time), lastFreqMHz: 5180, logf: t.Logf}
+			c := &conn{network: &network{}, avoids: make(map[string]time.Time), lastFreqs: []uint32{5180}, logf: t.Logf}
 			c.finished(tt.res)
-			if c.lastFreqMHz != tt.want {
-				t.Errorf("lastFreqMHz = %d, want %d", c.lastFreqMHz, tt.want)
+			if !slices.Equal(c.lastFreqs, tt.want) {
+				t.Errorf("lastFreqs = %d, want %d", c.lastFreqs, tt.want)
 			}
 		})
 	}

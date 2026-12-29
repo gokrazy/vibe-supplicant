@@ -221,6 +221,7 @@ type wiphyInfo struct {
 	// extCapa is the body of the Extended Capabilities element
 	// that the kernel would send for the driver (see extCapaElement).
 	extCapa []byte
+	mlo     bool // the driver can do MLO (see mlo.go)
 }
 
 // canSAE reports whether we can authenticate with SAE:
@@ -319,6 +320,9 @@ func (w *wiphyInfo) add(a attrs) error {
 	}
 	if b, ok := a[unix.NL80211_ATTR_EXT_CAPA]; ok {
 		w.extCapa = b
+	}
+	if _, ok := a[unix.NL80211_ATTR_MLO_SUPPORT]; ok {
+		w.mlo = true
 	}
 	if b := a[unix.NL80211_ATTR_MAX_NUM_SCAN_SSIDS]; len(b) == 1 {
 		w.maxScanSSIDs = int(b[0])
@@ -504,8 +508,23 @@ func (nl *nl80211) connect(j *joining) error {
 func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
 	ae.Flag(unix.NL80211_ATTR_SOCKET_OWNER, true)
 	ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
-	ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
-	ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+	if j.links == nil {
+		ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
+		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+	} else {
+		j.encodeMLD(ae)
+		ae.Nested(unix.NL80211_ATTR_MLO_LINKS, func(ae *netlink.AttributeEncoder) error {
+			for i, b := range j.links {
+				ae.Nested(uint16(i+1), func(ae *netlink.AttributeEncoder) error {
+					ae.Uint8(unix.NL80211_ATTR_MLO_LINK_ID, b.mld.link)
+					ae.Bytes(unix.NL80211_ATTR_MAC, b.bssid)
+					ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, b.freqMHz)
+					return nil
+				})
+			}
+			return nil
+		})
+	}
 	// With SAE in firmware or by us for the firmware,
 	// WPA version 3, like wpa_supplicant (nl80211_connect_common):
 	// with version 2, brcmfmac sets the firmware of some chips up for WPA2
@@ -527,6 +546,12 @@ func (j *joining) encodeAssociation(ae *netlink.AttributeEncoder) {
 	ae.Flag(unix.NL80211_ATTR_CONTROL_PORT_OVER_NL80211, j.overNL80211)
 }
 
+// encodeMLD names the AP MLD and the link on which we join it.
+func (j *joining) encodeMLD(ae *netlink.AttributeEncoder) {
+	ae.Bytes(unix.NL80211_ATTR_MLD_ADDR, j.mld.addr)
+	ae.Uint8(unix.NL80211_ATTR_MLO_LINK_ID, j.mld.link)
+}
+
 // authenticate sends an SAE authentication frame to the AP;
 // body is what follows the algorithm number.
 // The kernel reports the AP's frames as NL80211_CMD_AUTHENTICATE events,
@@ -540,6 +565,9 @@ func (nl *nl80211) authenticate(j *joining, body []byte) error {
 		ae.Bytes(unix.NL80211_ATTR_SSID, j.ssid)
 		ae.Bytes(unix.NL80211_ATTR_MAC, j.bssid)
 		ae.Uint32(unix.NL80211_ATTR_WIPHY_FREQ, j.freqMHz)
+		if j.links != nil {
+			j.encodeMLD(ae)
+		}
 		ae.Uint32(unix.NL80211_ATTR_AUTH_TYPE, unix.NL80211_AUTHTYPE_SAE)
 		ae.Bytes(unix.NL80211_ATTR_AUTH_DATA, body)
 	})
@@ -612,6 +640,9 @@ func (nl *nl80211) installPairwiseKey(ap net.HardwareAddr, cipher uint32, tk []b
 // our own broadcast frames go to the AP, under the pairwise key.
 func (nl *nl80211) installGroupKey(cipher uint32, g *groupKey) error {
 	return nl.command(unix.NL80211_CMD_NEW_KEY, func(ae *netlink.AttributeEncoder) {
+		if g.link != nil {
+			ae.Uint8(unix.NL80211_ATTR_MLO_LINK_ID, *g.link)
+		}
 		ae.Nested(unix.NL80211_ATTR_KEY, func(ae *netlink.AttributeEncoder) error {
 			ae.Uint32(unix.NL80211_KEY_TYPE, unix.NL80211_KEYTYPE_GROUP)
 			ae.Uint32(unix.NL80211_KEY_CIPHER, cipher)

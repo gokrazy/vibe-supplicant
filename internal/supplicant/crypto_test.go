@@ -314,7 +314,7 @@ func TestRecordedHandshake(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h := &handshake{akm: n.akm, ciphers: n.ciphers, pmk: unhex(t, r.pmk), aa: r.aa, spa: r.spa, rsne: n.own, apRSNE: apRSNE, mfp: n.mfp}
+			h := &handshake{akm: n.akm, ciphers: n.ciphers, pmk: unhex(t, r.pmk), aa: r.aa, spa: r.spa, rsne: n.own, apLink: apLink{apRSNE: apRSNE}, mfp: n.mfp}
 			h.snonce, h.haveSNonce = recorded(t, r.msg2).Nonce, true
 			kck := &ptk{akm: r.akm, kck: unhex(t, r.kck)}
 			check := func(name string, got []byte, wantHex string) {

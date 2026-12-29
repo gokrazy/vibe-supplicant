@@ -110,6 +110,9 @@
 #   STEER=nowhere   the same, but the first AP asks the station to move
 #                   to an AP that is not there:
 #                   the station must decline, and stay
+#   MLO=1           the AP is an AP MLD (Wi-Fi 7) with two links,
+#                   on 2.4 GHz (channel 6) and 5 GHz (channel 36):
+#                   with STATION=vibesup, expect a connection over both
 #   EAP=peap|ttls|ttls-pap|tls|tls12
 #                   WPA2-Enterprise with hostapd's own EAP server
 #                   and certificates made for the run.
@@ -161,6 +164,7 @@ ROAM=${ROAM:-0}
 STEER=${STEER:-}
 UP=${UP:-0}
 if [ -n "$STEER" ] || [ "$UP" = 1 ]; then ROAM=1; fi
+MLO=${MLO:-0}
 EAP=${EAP:-}
 # The name is how lock.sh tells the hostapd of a run from any other.
 LOGS=$(mktemp -d --tmpdir vibe-hwsim.XXXXXXXXXX)
@@ -221,7 +225,7 @@ cleanup() {
 trap cleanup EXIT
 
 STA_RADIO=hwsim1
-[ "$ROAM" = 1 ] && STA_RADIO=hwsim2
+[ "$((ROAM + MLO))" = 1 ] && STA_RADIO=hwsim2
 AP_RADIO=hwsim0
 AP2_RADIO=hwsim1
 REGTEST=0
@@ -236,7 +240,10 @@ if [ "$UP" = 1 ]; then
 	AP_RADIO=hwsim1
 	AP2_RADIO=hwsim0
 fi
-sudo modprobe mac80211_hwsim radios=$((2 + ROAM)) regtest=$REGTEST
+# For the AP's link on 5 GHz, see above.
+# The second radio's rules have no 5 GHz: the station is the third one.
+[ "$MLO" = 1 ] && REGTEST=6
+sudo modprobe mac80211_hwsim radios=$((2 + ROAM + MLO)) regtest=$REGTEST mlo=$MLO
 for _ in $(seq 50); do
 	[ -d "/sys/devices/virtual/mac80211_hwsim/$STA_RADIO/ieee80211" ] && break
 	sleep 0.1
@@ -281,10 +288,11 @@ start_ap() {
 	enabled=$(count AP-ENABLED "$LOGS/hostapd.log")
 	# -d -K: log the keys hostapd derives and chooses, for the check of the keys below.
 	# With ROAM=1, both APs in one hostapd: only then do they share PMKs.
-	sudo "$HOSTAPD" -t -d -K "$LOGS/hostapd.conf" $([ "$ROAM" = 1 ] && echo "$LOGS/hostapd2.conf") >> "$LOGS/hostapd.log" 2>&1 &
+	# With MLO=1, the second configuration is the second link.
+	sudo "$HOSTAPD" -t -d -K "$LOGS/hostapd.conf" $([ "$((ROAM + MLO))" = 1 ] && echo "$LOGS/hostapd2.conf") >> "$LOGS/hostapd.log" 2>&1 &
 	HOSTAPD_PID=$!
 	for _ in $(seq 100); do
-		[ "$(count AP-ENABLED "$LOGS/hostapd.log")" -gt "$((enabled + ROAM))" ] && return
+		[ "$(count AP-ENABLED "$LOGS/hostapd.log")" -gt "$((enabled + ROAM + MLO))" ] && return
 		# hostapd exits if it cannot create the AP.
 		sudo kill -0 "$HOSTAPD_PID" 2>/dev/null || break
 		sleep 0.1
@@ -345,6 +353,10 @@ if [ "$ROAM" = 1 ]; then
 	if [ "$UP" = 1 ]; then
 		printf 'hw_mode=a\nchannel=36\n' >> "$LOGS/hostapd2.conf"
 	fi
+fi
+if [ "$MLO" = 1 ]; then
+	printf 'ieee80211n=1\nieee80211ac=1\nieee80211ax=1\nieee80211be=1\nmld_ap=1\n' >> "$LOGS/hostapd.conf"
+	{ cat "$LOGS/hostapd.conf"; printf 'hw_mode=a\nchannel=36\n'; } > "$LOGS/hostapd2.conf"
 fi
 start_ap
 # On 5 GHz, it would transmit with 30 dBm.
@@ -514,6 +526,12 @@ linkmode=$(in_ns ip -o link show dev "$STA_DEV" | sed -n 's/.* mode \([A-Z]*\) .
 echo "link mode of the station's interface: $linkmode"
 [ "$OK" = 0 ] || [ "$linkmode" = DORMANT ] || fail "the station's interface is not in link mode dormant"
 
+if [ "$MLO" = 1 ]; then
+	echo "=== the links of the connection"
+	in_ns "$IW" dev "$STA_DEV" link | grep -E 'Link [0-9]+ BSSID|freq:' || true
+	links=$(in_ns "$IW" dev "$STA_DEV" link | grep -cE 'Link [0-9]+ BSSID' || true)
+	[ "$STATION" != vibesup ] || [ "$links" = 2 ] || fail "$links links, want 2"
+fi
 if [ "$OK" = 1 ] && [ "$UP" = 1 ]; then
 	sudo "$IW" dev "$AP_DEV" station dump | grep -q 'authorized:.*yes' || fail "the station did not connect on 2.4 GHz first"
 	echo "=== the AP on 5 GHz comes near (-65 dBm), the one on 2.4 GHz stays at -30 dBm: the station must move up"
@@ -836,7 +854,8 @@ if [ "$OK" = 1 ] && [ -n "$STEER" ]; then
 	ping_both 3
 fi
 
-n=$(count AP-STA-CONNECTED "$LOGS/hostapd.log")
+# hostapd reports each link of an MLO connection.
+n=$(($(count AP-STA-CONNECTED "$LOGS/hostapd.log") / (1 + MLO)))
 [ "$n" = "$CONNECTIONS" ] || fail "$n connections, want $CONNECTIONS: the station must connect once, and again only where the scenario makes it"
 if [ -n "$EAP" ] && [ "${KICK:-0}" = 1 ]; then
 	# hostapd keeps the PMK when it drops the station.
@@ -876,9 +895,10 @@ if [ -n "${TCPDUMP_PID:-}" ]; then
 	sleep 1
 	# tcpdump prints encrypted data frames as "Data IV: … KeyID n"
 	# (KeyID 0: pairwise key, 1–3: group key).
-	# Anything else is plaintext.
+	# Anything else is plaintext, but for null frames:
+	# they have no data, only the power management bit.
 	echo "=== data frames on the air"
-	sudo "$TCPDUMP" -r "$LOGS/air.pcap" -nn 'type data' 2>/dev/null |
+	sudo "$TCPDUMP" -r "$LOGS/air.pcap" -nn 'type data and not subtype null and not subtype qos' 2>/dev/null |
 		sed -e 's/.*Data IV:.*\(KeyID [0-9]\).*/encrypted, \1/' \
 			-e 's/.*EAPOL key.*/unencrypted: EAPOL/' \
 			-e '/^encrypted\|^unencrypted/!s/.* MHz [0-9a-z]* /UNENCRYPTED: /' \

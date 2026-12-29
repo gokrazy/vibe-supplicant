@@ -126,6 +126,7 @@ type roaming struct {
 	drv       roamDriver
 	logf      func(string, ...any)
 	ap        net.HardwareAddr
+	asMLD     bool // ap is an AP MLD: its other links are no other APs
 	own       net.HardwareAddr
 	probes    [][]byte // the SSIDs to probe for (an empty one: the wildcard)
 	threshold int      // dBm (see Config.roamThresholdOn)
@@ -384,7 +385,7 @@ func (r *roaming) steered(bsses []*bss, maxAge time.Duration) *candidate {
 	req := r.steering // answer forgets it
 	var others []*bss
 	for _, b := range bsses {
-		if !bytes.Equal(b.bssid, r.ap) && b.signal != math.MinInt32 {
+		if !bytes.Equal(b.addr(r.asMLD), r.ap) && b.signal != math.MinInt32 {
 			others = append(others, b)
 		}
 	}
@@ -444,13 +445,14 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 	var others []*bss
 	for _, b := range bsses {
 		switch {
-		case bytes.Equal(b.bssid, r.ap):
+		case bytes.Equal(b.addr(r.asMLD), r.ap):
 			// mac80211 keeps the signal of the connection's AP
 			// up to date from its beacons.
-			if b.signal != math.MinInt32 && b.seenAgo <= maxAge {
+			// An AP MLD is as good as its strongest link.
+			if b.signal != math.MinInt32 && b.seenAgo <= maxAge && (cur == nil || b.signal > cur.signal) {
 				current, cur = int(b.signal/100), b
 			}
-		case r.steeredFrom != nil && bytes.Equal(b.bssid, r.steeredFrom):
+		case r.steeredFrom != nil && bytes.Equal(b.addr(r.asMLD), r.steeredFrom):
 			r.logf("  %v: %d MHz, signal %s: it asked us to move here, skipping", b.bssid, b.freqMHz, b.signalString())
 		case b.signal != math.MinInt32:
 			others = append(others, b)
@@ -468,7 +470,7 @@ func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
 	// The current AP may be the better choice whatever the signals,
 	// e.g. with SAE against PSK.
 	if cur != nil {
-		if best := r.choose([]*bss{cur, cand.bss}, maxAge); best != nil && bytes.Equal(best.bssid, r.ap) {
+		if best := r.choose([]*bss{cur, cand.bss}, maxAge); best != nil && bytes.Equal(best.bssid, cur.bssid) {
 			r.logf("roaming: the current AP is a better choice than the best other one, %v: staying; next scan in %v", cand.bssid, r.backOff())
 			return nil
 		}
@@ -498,11 +500,12 @@ func (c *conn) newRoaming(nl *nl80211, cur *candidate, canNow func() capabilitie
 	r := &roaming{
 		drv:         nl,
 		logf:        c.logf,
-		ap:          cur.bssid,
+		ap:          cur.addr(),
+		asMLD:       cur.links != nil,
 		probes:      [][]byte{cur.nw.probeSSID()},
 		threshold:   c.cfg.roamThresholdOn(cur.freqMHz),
 		steeredFrom: c.steeredFrom,
-		upward:      cur.freqMHz < 5000,
+		upward:      !cur.above24(),
 		choose: func(bsses []*bss, maxAge time.Duration) *candidate {
 			can := canNow()
 			var usable []*bss
@@ -560,7 +563,11 @@ func (c *conn) roamTarget(can capabilities) *candidate {
 		c.logf("roaming to %v: %v; scanning instead", to.bssid, err)
 		return nil
 	}
-	return &candidate{bss: to.bss, nw: c.network, n: n, freqs: to.freqs}
+	ap := &candidate{bss: to.bss, nw: c.network, n: n, freqs: to.freqs}
+	if can.mlo {
+		ap.links = to.links
+	}
+	return ap
 }
 
 // setCQM asks the kernel to report the AP's signal crossing thresholdDBm

@@ -64,7 +64,7 @@ func newTestPairWith(t testing.TB, akm *akm) (*testAP, *handshake) {
 		gtk:    groupKey{index: 1, key: bytes.Repeat([]byte{0x47}, tkLen), rsc: [6]byte{0x2a}},
 		tkLen:  tkLen,
 	}
-	return ap, &handshake{akm: akm, ciphers: ccmp, pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apRSNE: apRSNE}
+	return ap, &handshake{akm: akm, ciphers: ccmp, pmk: ap.pmk, aa: ap.addr, spa: ap.sta, rsne: ownRSNE, apLink: apLink{apRSNE: apRSNE}}
 }
 
 func (ap *testAP) message(info uint16) *keyFrame {

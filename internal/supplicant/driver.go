@@ -32,6 +32,7 @@ type labor struct {
 	// sae is how SAE runs with this driver. noSAE says why it does not.
 	sae   saeWay
 	noSAE string
+	mlo   bool // we join AP MLDs over several links (see mlo.go)
 }
 
 // saeWay is how SAE runs with a driver.
@@ -86,6 +87,7 @@ func newLabor(w *wiphyInfo, nl *nl80211, cfg Config) labor {
 	default:
 		l.noSAE = "the driver does not support it"
 	}
+	l.mlo = w.mlo && l.sae == saeByUs
 	switch cfg.EAPOLTransport {
 	case "nl80211":
 		l.eapolOverNL80211 = true

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 )
 
@@ -138,25 +139,40 @@ type groupKey struct {
 	index uint8 // 1 to 3 (GTK), 4 to 5 (IGTK) or 6 to 7 (BIGTK); the AP alternates when it renews the key
 	key   []byte
 	rsc   [6]byte // receive sequence counter: the kernel drops older frames
+	link  *uint8  // the link that the key is for (nil: not an MLO connection)
 }
 
 func (g *groupKey) isGTK() bool { return g.index <= 3 }
 
 func (g *groupKey) String() string {
+	on := ""
+	if g.link != nil {
+		on = fmt.Sprintf(" of link %d", *g.link)
+	}
 	switch {
 	case g.isGTK():
-		return fmt.Sprintf("group key %d", g.index)
+		return fmt.Sprintf("group key %d%s", g.index, on)
 	case g.index <= 5:
-		return fmt.Sprintf("integrity group key %d", g.index)
+		return fmt.Sprintf("integrity group key %d%s", g.index, on)
 	}
-	return fmt.Sprintf("beacon integrity key %d", g.index)
+	return fmt.Sprintf("beacon integrity key %d%s", g.index, on)
 }
 
 // keyData is what the key data of message 3/4 or group message 1/2,
 // a list of elements, holds for us.
 type keyData struct {
-	rsnes  [][]byte // RSN elements, as the AP sent them
-	rsnxes [][]byte // RSN extension elements
+	linkKeyData // without MLO
+	// links is the same for each link of an MLO connection, by link ID.
+	links map[uint8]*linkKeyData
+	// transitionDisable is the bitmap of the Transition Disable KDE (0: none).
+	transitionDisable byte
+}
+
+// linkKeyData is the part of the key data that is about one link.
+type linkKeyData struct {
+	bssid  net.HardwareAddr // of the AP on the link (nil: not an MLO connection)
+	rsnes  [][]byte         // RSN elements, as the AP sent them
+	rsnxes [][]byte         // RSN extension elements
 	gtk    *groupKey
 	igtk   *groupKey
 	// bigtkKDE is what follows the selector in the BIGTK KDE (nil: none),
@@ -164,11 +180,23 @@ type keyData struct {
 	// must not end the connection.
 	// The handshake parses it into bigtk if it installs it
 	// (see handshake.beaconProt).
-	bigtkKDE []byte
-	bigtk    *groupKey
-	// transitionDisable is the bitmap of the Transition Disable KDE (0: none).
-	transitionDisable byte
-	overrides         overrides // RSN override elements
+	bigtkKDE  []byte
+	bigtk     *groupKey
+	overrides overrides // RSN override elements
+}
+
+// on returns what kd holds for link (nil: without MLO).
+func (kd *keyData) on(link *uint8) *linkKeyData {
+	if link == nil {
+		return &kd.linkKeyData
+	}
+	if kd.links[*link] == nil {
+		if kd.links == nil {
+			kd.links = make(map[uint8]*linkKeyData)
+		}
+		kd.links[*link] = &linkKeyData{}
+	}
+	return kd.links[*link]
 }
 
 // The only bit of Transition Disable that we honour.
@@ -215,37 +243,57 @@ func parseKeyData(b []byte) (*keyData, error) {
 		case e.id == elemRSNX:
 			kd.rsnxes = append(kd.rsnxes, e.raw)
 		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeGTK):
-			if kd.gtk != nil {
-				return nil, errors.New("more than one GTK")
-			}
 			gtk, err := parseGTK(e.body[len(kdeGTK):])
 			if err != nil {
 				return nil, err
 			}
-			kd.gtk = gtk
+			if err := kd.setGTK(gtk); err != nil {
+				return nil, err
+			}
 		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeTransitionDisable) && len(e.body) > len(kdeTransitionDisable):
 			kd.transitionDisable |= e.body[len(kdeTransitionDisable)]
 		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeIGTK):
-			if kd.igtk != nil {
-				return nil, errors.New("more than one IGTK")
-			}
-			igtk, err := parseIntegrityKey(e.body[len(kdeIGTK):], "IGTK", 4)
-			if err != nil {
+			if err := kd.setIGTK(e.body[len(kdeIGTK):]); err != nil {
 				return nil, err
 			}
-			kd.igtk = igtk
 		case e.id == elemVendor && bytes.HasPrefix(e.body, kdeBIGTK):
-			if kd.bigtkKDE != nil {
-				return nil, errors.New("more than one BIGTK")
+			if err := kd.setBIGTK(e.body[len(kdeBIGTK):]); err != nil {
+				return nil, err
 			}
-			kd.bigtkKDE = e.body[len(kdeBIGTK):]
 		default:
 			if err := kd.overrides.add(e); err != nil {
+				return nil, err
+			}
+			if err := kd.addMLO(e); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return &kd, nil
+}
+
+func (kd *linkKeyData) setGTK(gtk *groupKey) error {
+	if kd.gtk != nil {
+		return errors.New("more than one GTK")
+	}
+	kd.gtk = gtk
+	return nil
+}
+
+func (kd *linkKeyData) setIGTK(kde []byte) (err error) {
+	if kd.igtk != nil {
+		return errors.New("more than one IGTK")
+	}
+	kd.igtk, err = parseIntegrityKey(kde, "IGTK", 4)
+	return err
+}
+
+func (kd *linkKeyData) setBIGTK(kde []byte) error {
+	if kd.bigtkKDE != nil {
+		return errors.New("more than one BIGTK")
+	}
+	kd.bigtkKDE = kde
+	return nil
 }
 
 // parseGTK parses what follows the selector in a GTK KDE:
@@ -254,7 +302,11 @@ func parseGTK(b []byte) (*groupKey, error) {
 	if len(b) < 2 {
 		return nil, errors.New("truncated GTK")
 	}
-	g := &groupKey{index: b[0] & 3, key: b[2:]}
+	return newGTK(b[0]&3, b[2:])
+}
+
+func newGTK(index uint8, key []byte) (*groupKey, error) {
+	g := &groupKey{index: index, key: key}
 	switch {
 	case g.index == 0:
 		// The kernel would take it for the pairwise key's slot.

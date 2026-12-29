@@ -23,7 +23,7 @@ func (c *conn) newSAE(j *joining) (*sae.Exchange, error) {
 		SSID:     c.ssid,
 		Password: c.password,
 		Own:      j.own,
-		AP:       j.bssid,
+		AP:       j.addr(),
 		H2E:      j.n.h2e,
 		AKM:      named,
 		External: j.n.external,

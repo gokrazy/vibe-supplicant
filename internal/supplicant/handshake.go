@@ -46,19 +46,20 @@ type handshake struct {
 	akm        *akm
 	// ciphers decide how long the keys are; the kernel uses them.
 	ciphers cipherSuites
-	// The AP's RSN element and extension element (nil: none),
-	// from its beacon or probe response.
-	apRSNE, apRSNXE []byte
-	mfp             bool // management frame protection: the AP sends an IGTK
+	// apLink is the connection without MLO; with it, links are its links,
+	// ownKDEs our MLD address, for messages 2/4 and 4/4,
+	// and linkKDEs our addresses on the links, for message 2/4 (see mlo.go).
+	apLink
+	links             []*apLink
+	ownKDEs, linkKDEs []byte
+	mfp               bool // management frame protection: the AP sends an IGTK
 	// beaconProt: with mfp, we hand the kernel the BIGTK the AP sends, if any,
 	// and from then on the kernel drops beacons of the AP without its signature
 	// (beacon protection, since IEEE 802.11-2020).
 	beaconProt bool
 	// rsnOverriding: we know RSN overriding (see labor.rsnOverriding),
 	// and our SNonce says so, whatever the AP's beacon had.
-	// The RSN override elements it had are apOverrides.
 	rsnOverriding bool
-	apOverrides   overrides
 	// noPTKRekey: the driver cannot replace the pairwise key of a connection
 	// without the risk of sending frames in the clear or under the wrong key.
 	// Like iwd, we then leave when the AP renews the key, and join again.
@@ -87,10 +88,16 @@ type handshake struct {
 	// get a station to do that by replaying message 3/4 or group message 1/2.
 	// mac80211 refuses to install the same key again (since Linux 4.14),
 	// but drivers that do not use it (brcmfmac) rely on us.
-	installedTK    []byte
-	installedGTK   *groupKey
-	installedIGTK  *groupKey
-	installedBIGTK *groupKey
+	// The group keys are per link (see apLink).
+	installedTK []byte
+}
+
+// apLinks returns the links of the connection: one without MLO.
+func (h *handshake) apLinks() []*apLink {
+	if h.links != nil {
+		return h.links
+	}
+	return []*apLink{&h.apLink}
 }
 
 // response says what to do about a message, in this order:
@@ -259,7 +266,7 @@ func (h *handshake) message1(msg *keyFrame, enc frameEncryption) (*response, err
 	}
 	reply := h.replyTo(msg, info)
 	reply.Nonce = h.snonce
-	reply.data = h.rsne
+	reply.data = slices.Concat(h.rsne, h.ownKDEs, h.linkKDEs)
 	return &response{reply: p.sign(reply)}, nil
 }
 
@@ -279,19 +286,32 @@ func (h *handshake) message3(msg *keyFrame) (*response, error) {
 		return nil, fatalf(reasonInvalidPairwise, "message 3/4: key length %d, want %d (%s)", msg.KeyLength, cipherOf(h.ciphers.pairwise).keyLen, cipherName(h.ciphers.pairwise))
 	}
 	kd, err := h.keyData(msg)
-	if err == nil {
-		err = h.checkRSNEs(kd)
-	}
-	if err == nil && h.mfp && kd.igtk == nil {
-		err = fatalf(reasonUnspecified, "no IGTK, although we negotiated management frame protection")
-	}
 	if err != nil {
 		return nil, fmt.Errorf("message 3/4: %w", err)
 	}
+	for _, l := range h.apLinks() {
+		k := kd.on(l.link)
+		err := h.checkRSNEs(l, k)
+		switch {
+		case err != nil:
+		case k.gtk == nil:
+			err = fatalf(reasonUnspecified, "no group key in the key data")
+		case h.mfp && k.igtk == nil:
+			err = fatalf(reasonUnspecified, "no IGTK, although we negotiated management frame protection")
+		}
+		if err != nil && l.link != nil {
+			err = fmt.Errorf("link %d: %w", *l.link, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("message 3/4: %w", err)
+		}
+	}
 	// The caller sends message 4/4 before it installs the pairwise key:
 	// the AP starts to decrypt only once it has seen it.
+	message4 := h.replyTo(msg, infoPairwise|infoSecure)
+	message4.data = h.ownKDEs
 	resp := &response{
-		reply:     h.ptk.sign(h.replyTo(msg, infoPairwise|infoSecure)),
+		reply:     h.ptk.sign(message4),
 		groupKeys: h.newGroupKeys(kd),
 		authorize: !h.authorized,
 		// Like wpa_supplicant, only with SAE:
@@ -319,12 +339,15 @@ func (h *handshake) newGroupKeys(kd *keyData) []*groupKey {
 		*installed = g
 		keys = append(keys, g)
 	}
-	add(&h.installedGTK, kd.gtk)
-	if h.mfp {
-		add(&h.installedIGTK, kd.igtk)
-	}
-	if h.mfp && h.beaconProt {
-		add(&h.installedBIGTK, kd.bigtk)
+	for _, l := range h.apLinks() {
+		k := kd.on(l.link)
+		add(&l.installedGTK, k.gtk)
+		if h.mfp {
+			add(&l.installedIGTK, k.igtk)
+		}
+		if h.mfp && h.beaconProt {
+			add(&l.installedBIGTK, k.bigtk)
+		}
 	}
 	return keys
 }
@@ -342,6 +365,10 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 		return nil, fatalf(reasonInvalidGroupCipher, "group message 1/2: key length %d, want %d (%s)", msg.KeyLength, group.keyLen, group.name)
 	}
 	kd, err := h.keyData(msg)
+	// The AP renews the keys of each link when that link's time has come.
+	if err == nil && !slices.ContainsFunc(h.apLinks(), func(l *apLink) bool { return kd.on(l.link).gtk != nil }) {
+		err = fatalf(reasonUnspecified, "no group key in the key data")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("group message 1/2: %w", err)
 	}
@@ -351,9 +378,14 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 		groupKeys: h.newGroupKeys(kd),
 	}
 	// A retransmission (our reply got lost) brings no new GTK.
-	resp.renewed = slices.ContainsFunc(resp.groupKeys, (*groupKey).isGTK)
+	resp.renewed = slices.ContainsFunc(resp.groupKeys, h.watched)
 	return resp, nil
 }
+
+// watched reports whether g is the group key whose renewals rekeyWatch counts:
+// the GTK, with MLO that of the first link.
+// The other links' would look like renewals at irregular intervals.
+func (h *handshake) watched(g *groupKey) bool { return g.isGTK() && g.link == h.apLinks()[0].link }
 
 // checkRSNEs compares the RSN elements of message 3/4 with the AP's beacon.
 // Nothing authenticates the beacon; message 3/4 is authentic.
@@ -363,7 +395,13 @@ func (h *handshake) groupMessage1(msg *keyFrame) (*response, error) {
 // Like wpa_supplicant, we compare the bytes:
 // no parser gets to decide what counts as the same.
 // An optional second RSN element assigns us a pairwise cipher.
-func (h *handshake) checkRSNEs(kd *keyData) error {
+//
+// With MLO, that is so for each link,
+// whose BSSID is as unauthenticated in the beacon as its RSN element.
+func (h *handshake) checkRSNEs(l *apLink, kd *linkKeyData) error {
+	if l.link != nil && !bytes.Equal(kd.bssid, l.bssid) {
+		return fatalf(reasonIEIn4WayDiffers, "the AP has BSSID %v, the beacon was from %v", kd.bssid, l.bssid)
+	}
 	// The extension element says how SAE derives its password element:
 	// without this check, an attacker could strip hash to element
 	// from the beacon we see.
@@ -375,8 +413,8 @@ func (h *handshake) checkRSNEs(kd *keyData) error {
 	default:
 		return fatalf(reasonIEIn4WayDiffers, "%d RSN extension elements", len(kd.rsnxes))
 	}
-	if !bytes.Equal(rsnxe, h.apRSNXE) {
-		return fatalf(reasonIEIn4WayDiffers, "RSN extension element %x differs from the beacon's %x (downgrade attack?)", rsnxe, h.apRSNXE)
+	if !bytes.Equal(rsnxe, l.apRSNXE) {
+		return fatalf(reasonIEIn4WayDiffers, "RSN extension element %x differs from the beacon's %x (downgrade attack?)", rsnxe, l.apRSNXE)
 	}
 	// An AP with RSN override elements repeats them
 	// for a station whose SNonce has the cookie.
@@ -389,9 +427,9 @@ func (h *handshake) checkRSNEs(kd *keyData) error {
 		name          string
 		got, beaconed []byte
 	}{
-		{"RSN Override", kd.overrides.rsne, h.apOverrides.rsne},
-		{"RSN Override 2", kd.overrides.rsne2, h.apOverrides.rsne2},
-		{"RSNX Override", kd.overrides.rsnxe, h.apOverrides.rsnxe},
+		{"RSN Override", kd.overrides.rsne, l.apOverrides.rsne},
+		{"RSN Override 2", kd.overrides.rsne2, l.apOverrides.rsne2},
+		{"RSNX Override", kd.overrides.rsnxe, l.apOverrides.rsnxe},
 	} {
 		if h.rsnOverriding && !bytes.Equal(o.got, o.beaconed) {
 			return fatalf(reasonIEIn4WayDiffers, "%s element %x differs from the beacon's %x (downgrade attack?)", o.name, o.got, o.beaconed)
@@ -401,8 +439,8 @@ func (h *handshake) checkRSNEs(kd *keyData) error {
 	if len(rsnes) == 0 || len(rsnes) > 2 {
 		return fatalf(reasonIEIn4WayDiffers, "%d RSN elements, want 1 or 2", len(rsnes))
 	}
-	if !bytes.Equal(rsnes[0], h.apRSNE) {
-		return fatalf(reasonIEIn4WayDiffers, "RSN element %x differs from the beacon's %x (downgrade attack?)", rsnes[0], h.apRSNE)
+	if !bytes.Equal(rsnes[0], l.apRSNE) {
+		return fatalf(reasonIEIn4WayDiffers, "RSN element %x differs from the beacon's %x (downgrade attack?)", rsnes[0], l.apRSNE)
 	}
 	if len(rsnes) == 1 {
 		return nil
@@ -475,25 +513,42 @@ func (h *handshake) keyData(msg *keyFrame) (*keyData, error) {
 	if err != nil {
 		return nil, fatalf(reasonUnspecified, "%w", err)
 	}
-	if kd.gtk == nil {
-		return nil, fatalf(reasonUnspecified, "no group key in the key data")
+	if kd.gtk != nil {
+		copy(kd.gtk.rsc[:], msg.RSC[:])
 	}
+	for _, l := range h.apLinks() {
+		if err := h.checkGroupKeys(kd.on(l.link)); err != nil {
+			return nil, err
+		}
+		if b := kd.on(l.link).bigtk; b != nil {
+			b.link = l.link
+		}
+		if g := kd.on(l.link).gtk; g != nil {
+			g.link = l.link
+		}
+	}
+	return kd, nil
+}
+
+// checkGroupKeys checks the group keys in kd, and parses the BIGTK
+// if we install it.
+func (h *handshake) checkGroupKeys(kd *linkKeyData) error {
 	// A key of another length is not for the cipher we agreed on.
-	if group := cipherOf(h.ciphers.group); len(kd.gtk.key) != group.keyLen {
-		return nil, fatalf(reasonInvalidGroupCipher, "GTK of %d bytes, want %d (%s)", len(kd.gtk.key), group.keyLen, group.name)
+	if group := cipherOf(h.ciphers.group); kd.gtk != nil && len(kd.gtk.key) != group.keyLen {
+		return fatalf(reasonInvalidGroupCipher, "GTK of %d bytes, want %d (%s)", len(kd.gtk.key), group.keyLen, group.name)
 	}
 	mgmt := cipherOf(h.ciphers.mgmt)
 	if h.mfp && kd.igtk != nil && len(kd.igtk.key) != mgmt.keyLen {
-		return nil, fatalf(reasonUnspecified, "IGTK of %d bytes, want %d (%s)", len(kd.igtk.key), mgmt.keyLen, mgmt.name)
+		return fatalf(reasonUnspecified, "IGTK of %d bytes, want %d (%s)", len(kd.igtk.key), mgmt.keyLen, mgmt.name)
 	}
 	if h.mfp && h.beaconProt && kd.bigtkKDE != nil {
+		var err error
 		if kd.bigtk, err = parseIntegrityKey(kd.bigtkKDE, "BIGTK", 6); err != nil {
-			return nil, fatalf(reasonUnspecified, "%w", err)
+			return fatalf(reasonUnspecified, "%w", err)
 		}
 		if len(kd.bigtk.key) != mgmt.keyLen {
-			return nil, fatalf(reasonUnspecified, "BIGTK of %d bytes, want %d (%s)", len(kd.bigtk.key), mgmt.keyLen, mgmt.name)
+			return fatalf(reasonUnspecified, "BIGTK of %d bytes, want %d (%s)", len(kd.bigtk.key), mgmt.keyLen, mgmt.name)
 		}
 	}
-	copy(kd.gtk.rsc[:], msg.RSC[:])
-	return kd, nil
+	return nil
 }

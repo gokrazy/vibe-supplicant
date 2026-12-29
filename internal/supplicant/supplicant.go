@@ -34,6 +34,9 @@
 //     and without saying so in our association request
 //     (Extended Capabilities bit 84), like wpa_supplicant:
 //     hostapd sends the BIGTK to every station with management frame protection.
+//   - Multi-Link Operation (Wi-Fi 7, see mlo.go) only with SAE,
+//     on the links the AP had when we associated,
+//     and without choosing among them: we ask for all.
 //   - Roaming without IEEE 802.11r, k or v:
 //     we find other APs by scanning, and connect to them anew.
 //   - The last time we saw the clock right, which the state file keeps,
@@ -367,11 +370,11 @@ type conn struct {
 	// one of nets. Its fields are the conn's, e.g. c.ssid.
 	*network
 	knownTime time.Time // the last one in the state file (see rememberTime)
-	// lastFreqMHz is the channel of the AP of a connection
+	// lastFreqs are the channels of the AP of a connection
 	// that lasted and just ended: the next attempt scans it first (see findAP).
 	// lastN is what we had negotiated with that AP.
-	lastFreqMHz uint32
-	lastN       *negotiation
+	lastFreqs []uint32
+	lastN     *negotiation
 	// roamTo is the AP to connect to next, without a scan:
 	// the last connection ended to roam to it (see roam.go).
 	roamTo *candidate
@@ -556,7 +559,7 @@ type result struct {
 	offeredPMK bool
 	roamTo     *candidate // the connection ended to roam to this AP (see roam.go)
 	steered    bool       // the AP we left asked us to move there
-	freqMHz    uint32     // the AP's channel (0: it is not where the connection ended)
+	freqs      []uint32   // the AP's channels (nil: it is not where the connection ended)
 	// others: the scan that found ap found other APs of the network
 	// that did not fail recently.
 	others bool
@@ -633,12 +636,12 @@ func (c *conn) finished(res result) {
 	switch {
 	case res.roamTo == nil:
 		c.upInterval = 0
-	case res.roamTo.freqMHz < 5000:
+	case !res.roamTo.above24():
 		c.upInterval = longer(c.upInterval)
 	}
-	c.lastFreqMHz, c.lastN = 0, nil
+	c.lastFreqs, c.lastN = nil, nil
 	if res.lasted {
-		c.lastFreqMHz, c.lastN = res.freqMHz, res.n
+		c.lastFreqs, c.lastN = res.freqs, res.n
 	}
 	switch {
 	case res.pmksa != nil:
@@ -757,7 +760,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	c.network = ap.nw
 
 	send := func(frame []byte, inClear bool) error {
-		return nl.sendEAPOL(ap.bssid, frame, inClear)
+		return nl.sendEAPOL(ap.addr(), frame, inClear)
 	}
 	var probeAP func() error
 	if labor.eapolOnPacketSocket(ap.n) {
@@ -768,7 +771,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		}
 		defer p.close()
 		forwarding.Go(func() { p.forwardEvents(events, done) })
-		send = func(frame []byte, _ bool) error { return p.send(ap.bssid, frame) }
+		send = func(frame []byte, _ bool) error { return p.send(ap.addr(), frame) }
 		c.logf("exchanging EAPOL frames via a packet socket")
 	}
 
@@ -778,13 +781,16 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 			return res, err
 		}
 		defer p.close()
-		probeAP = func() error { return p.send(ap.bssid) }
+		probeAP = func() error { return p.send(ap.addr()) }
 	}
 
 	if ap.n.mfp && labor.saQueryErr != nil {
 		c.logf("cannot receive SA query responses (%v): we will not notice when the AP lost our association until it disconnects us", labor.saQueryErr)
 	}
 	c.logf("connecting to %v (%d MHz, %v)", ap.bssid, ap.freqMHz, ap.n)
+	if ap.links != nil {
+		c.logf("as part of the AP MLD %v, on links %s", ap.addr(), linksString(ap.links))
+	}
 	var apRSNE []byte // none: an open network
 	if len(ap.rsnes) > 0 {
 		apRSNE = ap.rsnes[0]
@@ -796,7 +802,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	}
 	s := &session{
 		drv:  nl,
-		ap:   ap.bssid,
+		ap:   ap.addr(),
 		send: send,
 		logf: c.logf,
 		authorized: func() {
@@ -817,16 +823,14 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		hs: &handshake{
 			akm:        ap.n.akm,
 			ciphers:    ap.n.ciphers,
-			aa:         ap.bssid,
+			aa:         ap.addr(),
 			spa:        ifi.HardwareAddr,
 			rsne:       ap.n.own,
-			apRSNE:     apRSNE,
-			apRSNXE:    ap.rsnxe,
+			apLink:     apLink{apRSNE: apRSNE, apRSNXE: ap.rsnxe, apOverrides: ap.overrides},
 			mfp:        ap.n.mfp,
 			beaconProt: labor.beaconProt,
 
 			rsnOverriding: labor.rsnOverriding(),
-			apOverrides:   ap.overrides,
 			noPTKRekey:    labor.noPTKRekey,
 		},
 	}
@@ -844,7 +848,7 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 		s.hs.pmk, s.cached = cached.pmk, cached
 		s.setRecheck(cached.recheck)
 	}
-	s.rekeys.carried = c.rekeys.of(ap.bssid)
+	s.rekeys.carried = c.rekeys.of(ap.addr())
 	state := StateAssociating
 	if ap.n.akm.sae && !ap.n.offload {
 		state = StateAuthenticating
@@ -853,19 +857,19 @@ func (c *conn) connect(ctx context.Context) (res result, err error) {
 	if err := c.join(nl, s); err != nil {
 		return res, fmt.Errorf("connecting: %w", err)
 	}
-	res.ap, res.sae, res.freqMHz, res.n, res.others = ap.bssid, ap.n.akm.sae, ap.freqMHz, ap.n, ap.others
+	res.ap, res.sae, res.freqs, res.n, res.others = ap.addr(), ap.n.akm.sae, ap.linkFreqs(), ap.n, ap.others
 	err = s.run(ctx, events)
 	if s.roam != nil && s.roam.upward {
 		c.upInterval = s.roam.interval
 	}
 	if s.roamed {
-		res.freqMHz = 0
+		res.freqs = nil
 	}
 	if rt, ok := errors.AsType[*roamTo](err); ok {
 		res.roamTo, res.steered = rt.cand, rt.steered
 	}
 	c.rememberTime(time.Now())
-	res.rekeys = s.rekeys.memory(ap.bssid)
+	res.rekeys = s.rekeys.memory(ap.addr())
 	res.authorized = !s.authorizedAt.IsZero()
 	res.lasted = res.authorized && time.Since(s.authorizedAt) >= minSessionTime
 	if s.eap != nil {
@@ -926,7 +930,7 @@ func (c *conn) findAP(ctx context.Context, fresh func() (*candidate, error), sca
 		}
 		what = fmt.Sprintf("SSIDs %q", ssids)
 	}
-	if c.lastFreqMHz == 0 {
+	if c.lastFreqs == nil {
 		c.logf("looking for %s in the scan results of the last %v", what, scanTimeout)
 		ap, err := fresh()
 		switch {
@@ -939,9 +943,13 @@ func (c *conn) findAP(ctx context.Context, fresh func() (*candidate, error), sca
 			return ap, nil
 		}
 	}
-	if freq := c.lastFreqMHz; freq != 0 {
-		c.logf("scanning for %s on %d MHz, the channel of the last connection", what, freq)
-		ap, err := scan([]uint32{freq})
+	if freqs := c.lastFreqs; freqs != nil {
+		if len(freqs) == 1 {
+			c.logf("scanning for %s on %d MHz, the channel of the last connection", what, freqs[0])
+		} else {
+			c.logf("scanning for %s on %d MHz, the channels of the last connection", what, freqs)
+		}
+		ap, err := scan(freqs)
 		switch {
 		case ctx.Err() != nil:
 			return ap, err
@@ -1109,6 +1117,7 @@ func (nw *network) capabilities(w *wiphyInfo, labor labor) capabilities {
 		pskFirst:      nw.pskFirst(),
 		sae:           labor.sae,
 		noSAE:         labor.noSAE,
+		mlo:           labor.mlo,
 	}
 	switch {
 	case labor.sae != saeNone && nw.password == nil:

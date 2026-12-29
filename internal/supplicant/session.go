@@ -344,6 +344,9 @@ func (s *session) associated(ev event) error {
 	if bssid, ok := ev.attrs[unix.NL80211_ATTR_MAC]; ok && !bytes.Equal(bssid, s.ap) {
 		return leave(reasonDeauthLeaving, local(fmt.Errorf("the driver connected to %v, not to %v", net.HardwareAddr(bssid), s.ap)))
 	}
+	if s.join.links != nil {
+		return s.linksAssociated(ev)
+	}
 	return nil
 }
 
@@ -715,6 +718,8 @@ func (s *session) whileConnected(ev event) error {
 		// Only with a BIGTK installed (see handshake.beaconProt),
 		// at most every 10 s.
 		s.logf("the kernel dropped a beacon in the AP's name without a valid signature: forged, or the AP's beacon protection is broken")
+	case ev.cmd == unix.NL80211_CMD_LINKS_REMOVED:
+		s.linksRemoved(ev)
 	case s.roam == nil:
 	case ev.cmd == unix.NL80211_CMD_NOTIFY_CQM:
 		s.roam.cqm(ev.attrs)
@@ -808,7 +813,9 @@ func (s *session) apply(resp *response) error {
 			return leave(reasonUnspecified, local(fmt.Errorf("installing %v: %w", g, err)))
 		}
 		s.logf("installed %v", g)
-		s.rekeys.installed(g, time.Now())
+		if s.hs.watched(g) {
+			s.rekeys.installed(g, time.Now())
+		}
 	}
 	if resp.authorize {
 		if err := s.drv.authorize(s.ap); err != nil {

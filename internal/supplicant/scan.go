@@ -241,6 +241,7 @@ type bss struct {
 	rsnxe      []byte   // RSN extension element (nil: none)
 	// The RSN override elements (see override.go).
 	overrides overrides
+	mld       *mld // the AP MLD that the AP is part of (nil: none, see mlo.go)
 }
 
 // scanResults returns the kernel's scan results for our interface,
@@ -301,6 +302,8 @@ func parseBSS(nested []byte) (*bss, error) {
 			return nil, fmt.Errorf("scan result for %v with more than one RSN extension element", b.bssid)
 		case e.id == elemRSNX:
 			b.rsnxe = e.raw
+		case e.id == elemExtension && b.mld == nil:
+			b.mld = parseMLD(e)
 		case e.id == elemVendor:
 			if err := b.overrides.add(e); err != nil {
 				return nil, fmt.Errorf("scan result for %v with %w", b.bssid, err)
@@ -382,6 +385,9 @@ type candidate struct {
 	others bool
 	// freqs are the channels on which the scan found the network's APs.
 	freqs []uint32
+	// links are the links on which to join the AP's AP MLD,
+	// the AP's own first (nil: join only the AP, without MLO).
+	links []*bss
 }
 
 // chooseAP chooses among the scan results for ssid that we can join,
@@ -415,6 +421,7 @@ type candidate struct {
 //     which is why this does not outrank 2 to 4.
 func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can capabilities) (*candidate, error) {
 	var best *candidate
+	var cands []*candidate
 	usable := 0        // that did not fail recently
 	var freqs []uint32 // of the network's APs
 	now := time.Now()
@@ -456,6 +463,7 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 			failed = " (failed recently)"
 		}
 		c.logf("  %v%s: %d MHz, signal %s%s", b.bssid, of, b.freqMHz, b.signalString(), failed)
+		cands = append(cands, cand)
 		if best == nil || cand.better(best, can.pskFirst) {
 			best = cand
 		}
@@ -473,6 +481,12 @@ func (c *conn) chooseAP(nw *network, bsses []*bss, maxAge time.Duration, can cap
 		usable--
 	}
 	best.others, best.freqs = usable > 0, freqs
+	// If joining the AP MLD failed recently, we join one of its APs alone.
+	// Only with SAE: the kernel's one-step NL80211_CMD_CONNECT,
+	// which we use for everything else, does no MLO.
+	if can.mlo && best.n.akm.sae && best.mld != nil && !now.Before(c.avoids[string(best.mld.addr)]) {
+		best.links = linksWith(best, cands)
+	}
 	return best, nil
 }
 

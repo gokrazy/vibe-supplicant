@@ -208,6 +208,7 @@ type capabilities struct {
 	// pskFirst: prefer PSK and PSK-SHA256, because SAE keeps failing
 	// (see conn.saeFailures).
 	pskFirst bool
+	mlo      bool // see labor.mlo
 }
 
 // supports reports whether the driver supports a cipher that we implement.
