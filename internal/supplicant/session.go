@@ -664,7 +664,8 @@ func (s *session) untilDisconnected() error {
 	if s.stationCheck != 0 {
 		checkAt = time.Now().Add(s.stationCheck)
 	}
-	if s.probeAP != nil {
+	mlo := s.hs.links != nil // see apProbeTimeout
+	if s.probeAP != nil || mlo {
 		probeAt = time.Now().Add(apProbeInterval)
 	}
 	var checkFailed, probeFailed bool // the last one failed (and we logged it)
@@ -677,7 +678,11 @@ func (s *session) untilDisconnected() error {
 			continue
 		case err == errDeadline && due(probeAt):
 			probeAt = probeAt.Add(apProbeInterval)
-			s.sendAPProbe(&probeFailed)
+			if !mlo {
+				s.sendAPProbe(&probeFailed)
+			} else if err := s.askAP(apProbeTimeout); err != nil {
+				return err
+			}
 			continue
 		case err == errDeadline && due(s.rekeys.deadline):
 			return leave(reasonDeauthLeaving, s.rekeys.err())
@@ -693,7 +698,10 @@ func (s *session) untilDisconnected() error {
 		unprotected := ev.cmd == unix.NL80211_CMD_UNPROT_DEAUTHENTICATE || ev.cmd == unix.NL80211_CMD_UNPROT_DISASSOCIATE
 		if unprotected && s.saQuery && s.lostUs(ev) && time.Since(asked) >= saQueryMinInterval {
 			asked = time.Now()
-			err = s.askAP()
+			s.logf("unprotected deauthentication from %v: asking the AP whether it still knows us (SA query)", s.ap)
+			if err = s.askAP(saQueryMaxTimeout); err == nil {
+				s.logf("the AP answered our SA query: it still knows us")
+			}
 		} else {
 			err = s.whileConnected(ev)
 		}
@@ -872,6 +880,18 @@ func (s *session) checkStation(failed *bool) error {
 // It is borrowed from mac80211, which probes an AP
 // it has not heard from for 30 s (IEEE80211_CONNECTION_IDLE_TIME).
 const apProbeInterval = 30 * time.Second
+
+// apProbeTimeout is how long an AP MLD may take to answer
+// whether it still knows us, with an SA query (see askAP).
+// A data frame, as in sendAPProbe, does not get an answer there:
+// hostapd 2.12 forgets a station on one link only,
+// and for the sake of the others stays silent.
+// SAE always comes with management frame protection, so we can always ask.
+//
+// Longer than saQueryMaxTimeout, as nothing hints that the AP forgot us:
+// in the lab, all frames between an MT7925 and a Flint 4 got lost
+// for up to 4.5 s.
+const apProbeTimeout = 5 * time.Second
 
 // sendAPProbe sends the AP a data frame.
 // An AP that forgot us answers it with a deauthentication,

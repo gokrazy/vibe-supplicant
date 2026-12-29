@@ -320,7 +320,16 @@ func TestMLOSession(t *testing.T) {
 					st.frame(st.ap.groupMessage1With(linkGTK(0, 2, 0xb0), linkGTK(1, 2, 0xb1)))
 					st.wantCalls("send", "group key 2")
 				}
-				st.leave()
+				// The AP answers the first question whether it still knows us,
+				// but not the second.
+				time.Sleep(apProbeInterval)
+				st.answer(st.ap.addr, st.lastQuery())
+				st.wantCalls("frame")
+				asked := time.Now()
+				st.wantExit("did not answer our SA query", causeAP)
+				if got := time.Since(asked); got > apProbeInterval+apProbeTimeout+2*time.Second {
+					t.Errorf("noticed after %v that the AP forgot us", got)
+				}
 			})
 		})
 	}

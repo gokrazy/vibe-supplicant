@@ -672,8 +672,20 @@ if [ "$OK" = 1 ] && [ "${SAQUERY:-0}" = 1 ]; then
 	# so inject it like an attacker:
 	# a radiotap header and the frame (IEEE 802.11-2020, 9.3.3.12),
 	# on a monitor interface of the AP's radio.
-	sudo "$IW" phy "$AP_PHY" interface add spoof0 type monitor
+	# With MLO=1, that radio is busy on two channels: use the second one, which is idle.
+	SPOOF_PHY=$AP_PHY
+	[ "$MLO" = 1 ] && SPOOF_PHY=$(basename /sys/devices/virtual/mac80211_hwsim/hwsim1/ieee80211/phy*)
+	sudo "$IW" phy "$SPOOF_PHY" interface add spoof0 type monitor
 	sudo ip link set spoof0 up
+	spoof_from=$(cat "/sys/class/net/$AP_DEV/address")
+	spoof_to=$(sta_addr)
+	if [ "$MLO" = 1 ]; then
+		# On the air, the addresses are those of a link: 0, on 2.4 GHz.
+		sudo "$IW" dev spoof0 set freq 2437
+		spoof_from=$(in_ns "$IW" dev "$STA_DEV" link | sed -n 's/.*Link 0 BSSID //p')
+		spoof_to=$(in_ns "$IW" dev "$STA_DEV" info | sed -n 's/.*link ID  *0 link addr //p')
+		echo "from $spoof_from to $spoof_to"
+	fi
 	sudo "$(nixbin python3 python3)" -I -c '
 import socket, sys
 mac = lambda s: bytes.fromhex(s.replace(":", ""))
@@ -684,15 +696,16 @@ deauth = bytes([0xc0, 0, 0, 0]) + dst + src + src + bytes(2) + reason
 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
 s.bind(("spoof0", 0))
 s.send(radiotap + deauth)
-' "$(sta_addr)" "$(cat "/sys/class/net/$AP_DEV/address")"
+' "$spoof_to" "$spoof_from"
 	sleep 2
 	grep -q 'Received SA Query Request' "$LOGS/hostapd.log" || fail "the station did not send an SA query"
 	ping_both 3
-	[ "$(count AP-STA-CONNECTED "$LOGS/hostapd.log")" = 1 ] || fail "the station reconnected after an unprotected deauthentication"
+	[ "$(count AP-STA-CONNECTED "$LOGS/hostapd.log")" = "$((1 + MLO))" ] || fail "the station reconnected after an unprotected deauthentication"
 	echo "=== the AP forgets the station"
 	hostapd_cli deauthenticate "$(sta_addr)" tx=0
 	in_ns ping -q -c 3 10.77.0.1 >/dev/null || true # provokes the AP's deauthentication
-	wait_authorized 30
+	# With MLO, hostapd sends none: the station asks every 30 s.
+	wait_authorized $((30 + 30 * MLO))
 	ping_both 3
 	CONNECTIONS=2
 fi

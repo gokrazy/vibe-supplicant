@@ -103,12 +103,11 @@ func (s *session) lostUs(ev event) bool {
 
 // askAP asks the AP, protected, whether it still knows us:
 // a request every saQueryRetryTimeout, until the AP answers any of them,
-// or until saQueryMaxTimeout has passed, which ends the connection.
+// or until timeout has passed, which ends the connection.
 // Meanwhile, the connection goes on.
-func (s *session) askAP() error {
-	s.logf("unprotected deauthentication from %v: asking the AP whether it still knows us (SA query)", s.ap)
+func (s *session) askAP(timeout time.Duration) error {
 	var q saQuery
-	deadline := time.Now().Add(saQueryMaxTimeout)
+	deadline := time.Now().Add(timeout)
 	for !time.Now().After(deadline) {
 		// If sending fails, the next request goes out anyway:
 		// the AP's answer decides, or its absence.
@@ -125,7 +124,6 @@ func (s *session) askAP() error {
 				return err
 			}
 			if ev.cmd == unix.NL80211_CMD_FRAME && q.answeredBy(ev.attrs[unix.NL80211_ATTR_FRAME], s.ap) {
-				s.logf("the AP answered our SA query: it still knows us")
 				return nil
 			}
 			if err := s.whileConnected(ev); err != nil {
