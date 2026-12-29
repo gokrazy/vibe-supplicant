@@ -26,6 +26,7 @@ type driver interface {
 	externalAuthDone(j *joining, status uint16) error
 	disconnect(reason uint16) error
 	sendFrame(frame []byte) error // a management frame
+	abortScan() error
 	associated(ap net.HardwareAddr) (bool, error)
 }
 
@@ -739,6 +740,7 @@ func (s *session) whileConnected(ev event) error {
 // It reports whether the first 4-way handshake completed with it.
 func (s *session) handleKey(ev *event) (authorized bool, err error) {
 	s.keyAsEAPSuccess(ev)
+	hadKey := s.hs.installedTK != nil
 	resp, err := s.hs.handle(ev.frame, ev.enc)
 	if fatal, ok := errors.AsType[*fatalError](err); ok {
 		return false, leave(fatal.reason, err)
@@ -746,6 +748,18 @@ func (s *session) handleKey(ev *event) (authorized bool, err error) {
 	if err != nil {
 		s.logIgnored("EAPOL", err)
 		return false, nil
+	}
+	if hadKey && resp.pairwiseKey != nil {
+		// During a scan, message 4/4 can wait in the kernel's queue
+		// until the radio is back on the AP's channel.
+		// The kernel encrypts a frame when it leaves the queue:
+		// with the new key, which the AP does not use before it has message 4/4.
+		// So no scan may run, whoever started it:
+		// another scan costs less than the connection.
+		// The error is mostly that there was none to abort.
+		if err := s.drv.abortScan(); err == nil && s.roam != nil && s.roam.scanning != nil {
+			s.roam.interrupted = true
+		}
 	}
 	if err := s.apply(resp); err != nil {
 		return false, err

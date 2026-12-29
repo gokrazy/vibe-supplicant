@@ -89,7 +89,7 @@ All driver-specific adaptations live in `labor` in [`internal/supplicant/driver.
 | Beacon protection | Installs the AP's Beacon Integrity Group Temporal Key (BIGTK) with Management Frame Protection, if the driver advertises `NL80211_EXT_FEATURE_BEACON_PROTECTION` or `_CLIENT` (`iwlwifi`, `ath12k`, `mac80211_hwsim`; not `rtw88`); the kernel then drops beacons without a valid signature and reports them (`NL80211_CMD_UNPROT_BEACON`, at most every 10 seconds), which the log shows; `-no-beacon-protection` (`Config.NoBeaconProtection`) turns it off, for access points whose beacon protection is broken | Same feature check (`brcmfmac` advertises neither) |
 | Roaming and Pairwise Master Key Security Association (PMKSA) caching | Userspace Connection Quality Monitor (CQM) roaming (`-70 dBm`, on 5 and 6 GHz `-76 dBm`), BSS Transition Management requests answered (and advertised in the association request), and 12-hour EAP PMKSA / Opportunistic Key Caching (OKC) | Firmware roaming (`NL80211_CMD_ROAM` triggers a clean reconnect); PMKSA caching disabled |
 | Connection liveness | Kernel `mlme` disconnect events | Adds 10-second `GET_STATION` poll and 30-second `0x88b5` access point probe |
-| Pairwise key renewal | Rekeys in place if the driver advertises `CAN_REPLACE_PTK0`; otherwise reconnects cleanly | Same `CAN_REPLACE_PTK0` check |
+| Pairwise key renewal | Rekeys in place if the driver advertises `CAN_REPLACE_PTK0`; otherwise reconnects cleanly. Aborts a running scan before message 4/4, which would otherwise wait in the kernel's queue and go out encrypted with the new key | Same `CAN_REPLACE_PTK0` check |
 
 ## Connection and roaming state machine
 

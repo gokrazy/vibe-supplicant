@@ -155,7 +155,7 @@ func TestSessionEAP(t *testing.T) {
 		et.frame(et.ap.message1())
 		et.ap.receiveMessage2(et.lastSent())
 		et.frame(et.ap.message3())
-		et.wantCalls("send", "send", "pairwise key")
+		et.wantCalls("send", "abort scan", "send", "pairwise key")
 
 		et.leave()
 		if !et.peer.closed {
@@ -323,7 +323,7 @@ func TestSessionEAPReauthenticationFails(t *testing.T) {
 				et.frame(et.ap.message1())
 				et.ap.receiveMessage2(et.lastSent())
 				et.frame(et.ap.message3())
-				et.wantCalls("send", "send", "send", "send", "pairwise key")
+				et.wantCalls("send", "send", "send", "abort scan", "send", "pairwise key")
 				et.leave()
 			})
 		})
@@ -467,7 +467,7 @@ func TestSessionEAPSuccessLost(t *testing.T) {
 		et.frame(et.ap.message1())
 		et.ap.receiveMessage2(et.lastSent())
 		et.frame(et.ap.message3())
-		et.wantCalls("send", "send", "pairwise key")
+		et.wantCalls("send", "abort scan", "send", "pairwise key")
 		et.leave()
 	})
 }

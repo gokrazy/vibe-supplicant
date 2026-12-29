@@ -666,3 +666,23 @@ func TestFinishedRoam(t *testing.T) {
 		t.Errorf("avoids = %v after roaming, want none", c.avoids)
 	}
 }
+
+// Renewing the pairwise key aborts the scan (see session.handleKey),
+// which must not make us decline the AP's request to move, say.
+func TestRoamScanAfterPTKRekey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, rd := startRoaming(t)
+		rd.results = []*bss{testBSS(st.ap.addr, -74), testBSS(otherAP, -60)}
+		st.events <- signalLow(-72)
+		st.wantCalls(`scan [""]`)
+		st.ap.anonce[1]++ // for another key
+		st.frame(st.ap.message1())
+		st.ap.receiveMessage2(st.lastSent())
+		st.frame(st.ap.message3())
+		st.wantCalls("send", "abort scan", "send", "pairwise key")
+		st.events <- event{cmd: unix.NL80211_CMD_SCAN_ABORTED}
+		st.wantCalls("scan ended", `scan [""]`)
+		st.events <- scanDone
+		st.wantExit("roaming to 02:00:00:00:00:02", causeAP)
+	})
+}

@@ -810,7 +810,9 @@ if [ "$OK" = 1 ] && [ -n "$STEER" ]; then
 	# The candidate: BSSID, BSSID Information, operating class 81 (2.4 GHz),
 	# channel 11, PHY type 7 (HT), preference 255.
 	hostapd_cli BSS_TM_REQ "$(sta_addr)" pref=1 "neighbor=$target,0x0000,81,11,7,0301ff"
-	for _ in $(seq 40); do
+	# A scan takes about 12 s, and starts again
+	# if the AP renews the pairwise key meanwhile (every 15 s).
+	for _ in $(seq 60); do
 		grep -q 'BSS-TM-RESP' "$LOGS/hostapd.log" && break
 		sleep 0.5
 	done

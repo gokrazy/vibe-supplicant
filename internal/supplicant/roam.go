@@ -141,13 +141,14 @@ type roaming struct {
 	upward bool
 
 	// state
-	weak       bool          // the AP's signal is below the threshold
-	signal     int           // dBm: the AP's signal, as last reported (0: unknown)
-	scanning   *scanWait     // the scan that we wait for (nil: none)
-	next       time.Time     // the next scan, or the end of the running one (zero: none)
-	nextIsScan bool          // next starts a scan, rather than giving up on one
-	interval   time.Duration // between scans while weak or upward (0: roamScanInterval)
-	steering   *btmRequest   // the AP's request that the scan is for (nil: none)
+	weak        bool          // the AP's signal is below the threshold
+	signal      int           // dBm: the AP's signal, as last reported (0: unknown)
+	scanning    *scanWait     // the scan that we wait for (nil: none)
+	interrupted bool          // the session aborted the scan to renew the pairwise key (see session.handleKey)
+	next        time.Time     // the next scan, or the end of the running one (zero: none)
+	nextIsScan  bool          // next starts a scan, rather than giving up on one
+	interval    time.Duration // between scans while weak or upward (0: roamScanInterval)
+	steering    *btmRequest   // the AP's request that the scan is for (nil: none)
 }
 
 // roamTo is the error with which a session ends to roam to an AP.
@@ -305,6 +306,13 @@ func (r *roaming) scanEvent(cmd uint8) *roamTo {
 	r.drv.scanEnded()
 	r.scanning = nil
 	r.next = time.Time{}
+	interrupted := r.interrupted
+	r.interrupted = false
+	if cmd == unix.NL80211_CMD_SCAN_ABORTED && interrupted {
+		r.logf("roaming: scan aborted to renew the pairwise key; scanning again")
+		r.scan()
+		return nil
+	}
 	if cmd == unix.NL80211_CMD_SCAN_ABORTED {
 		r.logf("roaming: scan aborted")
 		r.afterScan()

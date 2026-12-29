@@ -71,6 +71,8 @@ func (d *fakeDriver) associated(net.HardwareAddr) (bool, error) {
 	return !d.gone.Load(), d.call("associated?")
 }
 
+func (d *fakeDriver) abortScan() error { return d.call("abort scan") }
+
 func (d *fakeDriver) sendFrame(frame []byte) error {
 	err := d.call("frame")
 	d.frames = append(d.frames, frame) // after call: it locks
@@ -715,6 +717,26 @@ func TestSessionSAEInFirmwareFrames(t *testing.T) {
 		st.events <- event{cmd: unix.NL80211_CMD_PORT_AUTHORIZED}
 		st.frame(st.ap.message1())
 		st.wantCalls()
+		st.leave()
+	})
+}
+
+// A scan must not keep message 4/4 in the kernel's queue
+// until the new key is installed: the AP could not decrypt it.
+func TestSessionPTKRekeyAbortsScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newSessionTest(t)
+		st.drv.fail["abort scan"] = unix.ENOENT // none is running
+		st.start(t.Context())
+		st.handshake()
+		st.ap.anonce[1]++ // for another key
+		st.frame(st.ap.message1())
+		st.ap.receiveMessage2(st.lastSent())
+		st.frame(st.ap.message3())
+		st.wantCalls("send", "abort scan", "send", "pairwise key")
+		// The key is installed: nothing can go wrong with a retransmission.
+		st.frame(st.ap.message3())
+		st.wantCalls("send")
 		st.leave()
 	})
 }
