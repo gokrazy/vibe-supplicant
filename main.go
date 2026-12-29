@@ -36,6 +36,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/gokrazy/vibe-supplicant/internal/supplicant"
 	"github.com/gokrazy/vibe-supplicant/internal/wifijson"
+	"github.com/stapelberg/stampit"
 	"golang.org/x/sys/unix"
 )
 
@@ -362,6 +363,10 @@ func run() error {
 }
 
 func main() {
+	stampit.HandleVersion() // -version
+	// Always, also without a revision: the log then says that it is missing,
+	// where stampit.Log would say nothing.
+	log.Printf("vibe-supplicant version %s", stampit.Read())
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}

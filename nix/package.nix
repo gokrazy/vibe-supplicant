@@ -20,7 +20,7 @@ buildGoModule {
 
   # Changes with go.mod and go.sum: run make vendorhash
   # (the pre-commit hook in scripts/pre-commit does it for you).
-  vendorHash = "sha256-mKLupfifNsUSkrT+mubHBDejG91FopZ9/HZhZvpJwbE=";
+  vendorHash = "sha256-mJMa+6LhBJBSYWVkGCkayLUFn1PvA+2FyTOixhQlw5o=";
 
   env.CGO_ENABLED = "0";
 

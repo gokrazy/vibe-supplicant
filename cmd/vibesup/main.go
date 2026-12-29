@@ -30,10 +30,12 @@ import (
 	"github.com/gokrazy/vibe-supplicant/internal/supplicant"
 	"github.com/gokrazy/vibe-supplicant/internal/wifijson"
 	"github.com/gokrazy/vibe-supplicant/internal/wpasdbus"
+	"github.com/stapelberg/stampit"
 	"golang.org/x/sys/unix"
 )
 
 func main() {
+	stampit.HandleVersion() // -version
 	ifname := flag.String("interface", "wlan0", "WiFi interface")
 	configFile := flag.String("config", "", "wifi.json with the network to join, or several (see internal/wifijson), instead of -ssid, PASSPHRASE, -eap, -hidden, -require-sae and -require-mfp")
 	ssid := flag.String("ssid", "", "network name")
@@ -49,6 +51,9 @@ func main() {
 	onDBus := flag.Bool("dbus", false, "serve wpa_supplicant's D-Bus API (fi.w1.wpa_supplicant1) on the system bus, for NetworkManager, instead of joining a network")
 	stateDir := flag.String("dbus-state-dir", "/var/lib/vibe-supplicant", "with -dbus: where the state files go, one per interface")
 	flag.Parse()
+	// Always, also without a revision: the log then says that it is missing,
+	// where stampit.Log would say nothing.
+	log.Printf("vibesup version %s", stampit.Read())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
 	defer stop()

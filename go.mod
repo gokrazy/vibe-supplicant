@@ -11,6 +11,7 @@ require (
 	github.com/mdlayher/genetlink v1.4.0
 	github.com/mdlayher/netlink v1.11.2
 	github.com/mdlayher/packet v1.2.0
+	github.com/stapelberg/stampit v0.0.0-20260405150400-ef36d823e446
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.49.0
 )
