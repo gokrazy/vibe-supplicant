@@ -439,7 +439,16 @@ func (r *roaming) backOff() time.Duration {
 // or if it is on 5 or 6 GHz with a good signal and the current one is not:
 // then the band is the gain.
 // Otherwise, we stay, and the next scan can wait longer.
+//
+// The current AP itself is better than the connection to it
+// if it is an AP MLD with a link on 5 or 6 GHz with a good signal,
+// and we joined it only on 2.4 GHz.
 func (r *roaming) better(bsses []*bss, maxAge time.Duration) *candidate {
+	if r.upward && r.asMLD {
+		if all := r.choose(bsses, maxAge); all != nil && all.fast && !all.avoided && bytes.Equal(all.addr(), r.ap) {
+			return all
+		}
+	}
 	current := r.signal
 	var cur *bss // the current AP's scan result, if fresh
 	var others []*bss

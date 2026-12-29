@@ -352,3 +352,42 @@ func TestRoamNotToSiblingLink(t *testing.T) {
 		st.leave()
 	})
 }
+
+// We joined the AP MLD on 2.4 GHz only,
+// because the scan had not found its other links yet.
+func TestRoamToMoreLinks(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		dBm  int32 // of the link on 5 GHz
+		want bool
+	}{
+		{"with a good signal", -65, true},
+		{"with a weak signal", -80, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := newSessionTest(t)
+				c := &conn{network: &network{ssid: []byte("vibe")}, avoids: make(map[string]time.Time), logf: t.Logf}
+				c.nets = []*network{c.network}
+				can := capabilities{sae: saeByUs, ciphers: withBIP, mlo: true}
+				wpa3 := unhex(t, "30140100000fac040100000fac040100000fac08cc00")
+				link := func(id uint8, freq uint32, dBm int32) *bss {
+					return &bss{bssid: mldLinks[id], freqMHz: freq, signal: dBm * 100, ssid: []byte("vibe"), rsnes: [][]byte{wpa3}, mld: &mld{st.ap.addr, id}}
+				}
+				on24, on5 := link(0, 2412, -30), link(1, 5180, tt.dBm)
+				cur, err := c.chooseAP(c.network, []*bss{on24}, time.Second, can)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := c.newRoaming(nil, cur, func() capabilities { return can })
+				got := r.better([]*bss{on24, on5}, time.Second)
+				if (got != nil) != tt.want {
+					t.Fatalf("better() = %v, want a candidate: %v", got, tt.want)
+				}
+				if want := []*bss{on5, on24}; tt.want && !slices.Equal(got.links, want) {
+					t.Errorf("roaming to links %s, want %s", linksString(got.links), linksString(want))
+				}
+			})
+		})
+	}
+}

@@ -113,6 +113,8 @@
 #   MLO=1           the AP is an AP MLD (Wi-Fi 7) with two links,
 #                   on 2.4 GHz (channel 6) and 5 GHz (channel 36):
 #                   with STATION=vibesup, expect a connection over both
+#   PARTIAL_SCAN=1  with MLO=1: the scan results have only the link on 2.4 GHz
+#                   when the station starts
 #   EAP=peap|ttls|ttls-pap|tls|tls12
 #                   WPA2-Enterprise with hostapd's own EAP server
 #                   and certificates made for the run.
@@ -165,6 +167,7 @@ STEER=${STEER:-}
 UP=${UP:-0}
 if [ -n "$STEER" ] || [ "$UP" = 1 ]; then ROAM=1; fi
 MLO=${MLO:-0}
+PARTIAL_SCAN=${PARTIAL_SCAN:-0}
 EAP=${EAP:-}
 # The name is how lock.sh tells the hostapd of a run from any other.
 LOGS=$(mktemp -d --tmpdir vibe-hwsim.XXXXXXXXXX)
@@ -467,6 +470,11 @@ start_station() {
 		;;
 	esac
 }
+if [ "$PARTIAL_SCAN" = 1 ]; then
+	echo "=== a scan of 2437 MHz only: the station finds one link of the AP in the fresh results"
+	in_ns ip link set "$STA_DEV" up
+	in_ns "$IW" dev "$STA_DEV" scan freq 2437 | grep -E '^BSS|freq:'
+fi
 start_station
 
 # --- Checks
@@ -529,7 +537,17 @@ echo "link mode of the station's interface: $linkmode"
 if [ "$MLO" = 1 ]; then
 	echo "=== the links of the connection"
 	in_ns "$IW" dev "$STA_DEV" link | grep -E 'Link [0-9]+ BSSID|freq:' || true
-	links=$(in_ns "$IW" dev "$STA_DEV" link | grep -cE 'Link [0-9]+ BSSID' || true)
+	links() { in_ns "$IW" dev "$STA_DEV" link | grep -cE 'Link [0-9]+ BSSID' || true; }
+	if [ "$PARTIAL_SCAN" = 1 ]; then
+		# The scan 30 s after connecting must find the other link.
+		for _ in $(seq 90); do
+			[ "$(links)" = 2 ] && break
+			sleep 0.5
+		done
+		wait_authorized 10
+		ping_both 3
+	fi
+	links=$(links)
 	[ "$STATION" != vibesup ] || [ "$links" = 2 ] || fail "$links links, want 2"
 fi
 if [ "$OK" = 1 ] && [ "$UP" = 1 ]; then
